@@ -25,11 +25,13 @@ import {
 	claudeRelayChanges,
 	claudeRelayRemovalChanges,
 	claudeRelayState,
+	claudeRelayToken,
 	codexModels,
 	codexRelayChanges,
 	codexRelayRemovalChanges,
 	codexRelayState,
 	type RelayGroup,
+	type RelayKeyOwner,
 	relayModels,
 	tokenRelayModels,
 } from "../lib/agent-relay.ts";
@@ -737,30 +739,109 @@ function InUse({ label = "正在使用" }: { label?: string }) {
 	);
 }
 
-/** Add the group as a provider of the built-in pi, with every model the token can use. */
+/** Remove one agent's configuration of a group; the first click asks for a second to confirm. */
+function RemoveConfigButton({
+	title,
+	busy,
+	disabled,
+	onConfirm,
+}: {
+	title: string;
+	/** The removal is running. */
+	busy: boolean;
+	disabled: boolean;
+	onConfirm: () => void;
+}) {
+	const [confirm, setConfirm] = useState(false);
+	return (
+		<button
+			type="button"
+			className={confirm ? "danger" : "ghost"}
+			disabled={disabled}
+			title={confirm ? "再次点击确认移除" : title}
+			onBlur={() => setConfirm(false)}
+			onClick={() => {
+				if (!confirm) {
+					setConfirm(true);
+					return;
+				}
+				setConfirm(false);
+				onConfirm();
+			}}
+		>
+			{busy ? <IconLoader size={13} className="spin" /> : null}
+			{confirm ? "确认移除" : "移除"}
+		</button>
+	);
+}
+
+/** Add the group as a provider of pi, with every model the token can use. */
 function PiRelayRow({
 	entry,
 	overview,
 	provider,
+	unavailable,
 	takeToken,
+	onRemoved,
 }: {
 	entry: GroupEntry;
 	overview: AccountOverview;
 	provider: ProviderInfo | undefined;
+	/** Why pi's providers could not be read (e.g. pi is not installed), when they could not. */
+	unavailable?: string | undefined;
 	takeToken: TakeToken;
+	/** The configuration was removed (the group stays in the list). */
+	onRemoved: () => void;
 }) {
 	const store = useStore();
-	const { busy, error, run } = useAction();
+	const target = useSettingsTarget();
+	const action = useAction();
+	const removal = useAction();
+	const busy = action.busy || removal.busy;
+	const error = action.error ?? removal.error;
 	const name = provider?.name ?? `${overview.site.name} · ${entry.name}`;
+	const custom = provider?.custom;
 
 	const write = () =>
-		void run(async () => {
+		void action.run(async () => {
+			removal.setError(undefined);
 			const used = await takeToken();
 			const target = { id: yunlianGroupId(entry.name), name, siteUrl: overview.site.url };
 			const next = relayProvider(target, used.models, provider?.custom, used.modelsError);
 			await store.saveCustomProvider(next, { apiKeyRef: used.keyRef }, !provider?.custom);
-			store.toast("info", `已把 pi 接入${entry.name}，可以在「模型与服务商」中查看和编辑`);
+			store.toast("info", `已把 pi 接入${entry.name}，可以在「Agent 配置 → pi → 模型与服务商」中查看和编辑`);
 		});
+
+	const remove = () =>
+		void removal.run(async () => {
+			action.setError(undefined);
+			if (!provider) return;
+			onRemoved();
+			await store.removeAccountGroupProvider(provider);
+			store.toast("info", `已删除 pi 的服务商「${provider.name}」`);
+		});
+
+	if (unavailable) {
+		return (
+			<div className="provider-row account-agent-row">
+				<div className="provider-main">
+					<div className="provider-name">pi</div>
+					<div className="muted small">无法读取 pi 的配置：{unavailable}</div>
+				</div>
+				<div className="row-actions">
+					{/\bpi\b/.test(unavailable) ? (
+						<button type="button" className="primary" onClick={() => store.openSettings("pi", target.node)}>
+							安装或更新 pi
+						</button>
+					) : null}
+					<button type="button" className="ghost" onClick={() => void store.loadProviders()}>
+						<IconRefresh size={13} />
+						重新读取
+					</button>
+				</div>
+			</div>
+		);
+	}
 
 	return (
 		<>
@@ -773,14 +854,22 @@ function PiRelayRow({
 					<div className="muted small">
 						{provider
 							? `已添加为服务商「${provider.name}」· ${provider.availableCount || provider.modelCount} 个模型；更新会重新读取令牌可用的模型。`
-							: `读取令牌可用的全部模型，添加为 Pier 内置 pi 的服务商「${name}」，可以在「模型与服务商」中查看和编辑。`}
+							: `读取令牌可用的全部模型，添加为 pi 的服务商「${name}」，可以在「Agent 配置 → pi → 模型与服务商」中查看和编辑。`}
 					</div>
 				</div>
 				<div className="row-actions">
 					<button type="button" className={provider ? "" : "primary"} disabled={busy} onClick={write}>
-						{busy ? <IconLoader size={13} className="spin" /> : null}
+						{action.busy ? <IconLoader size={13} className="spin" /> : null}
 						{provider ? "更新" : "接入"}
 					</button>
+					{custom ? (
+						<RemoveConfigButton
+							title={`删除 pi 的服务商「${name}」`}
+							busy={removal.busy}
+							disabled={busy}
+							onConfirm={remove}
+						/>
+					) : null}
 				</div>
 			</div>
 			{error ? (
@@ -796,21 +885,30 @@ function PiRelayRow({
 function ClaudeRelayRow({
 	group,
 	loaded,
+	owner,
 	config,
 	takeToken,
+	onRemoved,
 }: {
 	group: RelayGroup;
 	/** The group's models are known (otherwise they are read from the token when writing). */
 	loaded: boolean;
+	/** Whose token Claude Code sends, when it is one of the account's. */
+	owner: RelayKeyOwner | undefined;
 	config: AgentConfigResult | undefined;
 	takeToken: TakeToken;
+	/** The configuration was removed (the group stays in the list). */
+	onRemoved: () => void;
 }) {
 	const store = useStore();
 	const models = claudeModels(group);
-	const state = claudeRelayState(userSettings(config), group);
-	const inUse = loaded && state.group;
+	const state = claudeRelayState(userSettings(config), group, owner);
+	const inUse = claudeUsesGroup(config, group, loaded, owner);
 	const [model, setModel] = useState(inUse && state.model && models.includes(state.model) ? state.model : "");
-	const { busy, error, run } = useAction();
+	const action = useAction();
+	const removal = useAction();
+	const busy = action.busy || removal.busy;
+	const error = action.error ?? removal.error;
 	const aliases = CLAUDE_FAMILIES.flatMap((family) => {
 		const id = claudeFamilyModel(models, family);
 		return id ? [`${family} → ${id}`] : [];
@@ -819,7 +917,8 @@ function ClaudeRelayRow({
 	const unusable = loaded && !models.length;
 
 	const write = () =>
-		void run(async () => {
+		void action.run(async () => {
+			removal.setError(undefined);
 			const used = await takeToken();
 			const target = withTokenModels(group, used);
 			const usable = claudeModels(target);
@@ -827,6 +926,18 @@ function ClaudeRelayRow({
 			const chosen = model && usable.includes(model) ? model : undefined;
 			await store.updateAgentUserConfig("claude-code", claudeRelayChanges(target, used.keyRef, chosen));
 			store.toast("info", `已把 Claude Code 接入${group.name}，新建的会话生效`);
+		});
+
+	const remove = () =>
+		void removal.run(async () => {
+			action.setError(undefined);
+			const changes = claudeRelayRemovalChanges(group, userSettings(config), { owner, chosen: true });
+			if (!changes.length) {
+				throw new Error(`无法确认 Claude Code 的配置属于${group.name}，请在「Agent 配置 → Claude Code」中检查和修改。`);
+			}
+			onRemoved();
+			await store.updateAgentUserConfig("claude-code", changes);
+			store.toast("info", `已从 ${path} 移除${group.name}的 API 地址、令牌与模型，新建的会话生效`);
 		});
 
 	return (
@@ -854,9 +965,17 @@ function ClaudeRelayRow({
 						options={[{ value: "", label: "默认模型：按别名" }, ...models.map((id) => ({ value: id, label: id }))]}
 					/>
 					<button type="button" className={inUse ? "" : "primary"} disabled={busy || unusable} onClick={write}>
-						{busy ? <IconLoader size={13} className="spin" /> : null}
+						{action.busy ? <IconLoader size={13} className="spin" /> : null}
 						{inUse ? "更新" : "接入"}
 					</button>
+					{inUse ? (
+						<RemoveConfigButton
+							title={`从 ${path} 移除这个分组的 API 地址、令牌与模型`}
+							busy={removal.busy}
+							disabled={busy}
+							onConfirm={remove}
+						/>
+					) : null}
 				</div>
 			</div>
 			{error ? (
@@ -874,12 +993,15 @@ function CodexRelayRow({
 	loaded,
 	config,
 	takeToken,
+	onRemoved,
 }: {
 	group: RelayGroup;
 	/** The group's models are known (otherwise they are read from the token when writing). */
 	loaded: boolean;
 	config: AgentConfigResult | undefined;
 	takeToken: TakeToken;
+	/** The configuration was removed (the group stays in the list). */
+	onRemoved: () => void;
 }) {
 	const store = useStore();
 	const models = codexModels(group);
@@ -889,13 +1011,17 @@ function CodexRelayRow({
 		models[0]?.id ??
 		"";
 	const [model, setModel] = useState(initial);
-	const { busy, error, run } = useAction();
+	const action = useAction();
+	const removal = useAction();
+	const busy = action.busy || removal.busy;
+	const error = action.error ?? removal.error;
 	const chosen = models.find((m) => m.id === model) ?? models[0];
 	const path = userPath(config, "~/.codex/config.toml");
 	const unusable = loaded && !models.length;
 
 	const write = () =>
-		void run(async () => {
+		void action.run(async () => {
+			removal.setError(undefined);
 			const used = await takeToken();
 			const target = withTokenModels(group, used);
 			const list = codexModels(target);
@@ -905,13 +1031,23 @@ function CodexRelayRow({
 			store.toast("info", `已把 Codex 接入${group.name}（${pick.id}），新建的会话生效`);
 		});
 
+	const remove = () =>
+		void removal.run(async () => {
+			action.setError(undefined);
+			const changes = codexRelayRemovalChanges(group, userSettings(config));
+			if (!changes.length) return;
+			onRemoved();
+			await store.updateAgentUserConfig("codex", changes);
+			store.toast("info", `已从 ${path} 移除服务商 ${group.id}，新建的会话生效`);
+		});
+
 	return (
 		<>
 			<div className="provider-row account-agent-row">
 				<div className="provider-main">
 					<div className="provider-name">
 						Codex
-						{state.current ? <InUse /> : null}
+						{state.current ? <InUse /> : state.defined ? <InUse label="已添加" /> : null}
 						<NotInstalled config={config} />
 					</div>
 					<div className="muted small">
@@ -934,9 +1070,21 @@ function CodexRelayRow({
 						}
 					/>
 					<button type="button" className={state.current ? "" : "primary"} disabled={busy || unusable} onClick={write}>
-						{busy ? <IconLoader size={13} className="spin" /> : null}
+						{action.busy ? <IconLoader size={13} className="spin" /> : null}
 						{state.current ? "更新" : "接入"}
 					</button>
+					{state.defined ? (
+						<RemoveConfigButton
+							title={
+								state.current
+									? `从 ${path} 移除服务商 ${group.id}，并清除当前的服务商与默认模型`
+									: `从 ${path} 移除服务商 ${group.id}`
+							}
+							busy={removal.busy}
+							disabled={busy}
+							onConfirm={remove}
+						/>
+					) : null}
 				</div>
 			</div>
 			{error ? (
@@ -955,9 +1103,35 @@ interface GroupTargets {
 	/** The relay's models are known: from pi's provider or read from a token. */
 	loaded: boolean;
 	claude: boolean;
+	/** Whose token Claude Code sends, when it is one of the account's. */
+	claudeOwner?: RelayKeyOwner | undefined;
 	codex: boolean;
 	/** Codex has a provider entry for the group (even when it is not the current one). */
 	codexDefined: boolean;
+}
+
+/** Whose token Claude Code sends: this group's or another group's, when it is one of the account's. */
+function claudeKeyOwner(
+	entry: GroupEntry,
+	overview: AccountOverview,
+	agents: AgentConfigs | undefined,
+): RelayKeyOwner | undefined {
+	const token = agents?.claude ? claudeRelayToken(userSettings(agents.claude), overview.tokens) : undefined;
+	if (!token) return undefined;
+	return entry.tokens.some((t) => t.id === token.id) ? "group" : "other";
+}
+
+/**
+ * Claude Code uses the group: its token is the group's, or, when the token's group is not known,
+ * its model ids are among the group's (which need the group's models).
+ */
+function claudeUsesGroup(
+	config: AgentConfigResult | undefined,
+	relay: RelayGroup,
+	loaded: boolean,
+	owner: RelayKeyOwner | undefined,
+): boolean {
+	return (owner !== undefined || loaded) && claudeRelayState(userSettings(config), relay, owner).group;
 }
 
 function groupTargets(
@@ -976,11 +1150,13 @@ function groupTargets(
 	};
 	const loaded = models !== undefined;
 	const codex = agents ? codexRelayState(userSettings(agents.codex), relay) : undefined;
+	const claudeOwner = claudeKeyOwner(entry, overview, agents);
 	return {
 		provider,
 		relay,
 		loaded,
-		claude: loaded && agents ? claudeRelayState(userSettings(agents.claude), relay).group : false,
+		claude: agents ? claudeUsesGroup(agents.claude, relay, loaded, claudeOwner) : false,
+		claudeOwner,
 		codex: codex?.current ?? false,
 		codexDefined: codex?.defined ?? false,
 	};
@@ -991,10 +1167,12 @@ function GroupRow({
 	selectionKey,
 	overview,
 	provider,
+	piUnavailable,
 	agents,
 	fresh,
 	onTokens,
 	onRemove,
+	onKeep,
 	removeDisabled,
 }: {
 	entry: GroupEntry;
@@ -1002,6 +1180,8 @@ function GroupRow({
 	overview: AccountOverview;
 	/** The pi provider configured for this group, if any. */
 	provider?: ProviderInfo | undefined;
+	/** Why pi's providers could not be read (e.g. pi is not installed); the group works without pi. */
+	piUnavailable?: string | undefined;
 	/** Claude Code's and Codex's configuration, when the host can point them at the group. */
 	agents?: AgentConfigs | undefined;
 	/** Just added: open the choice of where to configure it. */
@@ -1009,6 +1189,8 @@ function GroupRow({
 	onTokens: (tokens: NewApiToken[]) => void;
 	/** Remove the group and the agent configurations connected to it. */
 	onRemove?: ((group: RelayGroup) => Promise<void>) | undefined;
+	/** Keep the group listed when one agent's configuration is removed (it may be its last). */
+	onKeep: () => void;
 	removeDisabled?: boolean;
 }) {
 	const store = useStore();
@@ -1126,7 +1308,9 @@ function GroupRow({
 									: confirmRemove
 										? "再次点击确认移除"
 										: configured
-											? "移除此分组，并清除它在 pi、Claude Code 和 Codex 中的接入配置"
+											? piUnavailable
+												? "移除此分组，并清除它在 Claude Code 和 Codex 中的接入配置（无法读取 pi 的配置，不会改动 pi）"
+												: "移除此分组，并清除它在 pi、Claude Code 和 Codex 中的接入配置"
 											: "从列表移除此分组"
 							}
 							onBlur={() => setConfirmRemove(false)}
@@ -1159,15 +1343,24 @@ function GroupRow({
 			) : null}
 			{open ? (
 				<div className="account-agents">
-					<PiRelayRow entry={entry} overview={overview} provider={provider} takeToken={takeToken} />
+					<PiRelayRow
+						entry={entry}
+						overview={overview}
+						provider={provider}
+						unavailable={piUnavailable}
+						takeToken={takeToken}
+						onRemoved={onKeep}
+					/>
 					{agents ? (
 						<>
 							<ClaudeRelayRow
 								key={`claude-${targets.loaded}`}
 								group={targets.relay}
 								loaded={targets.loaded}
+								owner={targets.claudeOwner}
 								config={agents.claude}
 								takeToken={takeToken}
+								onRemoved={onKeep}
 							/>
 							<CodexRelayRow
 								key={`codex-${targets.loaded}`}
@@ -1175,6 +1368,7 @@ function GroupRow({
 								loaded={targets.loaded}
 								config={agents.codex}
 								takeToken={takeToken}
+								onRemoved={onKeep}
 							/>
 						</>
 					) : null}
@@ -1187,7 +1381,7 @@ function GroupRow({
 							`读取模型失败：${fetchError}。接入时会再读取一次。`
 						) : null}
 						使用上方选择的令牌，密钥由 Pier Host 直接写入配置（Claude Code / Codex 的配置文件与终端中的 claude / codex
-						共用）。之后可以在「模型与服务商」与「Agent 配置」中查看和修改。
+						共用）。之后可以在「Agent 配置」中查看和修改。
 					</p>
 				</div>
 			) : null}
@@ -1258,6 +1452,9 @@ function Dashboard({
 }) {
 	const store = useStore();
 	const providers = useAppState((s) => s.providers);
+	// pi's providers could not be read (e.g. pi is not installed): the groups work without pi.
+	const providersError = useAppState((s) => s.providersError);
+	const piUnavailable = providers === undefined ? providersError : undefined;
 	const target = useSettingsTarget();
 	const [confirm, setConfirm] = useState(false);
 	const agentsSupported = !target.hostInfo || hostSpeaksMinor(target.hostInfo, AGENT_RELAY_MINOR);
@@ -1413,7 +1610,7 @@ function Dashboard({
 			>
 				<p className="muted small settings-note">
 					这里列出已添加和已配置的分组。点「添加分组」选择要使用的分组，再选择它的令牌（或新建令牌），然后选择配置到哪个
-					Agent： pi（添加为服务商「{site.name} · 分组名」，可以在「模型与服务商」中查看和编辑）
+					Agent： pi（添加为服务商「{site.name} · 分组名」，可以在「Agent 配置 → pi → 模型与服务商」中查看和编辑）
 					{agents ? "、Claude Code 或 Codex（写入它们的用户配置文件），同一个分组可以同时接入多个。" : "。"}
 				</p>
 				<div className="provider-list">
@@ -1453,23 +1650,30 @@ function Dashboard({
 								selectionKey={selectionKey}
 								overview={overview}
 								provider={providerOf(entry)}
+								piUnavailable={piUnavailable}
 								agents={agents}
 								fresh={fresh.includes(entry.name)}
 								onTokens={onTokens}
-								removeDisabled={providers === undefined || (agentsSupported && agents === undefined)}
+								onKeep={() => setPicked((list) => [...list, entry.name])}
+								removeDisabled={
+									(providers === undefined && piUnavailable === undefined) || (agentsSupported && agents === undefined)
+								}
 								onRemove={async (configuredRelay) => {
 									let relay = configuredRelay;
 									const claudeSettings = agents?.claude ? userSettings(agents.claude) : undefined;
-									const claudeSite = agents?.claude ? claudeRelayState(claudeSettings, relay).site : false;
-									if (!relay.models.length && claudeSite) {
+									const owner = claudeKeyOwner(entry, overview, agents);
+									const claudeSite = agents?.claude ? claudeRelayState(claudeSettings, relay, owner).site : false;
+									if (!relay.models.length && claudeSite && owner !== "other") {
 										const token = entry.tokens.find((item) => item.status === 1);
 										if (token) {
 											const used = await store.account("account.useToken", { tokenId: token.id });
 											relay = { ...relay, models: tokenRelayModels(used.models) };
 										}
 									}
-									const claudeChanges = agents?.claude ? claudeRelayRemovalChanges(relay, claudeSettings) : [];
-									if (claudeSite && claudeRelayState(claudeSettings, relay).group && !claudeChanges.length) {
+									const claudeChanges = agents?.claude
+										? claudeRelayRemovalChanges(relay, claudeSettings, { owner })
+										: [];
+									if (claudeSite && claudeRelayState(claudeSettings, relay, owner).group && !claudeChanges.length) {
 										throw new Error("无法确认 Claude Code 配置属于这个分组，请先在 Agent 配置中检查模型列表");
 									}
 									const codexChanges = agents?.codex ? codexRelayRemovalChanges(relay, userSettings(agents.codex)) : [];

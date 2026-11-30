@@ -2,6 +2,8 @@ import { z } from "zod";
 import { PEER_ADDRESS } from "./addresses.ts";
 import {
 	BrowserCommandSchema,
+	type BrowserControlResult,
+	BrowserControlSchema,
 	type BrowserPreparation,
 	type BrowserResult,
 	type LocalBrowserInfo,
@@ -17,6 +19,7 @@ import {
 	AgentConfigRuntimeSchema,
 	AgentConfigScopeSchema,
 	type AgentInstallationResult,
+	AgentInstallRuntimeSchema,
 	AgentInstallSourceSchema,
 	type AgentRuntimeInfo,
 	ApprovalPolicySchema,
@@ -52,6 +55,7 @@ import {
 	ImageInputSchema,
 	type LoopbackCallbackPage,
 	type LoopbackRequest,
+	MAX_CONTEXT_LIMIT,
 	type ModelInfo,
 	type NewApiAuthorizeResult,
 	type NewApiAuthorizeStart,
@@ -68,6 +72,7 @@ import {
 	type RemoteAccessStatus,
 	type SessionCleanupResult,
 	type SessionCommandInfo,
+	type SessionContextInfo,
 	type SessionSnapshot,
 	type SessionSummary,
 	StreamingBehaviorSchema,
@@ -90,15 +95,16 @@ import type { HostProcesses } from "./processes.ts";
 import {
 	type McpServerInfo,
 	type McpTestResult,
+	type PluginInfo,
 	type ResourceList,
 	ResourceMethodSchemas,
 	type SkillDocument,
 	type SkillInfo,
 } from "./resources.ts";
 import { type ScheduledTask, ScheduledTaskInputSchema, type ScheduledTaskRun } from "./scheduled-tasks.ts";
-
 import { SpeechMethodSchemas, type SpeechStatus } from "./speech.ts";
 import { SshAddParamsSchema, type SshAddResult } from "./ssh.ts";
+import type { UsageStats } from "./usage.ts";
 
 const Id = z.string().min(1).max(256);
 /** Repository-relative paths for `git.*` (1.28). */
@@ -172,8 +178,21 @@ export const MethodParamsSchemas = {
 		mode: z.enum(["service", "network", "remote"]),
 		transport: z.enum(["webrtc", "websockets"]).optional(),
 		controlled: z.boolean().optional(),
+		/** Launch a Pier-managed browser window on this computer too (`mode:service`, 1.67). */
+		managed: z.boolean().optional(),
+		/** With `managed`: a windowless browser drawn in the panel instead of a window (1.69). */
+		embedded: z.boolean().optional(),
+		/** The user's language (BCP 47) for an embedded browser's pages (1.69). */
+		locale: z
+			.string()
+			.regex(/^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8}){0,3}$/)
+			.optional(),
 	}),
 	"browser.setTransport": z.object({ browserId: Id, transport: z.enum(["webrtc", "websockets"]) }),
+	/** Drive a browser this connection opened: address bar, tabs, element picking (1.67). */
+	"browser.control": z.object({ browserId: Id, command: BrowserControlSchema }),
+	/** The same on the workspace host, for a remote browser the calling connection opened (1.67). */
+	"browser.remoteControl": z.object({ browserId: Id, command: BrowserControlSchema }),
 	/** Launch a browser and streaming session on the workspace host (1.47). */
 	"browser.remoteOpen": z.object({
 		workspaceId: Id,
@@ -217,15 +236,73 @@ export const MethodParamsSchemas = {
 		coalesceMs: z.number().int().min(0).max(1000).optional(),
 	}),
 	"host.info": z.object({}).optional(),
+	/** Bounded, sanitized diagnostic output of this Host process (1.55). */
+	"host.logs": z.object({}).optional(),
 	/**
 	 * List the subdirectories of an absolute directory on the host (1.10), so a client can pick
 	 * a workspace on another computer. Omit `path` for the user's home directory.
 	 */
 	"host.listDirectories": z.object({ path: z.string().min(1).max(4096).optional() }).optional(),
+	/** Host file transfers outside registered workspaces (1.57). File paths are relative to directory. */
+	"host.files": z.object({ directory: z.string().min(1).max(4096).optional() }),
+	"host.readBytes": z.object({
+		directory: z.string().min(1).max(4096),
+		path: z.string().min(1).max(4096),
+		offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+		length: z
+			.number()
+			.int()
+			.min(1)
+			.max(4 * 1024 * 1024),
+	}),
+	/** Continue this connection-owned upload with workspace.uploadChunk / Finish / Cancel. */
+	"host.uploadStart": z.object({
+		directory: z.string().min(1).max(4096),
+		path: z.string().min(1).max(4096),
+		size: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+		overwrite: z.boolean().optional(),
+	}),
+	/**
+	 * Manage files in host directories outside registered workspaces (1.58), with the same rules as
+	 * the matching `workspace.*` methods. `path` is relative to the absolute `directory`.
+	 */
+	"host.readFile": z.object({ directory: z.string().min(1).max(4096), path: z.string().min(1).max(4096) }),
+	"host.writeFile": z.object({
+		directory: z.string().min(1).max(4096),
+		path: z.string().min(1).max(4096),
+		text: z.string().max(4 * 1024 * 1024),
+		expectedModifiedAt: z.string().max(64).optional(),
+	}),
+	"host.createFile": z.object({ directory: z.string().min(1).max(4096), path: z.string().min(1).max(4096) }),
+	"host.createDirectory": z.object({ directory: z.string().min(1).max(4096), path: z.string().min(1).max(4096) }),
+	"host.deletePath": z.object({ directory: z.string().min(1).max(4096), path: z.string().min(1).max(4096) }),
+	/** Copy, move or rename a complete path between host directories (1.58). */
+	"host.transferPath": z.object({
+		directory: z.string().min(1).max(4096),
+		path: z.string().min(1).max(4096),
+		destinationDirectory: z.string().min(1).max(4096),
+		destinationPath: z.string().min(1).max(4096),
+		mode: z.enum(["copy", "move"]),
+		overwrite: z.boolean().optional(),
+	}),
 	/** CPU, memory, disk and network usage of the host's computer (1.12). */
 	"host.stats": z.object({}).optional(),
 	/** npm, pnpm and bun on the host's computer, for pi's `npmCommand` setting (1.17). */
 	"host.packageManagers": z.object({}).optional(),
+	/**
+	 * Token usage of the stored sessions of every workspace (1.68), per session, day and model.
+	 * `since` (`YYYY-MM-DD`) leaves out earlier days; days are in `timeZone` (IANA, default: the
+	 * host's).
+	 */
+	"usage.stats": z
+		.object({
+			since: z
+				.string()
+				.regex(/^\d{4}-\d{2}-\d{2}$/)
+				.optional(),
+			timeZone: z.string().min(1).max(64).optional(),
+		})
+		.optional(),
 
 	/**
 	 * The desktop app's updater on the host's computer (1.13), so a paired computer or phone can
@@ -234,6 +311,8 @@ export const MethodParamsSchemas = {
 	"update.status": z.object({}).optional(),
 	/** Check for a new release now. */
 	"update.check": z.object({}).optional(),
+	/** Save the route on this computer and recheck the release (1.59). */
+	"update.setMirror": z.object({ prefix: z.string().trim().max(4096) }),
 	/**
 	 * Download and install the newest release (checking first when needed), then restart Pier on
 	 * that computer. Resolves once the install started; the host and every connection to it go
@@ -442,13 +521,29 @@ export const MethodParamsSchemas = {
 
 	/** Agent runtimes the host knows and whether they can run sessions (1.22). */
 	"runtime.list": z.object({}).optional(),
-	/** Native CLI installation and progress on the Host computer (1.32). */
-	"runtime.installStatus": z.object({ runtime: AgentConfigRuntimeSchema, refresh: z.boolean().optional() }),
+	/** Agent installation and progress on the Host computer (1.32; `pi` 1.61; `opencode` 1.65). */
+	"runtime.installStatus": z.object({ runtime: AgentInstallRuntimeSchema, refresh: z.boolean().optional() }),
 	/**
-	 * Starts an asynchronous install/update of the latest official native CLI. `source` (1.50) picks
-	 * a download route the runtime accepts; it defaults to `official`.
+	 * Starts an asynchronous install/update of the latest official release. `source` (1.50) picks
+	 * a download route the runtime accepts; it defaults to `official`. `pi` (1.61) runs
+	 * `pi update --self`, or pi's official installer when pi is not installed; before the installer
+	 * it reads the user's PATH again and checks for Node.js and npm (1.66, `nodeRequirement`).
+	 * `opencode` (1.65) installs the latest OpenCode 1 release into `~/.opencode/bin`.
 	 */
-	"runtime.install": z.object({ runtime: AgentConfigRuntimeSchema, source: AgentInstallSourceSchema.optional() }),
+	"runtime.install": z.object({ runtime: AgentInstallRuntimeSchema, source: AgentInstallSourceSchema.optional() }),
+	/** Turns background updates of one agent on or off (1.56; `pi` and `opencode` 1.73). */
+	"runtime.setAutoUpdate": z.object({ runtime: AgentInstallRuntimeSchema, enabled: z.boolean() }),
+	/**
+	 * Whether sessions on this computer predict the user's next prompt after each reply (1.76,
+	 * `session.suggestion`). Off by default: each prediction is one more model request.
+	 */
+	"suggestions.get": z.object({}).optional(),
+	/**
+	 * Turns prompt suggestions on or off for every session on this computer (1.76). Open sessions
+	 * follow at once, except Claude Code, which reads it when its process starts: an idle Claude
+	 * Code session restarts its process, a busy one after its run.
+	 */
+	"suggestions.set": z.object({ enabled: z.boolean() }),
 
 	"session.list": z.object({ workspaceId: Id }),
 	/** `runtime` (1.22) picks the agent runtime; the default is `pi`. */
@@ -485,9 +580,19 @@ export const MethodParamsSchemas = {
 	}),
 	"session.forkPoints": z.object(SessionRef),
 	"session.fork": z.object({ ...SessionRef, entryId: Id, position: z.enum(["before", "at"]).optional() }),
+	/**
+	 * Go back in the session itself to just before a user message from `session.forkPoints` (1.72):
+	 * the message and everything after it leave the conversation, and the next prompt continues there.
+	 */
+	"session.rewind": z.object({ ...SessionRef, entryId: Id }),
 	"session.rename": z.object({ ...SessionRef, name: z.string().min(1).max(200) }),
 	"session.subscribe": z.object({
 		...SessionRef,
+		/**
+		 * Workspace of the session (1.63): when the session is not open, the host opens it first (as
+		 * `session.open` would), which saves the client a round trip. Older hosts ignore it.
+		 */
+		workspaceId: Id.optional(),
 		/** Last seq the client has applied. Only honored together with a matching `epoch`. */
 		sinceSeq: z.number().int().nonnegative().optional(),
 		/** Event-log epoch the `sinceSeq` belongs to (from a previous subscribe result or snapshot). */
@@ -544,6 +649,15 @@ export const MethodParamsSchemas = {
 	"thinking.set": z.object({ ...SessionRef, level: ThinkingLevelSchema, persist: z.boolean().optional() }),
 	/** Codex Fast mode (1.43). Omit `enabled` to toggle the current thread setting. */
 	"fast.set": z.object({ ...SessionRef, enabled: z.boolean().optional() }),
+	/**
+	 * The session's context limit (1.64): `null` follows the model's window. `asDefault` also makes
+	 * it the limit new sessions of the session's runtime start with (`null` clears that default).
+	 */
+	"contextLimit.set": z.object({
+		...SessionRef,
+		limit: z.number().int().positive().max(MAX_CONTEXT_LIMIT).nullable(),
+		asDefault: z.boolean().optional(),
+	}),
 	"model.setDefault": z.object({ provider: Id, modelId: Id }),
 
 	"provider.list": z.object({}).optional(),
@@ -765,13 +879,13 @@ export const MethodParamsSchemas = {
 	}),
 
 	/**
-	 * Configuration files of Claude Code or Codex (1.23): the user file and, with `workspaceId`,
-	 * that workspace's files, as stored (not merged).
+	 * Configuration files of Claude Code, Codex (1.23) or OpenCode (1.62): the user file and, with
+	 * `workspaceId`, that workspace's files, as stored (not merged).
 	 */
 	"agentConfig.get": z.object({ runtime: AgentConfigRuntimeSchema, workspaceId: Id.optional() }),
 	/**
-	 * Set or remove individual settings of one file, keeping everything else (TOML comments and
-	 * formatting included). Like `settings.update`; `project` and `local` scopes need `workspaceId`.
+	 * Set or remove individual settings of one file, keeping everything else (TOML and JSONC
+	 * comments and formatting included). Like `settings.update`; `project` and `local` scopes need `workspaceId`.
 	 * A change with `apiKeyRef` (1.25) sets the key behind a reference from `account.useToken` /
 	 * `newapi.useToken` instead of `value`, so the key never reaches the client.
 	 */
@@ -790,7 +904,10 @@ export const MethodParamsSchemas = {
 			.min(1)
 			.max(200),
 	}),
-	/** Replace one file with `text` (a JSON object, or TOML for Codex). Like `settings.write`. */
+	/**
+	 * Replace one file with `text` (a JSON object, TOML for Codex, a JSONC object for OpenCode).
+	 * Like `settings.write`.
+	 */
 	"agentConfig.write": z.object({
 		runtime: AgentConfigRuntimeSchema,
 		scope: AgentConfigScopeSchema,
@@ -893,7 +1010,8 @@ export function isMethodName(method: string): method is MethodName {
 
 /**
  * Methods that only the local desktop UI may call: managing who can reach this computer
- * (paired devices, pairing, remote access, paired computers). A paired device is fully
+ * (pairing, access configuration and changes to paired devices/computers). Read-only device,
+ * remote status and peer lists are available to paired devices since 1.55. A paired device is fully
  * trusted otherwise (1.10): it can manage workspaces and policies, edit files, and
  * configure models, providers, accounts, and extensions.
  */
@@ -903,17 +1021,15 @@ export const LOCAL_ONLY_METHODS: ReadonlySet<MethodName> = new Set([
 	"portForward.close",
 	"browser.open",
 	"browser.setTransport",
+	"browser.control",
 	"browser.list",
 	"browser.close",
-	"device.list",
 	"device.revoke",
 	"device.rename",
 	"pairing.start",
 	"pairing.cancel",
 	"pairing.respond",
-	"remote.status",
 	"remote.configure",
-	"peer.list",
 	"peer.pair",
 	"peer.update",
 	"peer.remove",
@@ -969,6 +1085,9 @@ export interface MethodResults {
 	"mcp.setEnabled": McpServerInfo;
 	"mcp.delete": { deleted: boolean };
 	"mcp.test": McpTestResult;
+	"plugins.list": ResourceList<PluginInfo>;
+	"plugins.setEnabled": { changed: boolean };
+	"plugins.uninstall": { uninstalled: boolean };
 	"tunnel.open": { tunnelId: string };
 	"tunnel.read": { data: string; end: boolean };
 	"tunnel.write": { written: number };
@@ -978,6 +1097,8 @@ export interface MethodResults {
 	"browser.remoteOpen": RemoteBrowserInfo;
 	"browser.remoteClose": { closed: boolean };
 	"browser.remoteTransport": { transport: "webrtc" | "websockets" };
+	"browser.control": BrowserControlResult;
+	"browser.remoteControl": BrowserControlResult;
 	"browser.list": { browsers: LocalBrowserInfo[]; preparations?: BrowserPreparation[] };
 	"browser.close": { closed: boolean };
 	"browser.attach": { attached: true };
@@ -995,11 +1116,23 @@ export interface MethodResults {
 	"task.readRun": { run: ScheduledTaskRun };
 	"host.hello": HelloResult;
 	"host.info": HostInfo;
+	"host.logs": { lines: string[] };
 	"host.listDirectories": HostDirectoryListing;
+	"host.files": WorkspaceFilesResult & { directory: string; parent?: string; separator: string };
+	"host.readBytes": WorkspaceFileBytes;
+	"host.uploadStart": WorkspaceUploadStart;
+	"host.readFile": WorkspaceFileContent;
+	"host.writeFile": WorkspaceFileWriteResult;
+	"host.createFile": WorkspaceFileWriteResult;
+	"host.createDirectory": { path: string };
+	"host.deletePath": WorkspacePathDeleteResult;
+	"host.transferPath": WorkspacePathTransferResult;
 	"host.stats": HostStats;
 	"host.packageManagers": PackageManagerDetection;
+	"usage.stats": UsageStats;
 	"update.status": AppUpdateStatus;
 	"update.check": AppUpdateStatus;
+	"update.setMirror": AppUpdateStatus;
 	"update.install": AppUpdateStatus;
 	"workspace.list": { workspaces: WorkspaceInfo[] };
 	"workspace.add": { workspace: WorkspaceInfo };
@@ -1042,6 +1175,9 @@ export interface MethodResults {
 	"runtime.list": { runtimes: AgentRuntimeInfo[] };
 	"runtime.installStatus": AgentInstallationResult;
 	"runtime.install": AgentInstallationResult;
+	"runtime.setAutoUpdate": { enabled: boolean };
+	"suggestions.get": { enabled: boolean };
+	"suggestions.set": { enabled: boolean };
 	"session.list": { sessions: SessionSummary[] };
 	"session.create": { session: SessionSummary };
 	"session.open": { session: SessionSummary };
@@ -1051,6 +1187,7 @@ export interface MethodResults {
 	"session.cleanup": SessionCleanupResult;
 	"session.forkPoints": { points: ForkPoint[] };
 	"session.fork": { session: SessionSummary; selectedText?: string };
+	"session.rewind": { session: SessionSummary };
 	"session.rename": { session: SessionSummary };
 	"session.subscribe": SubscribeResult;
 	"session.unsubscribe": { unsubscribed: boolean };
@@ -1084,6 +1221,8 @@ export interface MethodResults {
 	"model.set": { model: ModelInfo };
 	"thinking.set": { level: string };
 	"fast.set": { enabled: boolean };
+	/** The session's context state after the change, and the runtime's default for new sessions. */
+	"contextLimit.set": { contextInfo: SessionContextInfo; defaultLimit?: number };
 	"model.setDefault": { defaultModel: DefaultModelRef };
 	"provider.list": ProviderListResult;
 	"provider.login": { flowId: string };

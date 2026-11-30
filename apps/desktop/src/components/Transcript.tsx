@@ -2,41 +2,63 @@ import {
 	type AssistantBlock,
 	buildTranscript,
 	type ChatState,
+	formatThinking,
 	isWaitingForModel,
 	type ToolBlock,
 	type TranscriptItem,
+	thinkingHeadline,
+	unwrapFileRefs,
 	waitingForModelLabel,
 } from "@pier/chat-state";
 import type { UiRequest } from "@pier/protocol";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { splitMessageContexts } from "../lib/browser-context.ts";
 import { clockTime, formatTokens } from "../lib/format.ts";
+import { type Draft, useStore } from "../lib/store.tsx";
+import { DraftAttachments, readImages } from "./Composer.tsx";
+import { FileRefText } from "./FileRefText.tsx";
 import {
 	IconArrowDown,
 	IconBrain,
 	IconChevronRight,
 	IconClock,
+	IconImage,
 	IconLayers,
+	IconMousePointer,
 	IconPencil,
+	IconScan,
 	IconSparkles,
 	IconTerminal,
 } from "./Icons.tsx";
-import { ImageLightbox } from "./ImageLightbox.tsx";
+import { ImageThumb } from "./ImageLightbox.tsx";
 import { CopyButton, Markdown, MarkdownFiles } from "./Markdown.tsx";
 import { delegates, SubagentCard, type SubagentScope, SubagentScopeContext } from "./SubagentCard.tsx";
-import { ToolCard } from "./ToolCard.tsx";
+import { ToolCard, ToolImages } from "./ToolCard.tsx";
 
 function Thinking({ text, redacted, live }: { text: string; redacted: boolean; live: boolean }) {
 	const [open, setOpen] = useState<boolean | undefined>(undefined);
 	const expanded = open ?? live;
+	const headline = useMemo(() => thinkingHeadline(text), [text]);
+	const formatted = useMemo(() => formatThinking(text), [text]);
 	return (
 		<div className={`thinking${expanded ? " open" : ""}`}>
-			<button type="button" className="thinking-toggle" onClick={() => setOpen(!expanded)}>
+			<button
+				type="button"
+				className="thinking-toggle"
+				onClick={() => setOpen(!expanded)}
+				title={!expanded && headline ? headline : undefined}
+			>
 				<IconBrain size={14} className={live ? "thinking-live" : undefined} />
 				<span className={live ? "shimmer" : undefined}>{live ? "思考中…" : "思考过程"}</span>
 				{redacted ? "（已被隐藏）" : ""}
+				{!expanded && headline ? <span className="thinking-headline">{headline}</span> : null}
 				<IconChevronRight size={13} className={`chevron${expanded ? " open" : ""}`} />
 			</button>
-			{expanded && text ? <div className="thinking-text">{text}</div> : null}
+			{expanded && text ? (
+				<div className="thinking-text">
+					<Markdown text={formatted} />
+				</div>
+			) : null}
 		</div>
 	);
 }
@@ -115,8 +137,26 @@ function mergeDelegations(items: TranscriptItem[], approvals: Map<string, UiRequ
 	return merged;
 }
 
+/**
+ * Whether `items[index]` is the last assistant message of its turn, which alone carries the reply's
+ * footer, as in ChatGPT and Codex: a footer under every step would keep each step apart. The last
+ * message ends its turn only once the agent stops.
+ */
+function endsTurn(items: TranscriptItem[], index: number, running: boolean): boolean {
+	const next = items[index + 1];
+	return next ? next.kind !== "assistant" : !running;
+}
+
 const AssistantMessageView = memo(
-	function AssistantMessageView({ item, approvals }: { item: AssistantItem; approvals: Map<string, UiRequest> }) {
+	function AssistantMessageView({
+		item,
+		approvals,
+		endsTurn,
+	}: {
+		item: AssistantItem;
+		approvals: Map<string, UiRequest>;
+		endsTurn: boolean;
+	}) {
 		const { message, blocks, streaming } = item;
 		const text = blocks
 			.filter((b): b is Extract<AssistantBlock, { kind: "text" }> => b.kind === "text")
@@ -124,12 +164,6 @@ const AssistantMessageView = memo(
 			.join("\n\n");
 		return (
 			<div className={`message assistant${streaming ? " streaming" : ""}`}>
-				<div className="assistant-label">
-					<span>
-						<IconSparkles size={15} />
-					</span>
-					Agent
-				</div>
 				{groupParts(blocks, approvals).map((part) => {
 					if (part.kind === "subagents") {
 						return <SubagentCard key={`subagents-${part.blocks[0]?.call.id}`} blocks={part.blocks} />;
@@ -145,7 +179,7 @@ const AssistantMessageView = memo(
 					<div className="message-error">出错了：{message.errorMessage}</div>
 				) : null}
 				{message.stopReason === "aborted" ? <div className="message-note">已中止</div> : null}
-				{!streaming && text ? (
+				{endsTurn && !streaming && text ? (
 					<div className="message-footer">
 						<CopyButton text={text} iconOnly label="复制回复" />
 						{message.model ? (
@@ -172,42 +206,50 @@ const AssistantMessageView = memo(
 		);
 	},
 	(prev, next) =>
+		prev.endsTurn === next.endsTurn &&
 		prev.item.message === next.item.message &&
 		prev.item.streaming === next.item.streaming &&
 		blocksEqual(prev.item.blocks, next.item.blocks) &&
 		prev.item.blocks.every((b) => b.kind !== "tool" || prev.approvals.get(b.call.id) === next.approvals.get(b.call.id)),
 );
 
-function MessageImage({ src }: { src: string }) {
-	const [open, setOpen] = useState(false);
-	return (
-		<>
-			<button type="button" className="message-image" onClick={() => setOpen(true)} title="查看大图">
-				<img src={src} alt="附件" />
-			</button>
-			{open ? <ImageLightbox src={src} alt="附件" onClose={() => setOpen(false)} /> : null}
-		</>
-	);
-}
-
 type UserItem = Extract<TranscriptItem, { kind: "user" }>;
 
-/** Sends an edited copy of a user message; `fromEnd` counts the user messages after it. */
-export type EditMessage = (item: UserItem, fromEnd: number, text: string) => Promise<boolean>;
+/** What an edited message sends: its text and the images it keeps or gains. */
+export interface EditedMessage {
+	text: string;
+	images: Draft["images"];
+}
 
-/** The editor a sent message turns into, as in ChatGPT: Enter sends, Shift+Enter breaks the line, Esc cancels. */
+/**
+ * Sends an edited version of a user message; `fromEnd` counts the user messages after it.
+ * Resolves to whether it was sent.
+ */
+export type EditMessage = (item: UserItem, fromEnd: number, edit: EditedMessage) => Promise<boolean>;
+
+/**
+ * The editor a sent message turns into, as in ChatGPT: Enter sends, Shift+Enter breaks the line,
+ * Esc cancels. The message's images show above the text and can be removed; more can be pasted,
+ * dropped or picked.
+ */
 function MessageEditor({
 	initial,
+	inPlace,
 	onCancel,
 	onSend,
 }: {
-	initial: string;
+	initial: EditedMessage;
+	/** Whether sending replaces the message in this session (`session.rewind`) rather than forking it. */
+	inPlace: boolean;
 	onCancel(): void;
-	onSend(text: string): Promise<boolean>;
+	onSend(edit: EditedMessage): Promise<boolean>;
 }) {
-	const [text, setText] = useState(initial);
+	const store = useStore();
+	const [draft, setDraft] = useState<Draft>(initial);
 	const [sending, setSending] = useState(false);
+	const [dragging, setDragging] = useState(false);
 	const field = useRef<HTMLTextAreaElement>(null);
+	const fileInput = useRef<HTMLInputElement>(null);
 
 	// Start with the caret after the text.
 	useEffect(() => {
@@ -222,24 +264,56 @@ function MessageEditor({
 		if (!el) return;
 		el.style.height = "auto";
 		el.style.height = `${el.scrollHeight}px`;
-	}, [text]);
+	}, [draft.text]);
 
+	const text = draft.text.trim();
+	const canSend = !sending && (text.length > 0 || draft.images.length > 0);
 	const send = async () => {
-		if (!text.trim() || sending) return;
+		if (!canSend) return;
 		setSending(true);
-		// On success the fork opens in place of this session, so there is nothing to reset.
-		if (!(await onSend(text.trim()))) setSending(false);
+		// Once sent, the message is replaced (or its fork opens); otherwise keep editing.
+		if (await onSend({ text, images: draft.images })) onCancel();
+		else setSending(false);
+	};
+	const addFiles = async (files: Iterable<File>) => {
+		const images = await readImages(files, (message) => store.toast("warning", message));
+		if (images.length) setDraft((d) => ({ ...d, images: [...d.images, ...images].slice(0, 16) }));
 	};
 
 	return (
-		<div className="message user-edit">
+		// biome-ignore lint/a11y/noStaticElementInteractions: drop target for dragged images.
+		<div
+			className={`message user-edit${dragging ? " dragging" : ""}`}
+			onDragOver={(event) => {
+				if (sending || ![...event.dataTransfer.items].some((i) => i.type.startsWith("image/"))) return;
+				event.preventDefault();
+				setDragging(true);
+			}}
+			onDragLeave={() => setDragging(false)}
+			onDrop={(event) => {
+				setDragging(false);
+				if (sending || !event.dataTransfer.files.length) return;
+				event.preventDefault();
+				void addFiles(event.dataTransfer.files);
+			}}
+		>
+			<DraftAttachments draft={draft} setDraft={setDraft} />
 			<textarea
 				ref={field}
 				rows={1}
-				value={text}
+				value={draft.text}
 				disabled={sending}
 				aria-label="编辑消息"
-				onChange={(event) => setText(event.target.value)}
+				onChange={(event) => {
+					const value = event.target.value;
+					setDraft((d) => ({ ...d, text: value }));
+				}}
+				onPaste={(event) => {
+					const files = [...event.clipboardData.files].filter((f) => f.type.startsWith("image/"));
+					if (!files.length) return;
+					event.preventDefault();
+					void addFiles(files);
+				}}
 				onKeyDown={(event) => {
 					if (event.key === "Escape") onCancel();
 					else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -249,14 +323,40 @@ function MessageEditor({
 				}}
 			/>
 			<div className="user-edit-actions">
+				<button
+					type="button"
+					className="ghost icon user-edit-attach"
+					title="添加图片（也可以粘贴或拖入）"
+					aria-label="添加图片"
+					disabled={sending}
+					onClick={() => fileInput.current?.click()}
+				>
+					<IconImage size={16} />
+				</button>
+				<input
+					ref={fileInput}
+					type="file"
+					accept="image/*"
+					multiple
+					hidden
+					onChange={(event) => {
+						const files = [...(event.target.files ?? [])];
+						event.target.value = "";
+						void addFiles(files);
+					}}
+				/>
 				<button type="button" className="user-edit-cancel" disabled={sending} onClick={onCancel}>
 					取消
 				</button>
 				<button
 					type="button"
 					className="user-edit-send"
-					disabled={sending || !text.trim()}
-					title="从这条消息分叉出新会话并发送，原会话保持不变"
+					disabled={!canSend}
+					title={
+						inPlace
+							? "用修改后的消息替换这条消息并重新发送，之后的对话会被丢弃（Agent 改过的文件不会还原）"
+							: "从这条消息分叉出新会话并发送，原会话保持不变"
+					}
 					onClick={() => void send()}
 				>
 					{sending ? "发送中…" : "发送"}
@@ -266,14 +366,69 @@ function MessageEditor({
 	);
 }
 
-function UserMessage({ item, fromEnd, onEdit }: { item: UserItem; fromEnd: number; onEdit?: EditMessage }) {
+/**
+ * A user message's text: picked files show as chips, and browser picks fold into a line that opens
+ * to show them.
+ */
+function UserText({ text }: { text: string }) {
+	const parts = splitMessageContexts(text);
+	if (!parts.some((part) => part.type === "context")) {
+		return (
+			<div className="user-text">
+				<FileRefText text={text} />
+			</div>
+		);
+	}
+	return (
+		<div className="user-text">
+			{parts.map((part, i) =>
+				part.type === "text" ? (
+					// biome-ignore lint/suspicious/noArrayIndexKey: positional parts of one message.
+					<p key={i} className="user-text-part">
+						<FileRefText text={part.text} />
+					</p>
+				) : (
+					// biome-ignore lint/suspicious/noArrayIndexKey: positional parts of one message.
+					<details key={i} className="user-context">
+						<summary className="user-context-summary">
+							{part.kind === "element" ? <IconMousePointer size={13} /> : <IconScan size={13} />}
+							<span className="user-context-label">{part.label}</span>
+							{part.note ? <span className="user-context-note">{part.note}</span> : null}
+						</summary>
+						<pre>{part.text}</pre>
+					</details>
+				),
+			)}
+		</div>
+	);
+}
+
+function UserMessage({
+	item,
+	fromEnd,
+	onEdit,
+	editInPlace,
+}: {
+	item: UserItem;
+	fromEnd: number;
+	onEdit?: EditMessage;
+	editInPlace: boolean;
+}) {
 	const [editing, setEditing] = useState(false);
 	if (editing && onEdit) {
 		return (
 			<MessageEditor
-				initial={item.text}
+				initial={{
+					text: item.text,
+					images: item.images.map((image, i) => ({
+						data: image.data,
+						mimeType: image.mimeType,
+						name: `图片 ${i + 1}`,
+					})),
+				}}
+				inPlace={editInPlace}
 				onCancel={() => setEditing(false)}
-				onSend={(text) => onEdit(item, fromEnd, text)}
+				onSend={(edit) => onEdit(item, fromEnd, edit)}
 			/>
 		);
 	}
@@ -283,14 +438,14 @@ function UserMessage({ item, fromEnd, onEdit }: { item: UserItem; fromEnd: numbe
 				<div className="message-images">
 					{item.images.map((image, i) => (
 						// biome-ignore lint/suspicious/noArrayIndexKey: positional attachments.
-						<MessageImage key={i} src={`data:${image.mimeType};base64,${image.data}`} />
+						<ImageThumb key={i} src={`data:${image.mimeType};base64,${image.data}`} alt="附件" />
 					))}
 				</div>
 			) : null}
-			{item.text ? <div className="user-text">{item.text}</div> : null}
+			{item.text ? <UserText text={item.text} /> : null}
 			{/* Under the bubble on hover, as ChatGPT has them. */}
 			<div className="user-actions">
-				{item.text ? <CopyButton text={item.text} iconOnly label="复制消息" /> : null}
+				{item.text ? <CopyButton text={() => unwrapFileRefs(item.text)} iconOnly label="复制消息" /> : null}
 				{onEdit ? (
 					<button type="button" className="ghost icon" title="编辑消息" onClick={() => setEditing(true)}>
 						<IconPencil size={14} />
@@ -305,18 +460,23 @@ const ItemView = memo(function ItemView({
 	item,
 	approvals,
 	fromEnd,
+	endsTurn,
 	onEdit,
+	editInPlace,
 }: {
 	item: TranscriptItem;
 	approvals: Map<string, UiRequest>;
 	fromEnd: number;
+	/** Whether an assistant message is its turn's last: only that one gets the footer. */
+	endsTurn: boolean;
 	onEdit?: EditMessage | undefined;
+	editInPlace: boolean;
 }) {
 	switch (item.kind) {
 		case "user":
-			return <UserMessage item={item} fromEnd={fromEnd} {...(onEdit ? { onEdit } : {})} />;
+			return <UserMessage item={item} fromEnd={fromEnd} editInPlace={editInPlace} {...(onEdit ? { onEdit } : {})} />;
 		case "assistant":
-			return <AssistantMessageView item={item} approvals={approvals} />;
+			return <AssistantMessageView item={item} approvals={approvals} endsTurn={endsTurn} />;
 		case "bash":
 			return (
 				<div className="message bash tool-card">
@@ -370,6 +530,7 @@ const ItemView = memo(function ItemView({
 					<pre className="tool-output">
 						{item.message.content.map((c) => (c.type === "text" ? c.text : "")).join("")}
 					</pre>
+					<ToolImages result={item.message} />
 				</div>
 			);
 		default:
@@ -388,6 +549,7 @@ export function Transcript({
 	scope,
 	emptyText,
 	onEdit,
+	editInPlace = false,
 }: {
 	chat: ChatState;
 	workspaceId: string;
@@ -397,6 +559,8 @@ export function Transcript({
 	emptyText?: string;
 	/** Present when the user's messages can be edited and sent again. */
 	onEdit?: EditMessage | undefined;
+	/** Whether an edit replaces the message in the session itself (1.72) rather than forking it. */
+	editInPlace?: boolean;
 }) {
 	const items = useMemo(() => buildTranscript(chat), [chat]);
 	// How many user messages follow each one, which places it among the session's fork points.
@@ -430,6 +594,7 @@ export function Transcript({
 	}, [chat.sessionId]);
 
 	const waitingForModel = isWaitingForModel(chat, items);
+	const running = chat.runState !== "idle" && chat.runState !== "inactive";
 
 	return (
 		<SubagentScopeContext.Provider value={scope}>
@@ -456,13 +621,15 @@ export function Transcript({
 								<p>在下方输入任务，Agent 将在该工作区中读写文件、运行命令。高风险操作会先请求你批准。</p>
 							</div>
 						) : null}
-						{shown.map((item) => (
+						{shown.map((item, i) => (
 							<ItemView
 								key={item.key}
 								item={item}
 								approvals={approvals}
 								fromEnd={userFromEnd.get(item.key) ?? 0}
+								endsTurn={endsTurn(shown, i, running)}
 								onEdit={onEdit}
+								editInPlace={editInPlace}
 							/>
 						))}
 						{waitingForModel ? (

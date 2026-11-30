@@ -15,11 +15,13 @@ import { DEFAULT_ALLOWED_ORIGINS, startLocalGateway } from "./gateway/local-gate
 import { PIER_HOST_VERSION, PierHost } from "./host.ts";
 import { applyLoginShellPath } from "./login-shell-path.ts";
 import { defaultPierDir, runtimeFilePath } from "./paths.ts";
-import { installCodemodeWasmRedirect } from "./pi/codemode-wasm.ts";
-import { checkImageSupport, installPhotonWasmRedirect } from "./pi/photon-wasm.ts";
+import { checkPi } from "./pi/check.ts";
+import { dropForeignPiPackageDir, PiLoader } from "./pi/sdk.ts";
+import { createPtyTerminals } from "./pty-terminals.ts";
 import { checkP2PSupport } from "./remote/p2p.ts";
 import { StdioShell } from "./shell.ts";
 import { createStandaloneUpdater } from "./standalone/updater.ts";
+import { refreshWindowsPath } from "./windows-path.ts";
 
 const HELP = `pier ${PIER_HOST_VERSION}
 
@@ -44,15 +46,19 @@ Options:
   --no-p2p            Keep relayed connections on the relay (no peer-to-peer paths)
   --watch-stdin       Exit when stdin closes (sidecar mode: exit with the parent). The
                       desktop app also talks to the host over stdin / stdout then (its
-                      updater, see src/shell.ts). On macOS / Linux the host then also
-                      adds the login shell's PATH (npm, pnpm, bun, git from nvm,
-                      Homebrew, ...), which apps started outside a terminal lack
+                      updater, see src/shell.ts)
   --shell-terminals   With --watch-stdin: the desktop app runs terminals for the host's
                       clients (terminal.*), declared up front so clients that connect
                       before its first stdin message already see them
   --no-login-shell-path
-                      Do not ask the login shell for its PATH in sidecar mode
-  --check-images      Resize a sample image through pi (Photon), print the result, and exit
+                      Keep the inherited PATH. Otherwise, on macOS / Linux, a host whose
+                      stdin is not a terminal (the desktop app, the systemd service) puts
+                      the login shell's PATH in front of it (node, npm, pnpm, bun, git from
+                      nvm, fnm, Homebrew, ...), at start and again before installing pi.
+                      On Windows the host reads the user's PATH from the registry before
+                      installing pi, whatever this option
+  --check-pi          Load the installed pi, resize a sample image through it (Photon),
+                      print the result, and exit
   --check-p2p         Open a local WebRTC data channel (peer-to-peer support), print the
                       result, and exit
   -h, --help          Show this help
@@ -60,17 +66,24 @@ Options:
 Environment:
   PIER_LOCAL_TOKEN    Local token to require (default: random per start)
   PIER_RELAY_TOKEN    Access token for --relay
+  PIER_PI_PATH        The pi to use: a pi command or pi's package directory (default: pi on
+                      PATH, or pi's own installer location). pi is the user's own installation
+                      (curl -fsSL https://pi.dev/install.sh | sh, or npm), loaded at runtime
 `;
 
-function log(message: string): void {
+let runningHost: PierHost | undefined;
+function writeLog(message: string): void {
 	process.stderr.write(`[pier-host] ${message}\n`);
+}
+function log(message: string): void {
+	runningHost?.recordLog(message);
+	writeLog(message);
 }
 
 async function main(): Promise<void> {
-	// Load Photon's wasm from the bundled assets, not the build machine's path; without it pi
-	// drops every image.
-	installPhotonWasmRedirect();
-	installCodemodeWasmRedirect();
+	// Not inherited by pi, its tools and terminals: see dropForeignPiPackageDir.
+	const dropped = dropForeignPiPackageDir();
+	if (dropped) writeLog(`ignoring PI_PACKAGE_DIR=${dropped}: assets of an older Pier, not a pi installation`);
 	const { values } = parseArgs({
 		options: {
 			port: { type: "string" },
@@ -87,6 +100,8 @@ async function main(): Promise<void> {
 			"watch-stdin": { type: "boolean" },
 			"shell-terminals": { type: "boolean" },
 			"no-login-shell-path": { type: "boolean" },
+			"check-pi": { type: "boolean" },
+			// The name before pi became the user's own installation.
 			"check-images": { type: "boolean" },
 			"check-p2p": { type: "boolean" },
 			help: { type: "boolean", short: "h" },
@@ -104,8 +119,8 @@ async function main(): Promise<void> {
 		setTimeout(() => process.exit(), 100).unref();
 		return;
 	}
-	if (values["check-images"]) {
-		const result = await checkImageSupport();
+	if (values["check-pi"] || values["check-images"]) {
+		const result = await checkPi(new PiLoader({ log: writeLog }));
 		process.stdout.write(`${JSON.stringify(result)}\n`);
 		process.exitCode = result.ok ? 0 : 1;
 		return;
@@ -125,18 +140,32 @@ async function main(): Promise<void> {
 	const shell = values["watch-stdin"]
 		? new StdioShell(process.stdin, process.stdout, { log, terminals: values["shell-terminals"] === true })
 		: undefined;
-	// An app started from the Dock / a launcher lacks the terminal's PATH; ask the login shell
-	// while the host starts, so pi finds npm / pnpm / bun / git as it would in a terminal.
-	const loginPath =
-		values["watch-stdin"] && !values["no-login-shell-path"] && process.platform !== "win32"
-			? applyLoginShellPath().catch(() => undefined)
-			: undefined;
+	// Without the app, the host runs terminals itself where it can (the Pier executable on Linux
+	// and macOS).
+	const terminals = shell ? undefined : createPtyTerminals(PIER_HOST_VERSION);
+	if (terminals) log("terminals: the host runs them in its own pseudo-terminals");
+	// A Host started outside a terminal lacks the terminal's PATH: the desktop app from the Dock /
+	// a launcher, and the systemd service, which keeps the PATH `pier install` ran with (often a
+	// non-interactive SSH shell's, without nvm / fnm). Ask the login shell while the host starts,
+	// so pi finds node / npm / pnpm / bun / git as it would in a terminal.
+	const loginShellPath = !values["no-login-shell-path"] && process.platform !== "win32" && !process.stdin.isTTY;
+	const loginPath = loginShellPath ? applyLoginShellPath().catch(() => undefined) : undefined;
+	// Before installing pi, read the user's PATH again: a Node.js installed while the host runs is
+	// then found without a restart (new terminals read the registry on Windows).
+	const refreshPath =
+		process.platform === "win32"
+			? () => refreshWindowsPath()
+			: loginShellPath
+				? () => applyLoginShellPath()
+				: undefined;
 	const host = await PierHost.create({
 		pierDir,
 		...(shell ? { shell } : { updater: createStandaloneUpdater(pierDir) }),
+		...(terminals ? { terminals } : {}),
 		localToken: token,
-		env: values["agent-dir"] ? { agentDir: values["agent-dir"] } : {},
-		log,
+		...(refreshPath ? { refreshPath } : {}),
+		env: { loader: new PiLoader({ log }), ...(values["agent-dir"] ? { agentDir: values["agent-dir"] } : {}) },
+		log: writeLog,
 		remote: {
 			...(values["no-remote"] ? { enabled: false } : {}),
 			...(remotePort !== undefined ? { port: remotePort } : {}),
@@ -153,6 +182,7 @@ async function main(): Promise<void> {
 			...(values["no-p2p"] ? { p2p: false } : {}),
 		},
 	});
+	runningHost = host;
 	const gateway = await startLocalGateway(host, {
 		port,
 		...(values.origin?.length ? { allowedOrigins: [...DEFAULT_ALLOWED_ORIGINS, ...values.origin] } : {}),
@@ -160,7 +190,11 @@ async function main(): Promise<void> {
 	if (loginPath) {
 		const added = await loginPath;
 		if (added === undefined) log("could not read the login shell's PATH; using the inherited PATH");
-		else if (added.length) log(`added ${added.length} PATH entries from the login shell`);
+		else if (added.length) {
+			log(`added ${added.length} PATH entries from the login shell`);
+			// pi may be installed in one of them (npm under nvm, ~/.local/bin, Homebrew).
+			if (!host.env.loaded) void host.env.ready().catch(() => undefined);
+		}
 	}
 
 	const ready = {
@@ -177,7 +211,8 @@ async function main(): Promise<void> {
 		writePrivateFile(runtimeFile, `${JSON.stringify({ ...ready, startedAt: new Date().toISOString() }, null, 2)}\n`);
 	}
 	process.stdout.write(`${JSON.stringify(ready)}\n`);
-	log(`listening on ${gateway.url} (pi agent dir: ${host.env.agentDir})`);
+	const pi = host.env.version ? `pi ${host.env.version}` : (host.env.state().reason ?? "pi not loaded");
+	log(`listening on ${gateway.url} (${pi}; pi agent dir: ${host.env.agentDir})`);
 
 	let stopping = false;
 	const stop = async (reason: string) => {

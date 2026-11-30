@@ -38,6 +38,7 @@ export function findExecutable(name: string, override?: string, managed?: string
 	const names =
 		process.platform === "win32" ? [`${name}.exe`, `${name}.cmd`, `${name}.bat`, `${name}.ps1`, name] : [name];
 	const dirs = [...(process.env.PATH ?? "").split(delimiter).filter(Boolean), ...extraDirectories()];
+	if (name === "opencode") dirs.push(join(homedir(), ".opencode", "bin"));
 	for (const dir of dirs) {
 		for (const candidate of names) {
 			const path = join(dir, candidate);
@@ -48,15 +49,20 @@ export function findExecutable(name: string, override?: string, managed?: string
 }
 
 /** Run `<executable> --version` and return the first version-looking token of its output. */
-export function probeVersion(executable: string, timeoutMs = 10_000): Promise<string | undefined> {
+export function probeVersion(
+	executable: string,
+	timeoutMs = 10_000,
+	options: { args?: string[]; env?: NodeJS.ProcessEnv } = {},
+): Promise<string | undefined> {
 	return new Promise((resolve) => {
 		try {
 			execFile(
 				executable,
-				["--version"],
+				options.args ?? ["--version"],
 				{
 					timeout: timeoutMs,
 					windowsHide: true,
+					...(options.env ? { env: options.env } : {}),
 					shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(executable),
 				},
 				(error, stdout) => {

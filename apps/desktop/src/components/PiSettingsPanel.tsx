@@ -10,6 +10,7 @@ import {
 	unhandledKeys,
 } from "../lib/pi-settings.ts";
 import { useAppState, useSettingsTarget, useSettingsWorkspaces, useStore } from "../lib/store.tsx";
+import { AgentInstallCard } from "./AgentInstallCard.tsx";
 import { ConfigGroups, FieldRow, TextFileEditor } from "./ConfigFields.tsx";
 import { IconAlert, IconBraces, IconLoader, IconRefresh, IconSearch, IconSliders, IconX } from "./Icons.tsx";
 import { CopyButton } from "./Markdown.tsx";
@@ -232,6 +233,7 @@ export function PiSettings() {
 				<code>.pi/settings.json</code>{" "}
 				覆盖全局中的同名项。修改会立即写入文件，空闲的会话随后重新加载；默认工具、传输方式等少数设置只对新会话生效。
 			</p>
+			<AgentInstallCard runtime="pi" />
 
 			<SettingsGroup>
 				<SettingsCard>
@@ -396,7 +398,7 @@ export function PiSettings() {
 									<SettingsCard>
 										<SettingRow
 											title="扩展、技能、提示词与主题"
-											description="settings.json 中的 packages、extensions、skills、prompts、themes 在「扩展」页面管理。"
+											description="settings.json 中的 packages、extensions、skills、prompts、themes 在上方的「扩展」中管理。"
 										>
 											<button type="button" onClick={() => store.openSettings("extensions")}>
 												打开扩展
@@ -411,7 +413,7 @@ export function PiSettings() {
 																? `${own.defaultProvider}/${own.defaultModel}`
 																: "未设置"
 														}`
-													: "在「模型与服务商」中设置全局默认模型；工作区的默认模型可以在 JSON 中编辑。"
+													: "在上方的「模型与服务商」中设置全局默认模型；工作区的默认模型可以在 JSON 中编辑。"
 											}
 										>
 											<button type="button" onClick={() => store.openSettings("models")}>

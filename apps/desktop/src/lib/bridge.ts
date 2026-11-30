@@ -7,6 +7,7 @@
  */
 
 import { normalizeUpdateMirror } from "@pier/client";
+import { imagePixels, imagePngBlob } from "./image-clipboard.ts";
 
 export type HostState = "starting" | "ready" | "restarting" | "failed" | "stopped";
 
@@ -31,7 +32,19 @@ export interface Bridge {
 	restartHost(): Promise<void>;
 	/** Ask the user for a directory. Resolves to an absolute path, or null when cancelled. */
 	pickDirectory(): Promise<string | null>;
+	/** Ask the user for files to upload to a web page: absolute paths, empty when cancelled. */
+	pickFiles(multiple: boolean): Promise<string[]>;
 	openExternal(url: string): Promise<void>;
+	/**
+	 * The clipboard's text, for pasting outside a native paste (a menu item, a custom shortcut). The
+	 * desktop app reads it natively: WebView2 asks the user before every `navigator.clipboard.readText()`.
+	 */
+	readClipboardText(): Promise<string>;
+	/**
+	 * Put the image at `src` (a data or blob URL) on the clipboard. The desktop app writes it
+	 * natively, as the WebViews differ in which images their clipboard API takes.
+	 */
+	copyImage(src: string): Promise<void>;
 	/** Show a local file or directory in the system file manager; only the desktop app can. */
 	revealPath?(path: string): Promise<void>;
 	/**
@@ -182,9 +195,25 @@ function tauriBridge(): Bridge {
 			const result = await open({ directory: true, multiple: false, title: "选择工作区目录" });
 			return typeof result === "string" ? result : null;
 		},
+		pickFiles: async (multiple) => {
+			const { open } = await import("@tauri-apps/plugin-dialog");
+			const result = await open({ directory: false, multiple, title: "选择要上传的文件" });
+			return Array.isArray(result) ? result : typeof result === "string" ? [result] : [];
+		},
 		openExternal: async (url) => {
 			const { openUrl } = await import("@tauri-apps/plugin-opener");
 			await openUrl(url);
+		},
+		readClipboardText: async () => {
+			const { readText } = await import("@tauri-apps/plugin-clipboard-manager");
+			return readText();
+		},
+		copyImage: async (src) => {
+			const { width, height, rgba } = await imagePixels(src);
+			// The pixels go as the raw request body; see `src-tauri/src/clipboard.rs`.
+			await (await core).invoke("clipboard_write_image", rgba, {
+				headers: { "Pier-Image-Width": String(width), "Pier-Image-Height": String(height) },
+			});
 		},
 		revealPath: async (path) => {
 			const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
@@ -255,9 +284,16 @@ function browserBridge(): Bridge {
 		onLog: () => () => {},
 		restartHost: async () => window.location.reload(),
 		pickDirectory: async () => window.prompt("工作区目录的绝对路径")?.trim() || null,
+		pickFiles: async () => {
+			const path = window.prompt("要上传的文件的绝对路径")?.trim();
+			return path ? [path] : [];
+		},
 		openExternal: async (target) => {
 			window.open(target, "_blank", "noopener,noreferrer");
 		},
+		readClipboardText: () => navigator.clipboard.readText(),
+		// The blob is passed as a promise so converting it keeps the click's user activation.
+		copyImage: (src) => navigator.clipboard.write([new ClipboardItem({ "image/png": imagePngBlob(src) })]),
 		saveFile: async (name) => browserDownload(name),
 		quit: async () => window.close(),
 		updates: params.get("updates") === "demo" ? demoUpdates() : unsupportedUpdates,

@@ -1,5 +1,6 @@
 export * from "./addresses.ts";
 export * from "./browser.ts";
+export * from "./context-limit.ts";
 export * from "./domain.ts";
 export * from "./errors.ts";
 export * from "./events.ts";
@@ -12,4 +13,6 @@ export * from "./resources.ts";
 export * from "./scheduled-tasks.ts";
 export * from "./speech.ts";
 export * from "./ssh.ts";
+export * from "./thinking-text.ts";
+export * from "./usage.ts";
 export * from "./version.ts";

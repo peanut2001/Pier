@@ -5,6 +5,8 @@ import {
 	buildTranscript,
 	type ChatState,
 	cacheableChatState,
+	contextBudget,
+	contextLimitPresets,
 	editReplacements,
 	initialChatState,
 	isSubagentTool,
@@ -87,6 +89,21 @@ describe("reduceChat", () => {
 			event: { type: "session.status", state: "streaming" },
 		});
 		expect(other).toBe(state);
+	});
+
+	it("keeps the predicted next prompt until a run starts or the host clears it (1.76)", () => {
+		let state = loaded({ suggestion: "Run the tests" });
+		expect(state.suggestion).toBe("Run the tests");
+		state = run(state, [{ type: "session.suggestion", text: "Commit it" }]);
+		expect(state.suggestion).toBe("Commit it");
+		state = run(state, [{ type: "session.suggestion" }]);
+		expect(state).not.toHaveProperty("suggestion");
+		state = run(state, [
+			{ type: "session.suggestion", text: "Commit it" },
+			{ type: "session.status", state: "streaming" },
+		]);
+		expect(state).not.toHaveProperty("suggestion");
+		expect(loaded()).not.toHaveProperty("suggestion");
 	});
 
 	it("keeps context window and compaction limits from snapshots and model changes", () => {
@@ -457,6 +474,45 @@ describe("reduceChat", () => {
 		expect(state.errorMessage).toBeUndefined();
 	});
 
+	it("replaces a failed attempt pi retries", () => {
+		const user = { role: "user", content: "hi", timestamp: 1 };
+		const failed = {
+			role: "assistant",
+			content: [{ type: "text", text: "Cut off mid" }],
+			stopReason: "error",
+			errorMessage: "terminated",
+			timestamp: 2,
+		};
+		const reply = { role: "assistant", content: [{ type: "text", text: "Whole answer." }], timestamp: 3 };
+		let state = run(loaded(), [
+			{ type: "agent_start" },
+			{ type: "message_start", message: user },
+			{ type: "message_end", message: user },
+			{ type: "message_start", message: { ...failed, content: [] } },
+			{ type: "message_end", message: failed },
+			{ type: "agent_end", messages: [] },
+			{ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "terminated" },
+		]);
+		expect(state.messages).toEqual([user]);
+		expect(state.errorMessage).toBeUndefined();
+		expect(state.retry).toMatchObject({ attempt: 1, errorMessage: "terminated" });
+		state = run(state, [
+			{ type: "agent_start" },
+			{ type: "message_start", message: { ...reply, content: [] } },
+			{ type: "message_end", message: reply },
+			{ type: "auto_retry_end", success: true, attempt: 1 },
+		]);
+		expect(state.messages).toEqual([user, reply]);
+
+		// A run that starts after a failed one keeps it, whatever the new run retries.
+		state = run(state, [
+			{ type: "message_end", message: failed },
+			{ type: "agent_start" },
+			{ type: "auto_retry_start", attempt: 1, maxAttempts: 0, delayMs: 0, errorMessage: "Reconnecting" },
+		]);
+		expect(state.messages).toEqual([user, reply, failed]);
+	});
+
 	it("handles session replacement and close", () => {
 		let state = loaded();
 		state = run(state, [{ type: "session.replaced", previousSessionId: "s1", session: { ...summary, id: "s2" } }]);
@@ -534,6 +590,89 @@ describe("helpers", () => {
 		expect(usage).toMatchObject({ input: 2000, output: 20, cacheRead: 900, cacheWrite: 950, lastContext: 1010 });
 		expect(usage.cacheHitRate).toBeCloseTo(0.45);
 		expect(sessionUsage(loaded()).cacheHitRate).toBeUndefined();
+	});
+
+	it("ignores the usage of replies from before the latest compaction", () => {
+		const reply = (totalTokens: number, timestamp: number) => ({
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			usage: { input: totalTokens - 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens },
+			timestamp,
+		});
+		const compaction = { role: "compactionSummary", summary: "", tokensBefore: 900, timestamp: 50 };
+		// pi keeps the latest turns after its summary: their usage measured the old conversation.
+		let state = loaded({ messages: [compaction, reply(900, 40)] as SessionSnapshot["messages"] });
+		expect(sessionUsage(state)).toMatchObject({ lastContext: 0, output: 10 });
+		state = loaded({ messages: [compaction, reply(900, 40), reply(300, 60)] as SessionSnapshot["messages"] });
+		expect(sessionUsage(state).lastContext).toBe(300);
+		// Claude Code and OpenCode add the marker after the conversation it replaced.
+		state = loaded({ messages: [reply(900, 40), compaction] as SessionSnapshot["messages"] });
+		expect(sessionUsage(state).lastContext).toBe(0);
+	});
+
+	it("measures the context against the session's limit, else the model's window (1.64)", () => {
+		const reply = {
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			usage: { input: 90_000, output: 10_000, cacheRead: 0, cacheWrite: 0, totalTokens: 100_000 },
+			timestamp: 1,
+		};
+		const messages = [reply] as SessionSnapshot["messages"];
+		expect(
+			contextBudget(loaded({ messages, contextInfo: { autoCompaction: "runtime", contextWindow: 400_000 } })),
+		).toEqual({
+			used: 100_000,
+			window: 400_000,
+			budget: 400_000,
+			share: 0.25,
+		});
+		const limited = loaded({
+			messages,
+			contextInfo: { autoCompaction: "configured", contextWindow: 400_000, contextLimit: 200_000 },
+		});
+		expect(contextBudget(limited)).toEqual({
+			used: 100_000,
+			window: 400_000,
+			limit: 200_000,
+			budget: 200_000,
+			share: 0.5,
+		});
+		// A limit above the window does not raise it; without a window the limit is the budget.
+		expect(
+			contextBudget(
+				loaded({ contextInfo: { autoCompaction: "runtime", contextWindow: 128_000, contextLimit: 500_000 } }),
+			),
+		).toMatchObject({ budget: 128_000 });
+		expect(contextBudget(loaded({ contextInfo: { autoCompaction: "runtime", contextLimit: 150_000 } }))).toEqual({
+			used: 0,
+			limit: 150_000,
+			budget: 150_000,
+		});
+		expect(contextLimitPresets(64_000, 200_000)).toEqual([64_000, 100_000, 128_000]);
+		expect(contextLimitPresets(100_000)).toEqual([100_000, 128_000, 200_000, 256_000, 400_000, 500_000]);
+	});
+
+	it("prefers the context size the runtime reports to the usage of the last reply", () => {
+		const reply = {
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			usage: { input: 90, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 100 },
+			timestamp: 1,
+		};
+		let state = loaded({ messages: [reply] as SessionSnapshot["messages"] });
+		expect(sessionUsage(state).lastContext).toBe(100);
+		// Codex reports each model request of a running turn, before any reply carries usage.
+		state = run(state, [
+			{
+				type: "session.model",
+				contextInfo: { autoCompaction: "runtime", contextWindow: 1000, contextTokens: 250 },
+				thinkingLevel: "medium",
+			},
+		]);
+		expect(sessionUsage(state)).toMatchObject({ input: 90, output: 10, lastContext: 250 });
+		expect(sessionUsage(loaded({ contextInfo: { autoCompaction: "runtime", contextTokens: 40 } })).lastContext).toBe(
+			40,
+		);
 	});
 
 	it("extracts edit replacements", () => {

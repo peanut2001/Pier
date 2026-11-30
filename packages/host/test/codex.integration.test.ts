@@ -1,4 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +15,7 @@ import {
 	resolveSlash,
 	runBuiltin,
 	type SlashActions,
+	sessionUsage,
 	subagentList,
 	waitingForModelLabel,
 } from "@pier/chat-state";
@@ -143,6 +146,44 @@ describe("Codex runtime", () => {
 		expect(await client.request("fast.set", { sessionId: session.id })).toEqual({ enabled: false });
 	});
 
+	it("predicts the next prompt on an ephemeral prediction fork (1.76)", async () => {
+		await client.request("suggestions.set", { enabled: true });
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const rec = new Recorder();
+		await client.subscribe(session.id, rec.handler, { workspaceId: workspace.id });
+		await rec.waitForType("session.snapshot");
+		await client.request("session.prompt", { sessionId: session.id, text: "fix the bug" });
+		const frame = await rec.waitFor((f) => f.event.type === "session.suggestion" && f.event.text !== undefined);
+		expect(frame.event.text).toBe("Next after fix the bug");
+		// The fork ran read-only without approvals, thinking less, and was unloaded afterwards.
+		const forks = (await runtime().server().request("fake/predictions", {})) as Array<{
+			threadId: string;
+			loaded: boolean;
+			turn: Record<string, unknown>;
+		}>;
+		expect(forks).toHaveLength(1);
+		expect(forks[0]?.turn).toMatchObject({
+			effort: "low",
+			approvalPolicy: "never",
+			sandboxPolicy: { type: "readOnly", networkAccess: false },
+		});
+		expect(JSON.stringify(forks[0]?.turn.input)).toContain("Pier prompt suggestion");
+		await expect
+			.poll(async () => ((await runtime().server().request("fake/predictions", {})) as typeof forks)[0]?.loaded)
+			.toBe(false);
+		// Neither the transcript nor the thread list show the fork.
+		const snapshot = await client.request("session.snapshot", { sessionId: session.id });
+		expect(snapshot.suggestion).toBe("Next after fix the bug");
+		expect(JSON.stringify(snapshot.messages)).not.toContain("Pier prompt suggestion");
+		const { sessions } = await client.request("session.list", { workspaceId: workspace.id });
+		expect(sessions.map((s) => s.id)).toEqual([session.id]);
+
+		// The next prompt clears it.
+		const from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "Next after fix the bug" });
+		expect((await rec.waitForType("session.suggestion", from)).event).toEqual({ type: "session.suggestion" });
+	});
+
 	it("rejects Fast mode for other runtimes", async () => {
 		const { session } = await client.request("session.create", { workspaceId: workspace.id });
 		await expect(client.request("fast.set", { sessionId: session.id })).rejects.toMatchObject({ code: "UNSUPPORTED" });
@@ -180,7 +221,115 @@ describe("Codex runtime", () => {
 		await client.request("session.prompt", { sessionId: session.id, text: "hello" });
 		await rec.waitForType("agent_settled");
 		const snapshot = await client.request("session.snapshot", { sessionId: session.id });
-		expect(snapshot.contextInfo).toMatchObject({ autoCompaction: "runtime", contextWindow: 100_000 });
+		expect(snapshot.contextInfo).toEqual({ autoCompaction: "runtime", contextWindow: 100_000, contextTokens: 30 });
+	});
+
+	it("reports the context size of every model request while the turn runs", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec, state } = await open(session);
+		await client.request("session.prompt", { sessionId: session.id, text: "usage then reply" });
+		// The request that called the tool: 1200 input tokens (1000 cache reads, 150 cache writes) and 34 output.
+		await rec.waitFor(
+			(f) =>
+				f.event.type === "session.model" &&
+				(f.event.contextInfo as { contextTokens?: number } | undefined)?.contextTokens === 1234,
+		);
+		expect(state().runState).toBe("streaming");
+		expect(state().messages.some((m) => (m as { usage?: { totalTokens?: number } }).usage?.totalTokens)).toBe(false);
+		expect(sessionUsage(state()).lastContext).toBe(1234);
+		await rec.waitForType("agent_settled");
+		expect(sessionUsage(state()).lastContext).toBe(30);
+		const reply = state().messages.at(-1) as { usage?: Record<string, number> };
+		expect(reply.usage).toMatchObject({ input: 15, cacheRead: 5, cacheWrite: 0, output: 10, totalTokens: 30 });
+	});
+
+	it("loads threads with the context limit and reloads them when it changes (1.64)", async () => {
+		const loadedConfig = (threadId: string) =>
+			runtime()
+				.server()
+				.request<{ loaded: boolean; config: Record<string, unknown> | null }>("fake/loadedConfig", { threadId });
+		const { runtimes } = await client.request("runtime.list", {});
+		expect(runtimes.find((r) => r.id === "codex")?.capabilities.contextLimit).toEqual({
+			min: 64_000,
+			enforcement: "request",
+		});
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec, state } = await open(session);
+		expect(await loadedConfig(session.id)).toEqual({ loaded: true, config: null });
+
+		// Idle: the thread is unloaded and resumed with the limit right away.
+		const set = await client.request("contextLimit.set", {
+			sessionId: session.id,
+			limit: 80_000,
+			asDefault: true,
+		});
+		expect(set).toEqual({
+			// Codex reports the window with the first turn's usage.
+			contextInfo: { autoCompaction: "configured", contextLimit: 80_000, compactionThreshold: 80_000 },
+			defaultLimit: 80_000,
+		});
+		expect(await loadedConfig(session.id)).toEqual({
+			loaded: true,
+			config: { model_auto_compact_token_limit: 80_000 },
+		});
+		await client.request("session.prompt", { sessionId: session.id, text: "hello" });
+		await rec.waitForType("agent_settled");
+
+		// Running: the thread keeps its limit until the turn ends; the queued follow-up waits for the reload.
+		let from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "wait here" });
+		await expect.poll(() => state().runState).toBe("streaming");
+		await client.request("contextLimit.set", { sessionId: session.id, limit: 120_000 });
+		expect((await loadedConfig(session.id)).config).toEqual({ model_auto_compact_token_limit: 80_000 });
+		await client.request("session.followUp", { sessionId: session.id, text: "later" });
+		await client.request("session.steer", { sessionId: session.id, text: "now" });
+		await rec.waitFor(
+			(f) => f.event.type === "message_end" && JSON.stringify(f.event.message).includes("Reply to later"),
+			from,
+		);
+		expect(await loadedConfig(session.id)).toEqual({
+			loaded: true,
+			config: { model_auto_compact_token_limit: 120_000 },
+		});
+		expect(rec.types(from)).not.toContain("ui.notify");
+
+		// New threads start with the default; reopened ones with their own limit.
+		const { session: fresh } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		expect((await loadedConfig(fresh.id)).config).toEqual({ model_auto_compact_token_limit: 80_000 });
+		await rec.waitFor((f) => f.event.type === "session.status" && f.event.state === "idle", from);
+		await client.request("session.close", { sessionId: session.id });
+		from = rec.mark();
+		await client.request("session.open", { workspaceId: workspace.id, sessionId: session.id });
+		expect(await loadedConfig(session.id)).toEqual({
+			loaded: true,
+			config: { model_auto_compact_token_limit: 120_000 },
+		});
+		expect((await client.request("session.snapshot", { sessionId: session.id })).contextInfo?.contextLimit).toBe(
+			120_000,
+		);
+	});
+
+	it("restores the context size when a session is reopened or forked", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec } = await open(session);
+		await client.request("session.prompt", { sessionId: session.id, text: "hello" });
+		await rec.waitForType("agent_settled");
+		await client.request("session.close", { sessionId: session.id });
+		await client.request("session.open", { workspaceId: workspace.id, sessionId: session.id });
+		const reopened = await client.request("session.snapshot", { sessionId: session.id });
+		// The history Codex returns carries no usage; the size comes from the usage Codex replays.
+		expect(reopened.messages.some((m) => (m as { usage?: unknown }).usage)).toBe(false);
+		expect(reopened.contextInfo).toMatchObject({ contextWindow: 100_000, contextTokens: 30 });
+		expect(sessionUsage(applySnapshot(initialChatState(session.id, session), reopened)).lastContext).toBe(30);
+
+		const { points } = await client.request("session.forkPoints", { sessionId: session.id });
+		const forked = await client.request("session.fork", {
+			sessionId: session.id,
+			entryId: points[0]?.entryId ?? "",
+			position: "at",
+		});
+		const fork = await client.request("session.snapshot", { sessionId: forked.session.id });
+		expect(fork.contextInfo).toMatchObject({ contextTokens: 30 });
 	});
 
 	it("preserves Ultra in the model catalog and sends it as the native turn effort", async () => {
@@ -383,6 +532,46 @@ describe("Codex runtime", () => {
 		expect(compacted).toEqual({ summary: "", tokensBefore: 0 });
 	});
 
+	it("rewinds a thread in place with thread/revert (1.72)", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec, state } = await open(session);
+		const users = () =>
+			buildTranscript(state())
+				.filter((i) => i.kind === "user")
+				.map((i) => (i.kind === "user" ? i.text : ""));
+		const send = async (text: string) => {
+			const mark = rec.mark();
+			await client.request("session.prompt", { sessionId: session.id, text });
+			await rec.waitFor((f) => f.event.type === "session.status" && f.event.state === "idle", mark);
+		};
+		await send("one");
+		await send("two");
+		const { points } = await client.request("session.forkPoints", { sessionId: session.id });
+		expect(points.map((p) => p.text)).toEqual(["one", "two"]);
+
+		const rewound = await client.request("session.rewind", {
+			sessionId: session.id,
+			entryId: points[1]?.entryId ?? "",
+		});
+		expect(rewound.session.id).toBe(session.id);
+		await expect.poll(users).toEqual(["one"]);
+		const stored = await runtime().server().request<{ data: unknown[] }>("thread/turns/list", { threadId: session.id });
+		expect(stored.data).toHaveLength(1);
+		await send("two again");
+		expect(users()).toEqual(["one", "two again"]);
+		expect(rec.text()).toContain("Reply to two again");
+		const after = await client.request("session.forkPoints", { sessionId: session.id });
+		expect(after.points.map((p) => p.text)).toEqual(["one", "two again"]);
+
+		await client.request("session.rewind", { sessionId: session.id, entryId: after.points[0]?.entryId ?? "" });
+		await expect.poll(users).toEqual([]);
+		await send("fresh");
+		expect(users()).toEqual(["fresh"]);
+		await expect(
+			client.request("session.rewind", { sessionId: session.id, entryId: "turn-missing" }),
+		).rejects.toMatchObject({ code: "BAD_REQUEST" });
+	});
+
 	it("keeps activity visible after commentary completes, including a fresh snapshot", async () => {
 		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
 		const { rec, state } = await open(session);
@@ -487,6 +676,28 @@ describe("Codex runtime", () => {
 		expect(sessions.filter((s) => s.runtime === "codex").map((s) => s.id)).toEqual([session.id]);
 	});
 
+	it("drops what a response that broke off streamed before Codex requests it again", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec, state } = await open(session);
+		await client.request("session.prompt", { sessionId: session.id, text: "progress reconnect" });
+		await rec.waitForType("agent_settled");
+		await rec.waitFor((frame) => frame.event.type === "session.status" && frame.event.state === "idle");
+		expect(rec.types()).toContain("auto_retry_start");
+		const reply = state().messages.at(-1);
+		expect(reply).toMatchObject({
+			role: "assistant",
+			content: [
+				{ type: "text", text: "Progress reported.", completed: true },
+				{ type: "thinking", thinking: "Thinking", completed: true },
+				{ type: "text", text: "Reply to progress reconnect", completed: true },
+			],
+		});
+		expect(JSON.stringify(state().messages)).not.toMatch(/Cut off mid|Half a thought/);
+		const snapshot = await client.request("session.snapshot", { sessionId: session.id });
+		expect(state().messages).toEqual(snapshot.messages);
+		expect(state().errorMessage).toBeUndefined();
+	});
+
 	it("aborts a running turn", async () => {
 		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
 		const { rec, state } = await open(session);
@@ -498,5 +709,108 @@ describe("Codex runtime", () => {
 		await rec.waitFor((frame) => frame.event.type === "session.status" && frame.event.state === "idle");
 		expect(state().runState).toBe("idle");
 		expect(state().errorMessage).toBeUndefined();
+	});
+
+	describe("with a custom provider", () => {
+		let provider: Server;
+		let requests: Array<{ url: string | undefined; authorization: string | undefined }>;
+		let baseUrl: string;
+
+		beforeEach(async () => {
+			requests = [];
+			provider = createServer((req, res) => {
+				requests.push({ url: req.url, authorization: req.headers.authorization });
+				res.setHeader("Content-Type", "application/json");
+				res.end(
+					JSON.stringify({
+						data: [
+							{ id: "deepseek-flash", supported_endpoint_types: ["openai"] },
+							{ id: "deepseek-pro", supported_endpoint_types: ["openai"] },
+							{ id: "gpt-mini", supported_endpoint_types: ["openai", "openai-response"] },
+							{ id: "image-1", supported_endpoint_types: ["image-generation", "openai"] },
+						],
+					}),
+				);
+			});
+			await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
+			baseUrl = `http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`;
+		});
+		afterEach(() => new Promise<void>((resolve) => provider.close(() => resolve())));
+
+		/** Point Codex's (fake) configuration at the relay, like `config.toml` would. */
+		function configure(settings: Record<string, unknown>, url = baseUrl) {
+			writeFileSync(
+				join(codexDir, "config.json"),
+				JSON.stringify({
+					model_provider: "relay",
+					model_providers: {
+						relay: {
+							name: "Relay",
+							base_url: url,
+							wire_api: "responses",
+							experimental_bearer_token: "sk-relay",
+							query_params: { "api-version": "1" },
+						},
+					},
+					...settings,
+				}),
+			);
+			runtime().configChanged();
+		}
+
+		/** The model a prompt in the session runs with. */
+		async function promptModel(session: SessionSummary): Promise<unknown> {
+			const { rec } = await open(session);
+			await client.request("session.prompt", { sessionId: session.id, text: "hello" });
+			await rec.waitForType("agent_settled");
+			const last = await runtime().server().request<Record<string, unknown>>("fake/lastTurn", { threadId: session.id });
+			return last?.model;
+		}
+
+		it("lists the provider's models, the configured model first, and runs turns with it", async () => {
+			configure({ model: "deepseek-pro", model_context_window: 500000 });
+			const models = await client.request("model.list", { workspaceId: workspace.id, runtime: "codex" });
+			expect(models.models.map((m) => m.id)).toEqual(["deepseek-pro", "deepseek-flash", "gpt-mini"]);
+			expect(models).toMatchObject({
+				current: { id: "deepseek-pro", reasoning: false, thinkingLevels: ["off"], contextWindow: 500000 },
+				thinkingLevel: "off",
+			});
+			// A model of Codex's catalog keeps its description.
+			expect(models.models[2]).toMatchObject({
+				id: "gpt-mini",
+				description: "Small and fast.",
+				thinkingLevels: ["low"],
+			});
+			expect(requests).toEqual([{ url: "/v1/models?api-version=1", authorization: "Bearer sk-relay" }]);
+
+			const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+			expect(await promptModel(session)).toBe("deepseek-pro");
+			expect(
+				await client.request("model.set", { sessionId: session.id, provider: "codex", modelId: "deepseek-flash" }),
+			).toMatchObject({ model: { id: "deepseek-flash" } });
+			await expect(
+				client.request("model.set", { sessionId: session.id, provider: "codex", modelId: "gpt-test" }),
+			).rejects.toThrow(/Unknown model/);
+		});
+
+		it("starts threads on the provider's first model when no model is configured", async () => {
+			configure({});
+			const models = await client.request("model.list", { workspaceId: workspace.id, runtime: "codex" });
+			expect(models.current?.id).toBe("deepseek-flash");
+			const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+			expect(await promptModel(session)).toBe("deepseek-flash");
+		});
+
+		it("falls back to Codex's catalog with the configured model when the provider lists none", async () => {
+			const closed = createServer();
+			await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+			const port = (closed.address() as AddressInfo).port;
+			await new Promise<void>((resolve) => closed.close(() => resolve()));
+			configure({ model: "deepseek-pro" }, `http://127.0.0.1:${port}/v1`);
+			const models = await client.request("model.list", { workspaceId: workspace.id, runtime: "codex" });
+			expect(models.models.map((m) => m.id)).toEqual(["deepseek-pro", "gpt-test", "gpt-mini"]);
+			const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+			expect(await promptModel(session)).toBe("deepseek-pro");
+		});
 	});
 });

@@ -6,6 +6,8 @@
 @import "./styles/workbench.css";
 @import "./styles/home.css";
 @import "./styles/scheduled-tasks.css";
+@import "./styles/usage.css";
+@import "./styles/studio.css";
 @import "./styles/session.css";
 @import "./styles/transcript.css";
 @import "./styles/tools.css";
@@ -18,9 +20,12 @@
 @import "./styles/update.css";
 @import "./styles/settings.css";
 @import "./styles/files.css";
+@import "./styles/side-panel.css";
+@import "./styles/browser.css";
 @import "./styles/git.css";
 @import "./styles/account.css";
 @import "./styles/terminal.css";
+@import "./styles/host-hub.css";
 @import "./styles/extensions.css";
 @import "./styles/pi-settings.css";
 @import "./styles/statusbar.css";

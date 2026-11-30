@@ -12,6 +12,7 @@ import {
 import {
 	ChannelError,
 	ConnectInitiator,
+	type FrameCompression,
 	generateKeyPair,
 	type KeyPair,
 	keyFingerprint,
@@ -22,10 +23,12 @@ import {
 	type PairingRequest,
 	PierProtocolError,
 	type RemoteAccessStatus,
+	type SessionSnapshot,
 	type UiRequest,
 	type WorkspaceInfo,
 } from "@pier/protocol";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { zlibFrameCompression } from "../src/remote/compression.ts";
 import { fauxAssistantMessage, fauxToolCall, Recorder, startTestHost, type TestHost } from "./helpers.ts";
 
 const posixShell = process.platform !== "win32";
@@ -107,7 +110,12 @@ describe("remote access", () => {
 		return outcome;
 	}
 
-	function phoneClient(outcome: PairingOutcome, keys: KeyPair = phoneKeys, wire?: string[]): PierClient {
+	function phoneClient(
+		outcome: PairingOutcome,
+		keys: KeyPair = phoneKeys,
+		wire?: string[],
+		compression?: FrameCompression,
+	): PierClient {
 		return new PierClient({
 			url: "pier-secure://host",
 			client: { name: "pier-mobile", version: "0.2.0", platform: "android" },
@@ -118,9 +126,48 @@ describe("remote access", () => {
 				hostPublicKey: outcome.hostPublicKey,
 				deviceKeyPair: keys,
 				...(wire ? { createWebSocket: capturingFactory(wire) } : {}),
+				...(compression ? { compression } : {}),
 			}),
 		});
 	}
+
+	it("compresses large frames for devices that accept compressed frames", async () => {
+		const answer = Array.from({ length: 400 }, (_, i) => `Line ${i}: the session transcript repeats itself.`).join(
+			"\n",
+		);
+		t.faux.setResponses([fauxAssistantMessage(answer)]);
+		const { session } = await desktop.request("session.create", { workspaceId: workspace.id });
+		const run = new Recorder();
+		await desktop.subscribe(session.id, run.handler);
+		await desktop.request("session.prompt", { sessionId: session.id, text: "long answer" });
+		await run.waitForType("agent_settled");
+		const expected = await desktop.request("session.snapshot", { sessionId: session.id });
+
+		const outcome = await pair();
+		/** The snapshot a phone receives, and the size of the largest frame on its wire. */
+		const load = async (compression?: FrameCompression) => {
+			const wire: string[] = [];
+			const phone = phoneClient(outcome, phoneKeys, wire, compression);
+			try {
+				await phone.connect();
+				const rec = new Recorder();
+				await phone.subscribe(session.id, rec.handler);
+				const frame = await rec.waitForType("session.snapshot");
+				return {
+					snapshot: frame.event.snapshot as SessionSnapshot,
+					largest: Math.max(...wire.map((w) => w.length)),
+				};
+			} finally {
+				phone.close();
+			}
+		};
+		const plain = await load();
+		const compressed = await load(zlibFrameCompression);
+		expect(plain.snapshot.messages).toEqual(expected.messages);
+		expect(compressed.snapshot.messages).toEqual(expected.messages);
+		expect(plain.largest).toBeGreaterThan(answer.length);
+		expect(compressed.largest).toBeLessThan(plain.largest / 4);
+	});
 
 	it("previews a host screenshot through the encrypted paired connection", async () => {
 		const path = join(t.root, "screen.png");
@@ -224,12 +271,27 @@ describe("remote access", () => {
 		expect((await phone.request("provider.list")).providers.length).toBeGreaterThan(0);
 		expect(await phone.request("workspace.remove", { workspaceId: added.id })).toEqual({ removed: true });
 
-		// Who can reach this computer stays local-only: devices, pairing, remote access, peers.
+		// Inspect the selected host, without granting authority to change who may reach it (1.55).
+		expect(await phone.request("device.list")).toEqual(await desktop.request("device.list"));
+		expect(await phone.request("remote.status")).toEqual(await desktop.request("remote.status"));
+		expect(await phone.request("peer.list")).toEqual(await desktop.request("peer.list"));
+		t.host.recordLog("remote-settings diagnostic marker");
+		t.host.recordLog("request https://example.test/path?token=secret-value password=hidden-value");
+		const logs = await phone.request("host.logs");
+		expect(logs.lines).toContain("remote-settings diagnostic marker");
+		expect(logs).toEqual(await desktop.request("host.logs"));
+		expect(logs.lines.join("\n")).not.toMatch(/secret-value|hidden-value/);
+		expect(logs.lines.some((line) => line.includes("remote access listening"))).toBe(true);
+
+		// Mutation and pairing remain local-only, including removal of the current device.
 		for (const call of [
-			phone.request("device.list"),
+			phone.request("device.revoke", { deviceId: outcome.deviceId }),
+			phone.request("device.rename", { deviceId: outcome.deviceId, name: "Changed" }),
 			phone.request("pairing.start"),
+			phone.request("pairing.cancel"),
+			phone.request("pairing.respond", { requestId: "not-pending", accept: true }),
 			phone.request("remote.configure", { enabled: false }),
-			phone.request("peer.list"),
+			phone.request("peer.remove", { peerId: "other-host" }),
 			// Listening on this computer for another computer's browser sign-in.
 			phone.request("loopback.open"),
 		]) {

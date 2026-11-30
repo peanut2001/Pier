@@ -128,6 +128,10 @@ export function agentRuntimeLabel(id: AgentRuntimeId | undefined): string {
 			return "Claude Code";
 		case "codex":
 			return "Codex";
+		case "opencode":
+			return "OpenCode";
+		case "hermes":
+			return "Hermes";
 		default:
 			return id;
 	}

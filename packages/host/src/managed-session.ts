@@ -20,10 +20,13 @@ import {
 	type UiResponse,
 	type WireEvent,
 	type WorkspaceInfo,
+	withoutThinkingTags,
 } from "@pier/protocol";
 import { evaluateToolCall } from "./approval/policy.ts";
+import { clientEvent, clientMessage, clientMessages } from "./client-messages.ts";
 import { DEFAULT_EVENT_LOG_CAPACITY, EventLog } from "./event-log.ts";
 import { truncateInput } from "./pi/approval-extension.ts";
+import { cleanSuggestion } from "./runtimes/prompt-suggestion.ts";
 import { type SubagentRuntimeHooks, SubagentTracker, type SubagentTranscript } from "./runtimes/subagents.ts";
 import { SessionLock } from "./session-lock.ts";
 import { UiBridge } from "./ui-bridge.ts";
@@ -32,6 +35,12 @@ export interface SessionSubscriber {
 	readonly connectionId: string;
 	send(frame: EventFrame): void;
 }
+
+/**
+ * Smallest context limit (1.64) of most runtimes: below it the system prompt, tools and the recent
+ * conversation kept by a compaction leave too little room, and every turn would compact again.
+ */
+export const MIN_CONTEXT_LIMIT = 64_000;
 
 interface SubscriberEntry {
 	subscriber: SessionSubscriber;
@@ -58,6 +67,12 @@ export interface ManagedSessionOptions {
 	onActivity?: (session: ManagedSession) => void;
 	/** Whether a session id is archived (`session.archive`). */
 	isArchived?: (sessionId: string) => boolean;
+	/** Context limit the session starts with (`contextLimit.set`, 1.64). */
+	contextLimit?: number;
+	/** Move a session file to Pier's trash, as `session.delete` does; returns where it went. */
+	trashFile?: (file: string) => string;
+	/** Whether to predict the user's next prompt after each reply (`suggestions.set`, 1.76); off without it. */
+	promptSuggestions?: () => boolean;
 }
 
 /** Summary fields a runtime reports about its session; the base class adds the live state. */
@@ -121,9 +136,16 @@ export abstract class ManagedSession {
 	protected disposed = false;
 	/** Subagents the session's agent started (1.54). */
 	protected readonly subagents: SubagentTracker;
+	/** The session's context limit in tokens (`contextLimit.set`, 1.64); the model's window without one. */
+	protected contextLimit: number | undefined;
+	/** The predicted next prompt (`session.suggestion`, 1.76). */
+	private suggestion: string | undefined;
+	/** The prediction in progress, if any: aborted when it is no longer wanted. */
+	private predicting: AbortController | undefined;
 	lastActivity = Date.now();
 
 	protected constructor(protected readonly options: ManagedSessionOptions) {
+		this.contextLimit = options.contextLimit;
 		this.log = new EventLog(options.eventLogCapacity ?? DEFAULT_EVENT_LOG_CAPACITY);
 		this.subagents = new SubagentTracker(
 			(event) => this.emit(event),
@@ -200,13 +222,66 @@ export abstract class ManagedSession {
 		if (next === this.runState) return;
 		this.runState = next;
 		this.emit({ type: "session.status", state: next });
+		// A new run makes the prediction about the last one stale.
+		if (next !== "idle") this.clearSuggestion();
 		this.options.onActivity?.(this);
+	}
+
+	// ---------------------------------------------------------------- prompt suggestions (1.76)
+
+	/** Whether the user wants the next prompt predicted (`suggestions.set`). */
+	protected get suggestionsEnabled(): boolean {
+		return this.options.promptSuggestions?.() ?? false;
+	}
+
+	/**
+	 * Predict the next prompt with `predict`, which resolves to the model's answer (or undefined):
+	 * replaces an earlier prediction, and is dropped when a run starts or the session closes first.
+	 * Errors are the runtime's to report; the session just shows no suggestion.
+	 */
+	protected suggestNext(predict: (signal: AbortSignal) => Promise<string | undefined>): void {
+		if (!this.suggestionsEnabled || this.disposed || this.runState !== "idle") return;
+		this.clearSuggestion();
+		const abort = new AbortController();
+		this.predicting = abort;
+		void predict(abort.signal)
+			.then((text) => {
+				if (this.predicting === abort && !abort.signal.aborted) this.offerSuggestion(text);
+			})
+			.catch(() => undefined)
+			.finally(() => {
+				if (this.predicting === abort) this.predicting = undefined;
+			});
+	}
+
+	/** Show a predicted next prompt, unless a run started meanwhile or suggestions are off. */
+	protected offerSuggestion(text: string | undefined): void {
+		const suggestion = cleanSuggestion(text);
+		if (!suggestion || !this.suggestionsEnabled || this.disposed || this.runState !== "idle") return;
+		if (suggestion === this.suggestion) return;
+		this.suggestion = suggestion;
+		this.emit({ type: "session.suggestion", text: suggestion });
+	}
+
+	/** Drop the current suggestion and stop a prediction in progress. */
+	protected clearSuggestion(): void {
+		const predicting = this.predicting;
+		this.predicting = undefined;
+		predicting?.abort();
+		if (this.suggestion === undefined) return;
+		this.suggestion = undefined;
+		this.emit({ type: "session.suggestion" });
+	}
+
+	/** The prompt suggestion setting changed (`suggestions.set`). */
+	promptSuggestionsChanged(enabled: boolean): void {
+		if (!enabled) this.clearSuggestion();
 	}
 
 	/** Append an event to the log and fan it out to subscribers. */
 	protected emit(event: WireEvent | PierSessionEvent, sessionId: string = this.id): void {
 		if (this.disposed) return;
-		const entry = this.log.append(event as WireEvent);
+		const entry = this.log.append(clientEvent(event as WireEvent));
 		const frame: EventFrame = { type: "evt", sessionId, seq: entry.seq, event: entry.event };
 		for (const subscriber of this.subscribers.values()) this.deliver(subscriber, frame);
 	}
@@ -286,17 +361,21 @@ export abstract class ManagedSession {
 		};
 	}
 
-	/** Everything needed to render the session; without the first messages when `known` matches them. */
+	/**
+	 * Everything needed to render the session; without the first messages when `known` matches them.
+	 * Messages leave out provider data clients never use (`clientMessage`), here and in events alike.
+	 */
 	snapshot(known?: KnownMessages): SessionSnapshot {
 		const c = this.content();
-		const from = knownPrefix(c.messages, known);
+		const messages = clientMessages(c.messages);
+		const from = knownPrefix(messages, known);
 		return {
 			session: this.summary(),
 			seq: this.log.currentSeq,
 			epoch: this.log.epoch,
-			messages: from ? c.messages.slice(from) : c.messages,
+			messages: from ? messages.slice(from) : messages,
 			...(from ? { messagesFrom: from } : {}),
-			...(c.streamingMessage ? { streamingMessage: c.streamingMessage } : {}),
+			...(c.streamingMessage ? { streamingMessage: clientMessage(c.streamingMessage) } : {}),
 			pendingToolCalls: c.pendingToolCalls,
 			pendingUi: this.bridge.pendingRequests,
 			queue: this.queue(),
@@ -304,6 +383,7 @@ export abstract class ManagedSession {
 			...(c.contextInfo ? { contextInfo: c.contextInfo } : {}),
 			thinkingLevel: c.thinkingLevel,
 			...(c.fastMode !== undefined ? { fastMode: c.fastMode } : {}),
+			...(this.suggestion !== undefined ? { suggestion: this.suggestion } : {}),
 			statuses: Object.fromEntries(this.bridge.statuses),
 			widgets: Object.fromEntries(this.bridge.widgets),
 			...(this.bridge.title ? { title: this.bridge.title } : {}),
@@ -408,6 +488,56 @@ export abstract class ManagedSession {
 		return Promise.reject(this.unsupported("Fast mode"));
 	}
 
+	/** The session's context limit (1.64), or `undefined` when it follows the model's window. */
+	get limit(): number | undefined {
+		return this.contextLimit;
+	}
+
+	/**
+	 * Limit the session's context (`contextLimit.set`, 1.64): the runtime compacts the conversation
+	 * before it grows past `limit` tokens; `undefined` follows the model's window again. Clients learn
+	 * the new state from a `session.model` event.
+	 */
+	async setContextLimit(limit: number | undefined): Promise<SessionContextInfo> {
+		const support = this.capabilities.contextLimit;
+		if (!support) throw this.unsupported("context limits");
+		if (limit !== undefined && limit < support.min) {
+			throw new PierProtocolError(
+				"BAD_REQUEST",
+				`${runtimeName(this.runtimeId)} needs a context limit of at least ${support.min} tokens`,
+			);
+		}
+		this.lastActivity = Date.now();
+		const previous = this.contextLimit;
+		if (limit !== previous) {
+			this.contextLimit = limit;
+			try {
+				await this.applyContextLimit(previous);
+			} catch (error) {
+				this.contextLimit = previous;
+				throw error;
+			}
+		}
+		const c = this.content();
+		const contextInfo = c.contextInfo ?? this.withContextLimit({ autoCompaction: "runtime" });
+		this.emit({
+			type: "session.model",
+			...(c.model ? { model: c.model } : {}),
+			contextInfo,
+			thinkingLevel: c.thinkingLevel,
+		});
+		return contextInfo;
+	}
+
+	/** Make the runtime follow `this.contextLimit`, which was `previous`. Throw to keep `previous`. */
+	protected applyContextLimit(_previous: number | undefined): Promise<void> | void {}
+
+	/** `info` with the session's context limit. */
+	protected withContextLimit(info: SessionContextInfo): SessionContextInfo {
+		const { contextLimit: _previous, ...rest } = info;
+		return this.contextLimit === undefined ? rest : { ...rest, contextLimit: this.contextLimit };
+	}
+
 	/** Slash commands the runtime handles when they arrive as a prompt. */
 	commands(): SessionCommandInfo[] | Promise<SessionCommandInfo[]> {
 		return [];
@@ -419,6 +549,28 @@ export abstract class ManagedSession {
 
 	forkPoints(): Array<{ entryId: string; text: string }> | Promise<Array<{ entryId: string; text: string }>> {
 		throw this.unsupported("forking");
+	}
+
+	/**
+	 * Go back in this session to just before the user message `entryId` (one of `forkPoints`, 1.72):
+	 * the message and everything after it leave the conversation, the next prompt continues from
+	 * the message before it. The conversation changed under every event logged so far, so the log
+	 * starts over and subscribers get a new snapshot.
+	 */
+	async rewind(entryId: string): Promise<void> {
+		if (!this.capabilities.rewind) throw this.unsupported("rewinding");
+		if (this.busy) throw new PierProtocolError("CONFLICT", "Wait for the agent to finish before rewinding");
+		await this.rewindTo(entryId);
+		this.lastActivity = Date.now();
+		this.clearSuggestion();
+		this.resetLog();
+		this.sendSnapshotToAll();
+		this.options.onActivity?.(this);
+	}
+
+	/** Runtime part of `rewind`: drop `entryId` and what follows it from the conversation. */
+	protected rewindTo(_entryId: string): Promise<void> {
+		return Promise.reject(this.unsupported("rewinding"));
 	}
 
 	respondUi(requestId: string, response: UiResponse, by: string): boolean {
@@ -449,6 +601,8 @@ export abstract class ManagedSession {
 	async dispose(reason: "idle" | "closed" | "deleted" | "host_shutdown"): Promise<void> {
 		if (this.disposed) return;
 		this.bridge.cancelAll();
+		this.predicting?.abort();
+		this.predicting = undefined;
 		this.emit({ type: "session.closed", reason });
 		this.disposed = true;
 		this.subagents.dispose();
@@ -469,9 +623,25 @@ export function runtimeName(id: AgentRuntimeId): string {
 			return "Claude Code";
 		case "codex":
 			return "Codex";
+		case "opencode":
+			return "OpenCode";
+		case "hermes":
+			return "Hermes";
 		default:
 			return id;
 	}
+}
+
+/** Text of an assistant reply, without the thinking some models write into it as `<thinking>` tags. */
+export function replyText(content: unknown): string {
+	if (typeof content === "string") return withoutThinkingTags(content);
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((part) =>
+			part && typeof part === "object" && part.type === "text" ? withoutThinkingTags(String(part.text ?? "")) : "",
+		)
+		.filter(Boolean)
+		.join(" ");
 }
 
 export function textOf(content: unknown): string {

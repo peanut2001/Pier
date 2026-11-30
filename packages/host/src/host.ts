@@ -1,12 +1,14 @@
 import { timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { normalizeUpdateMirror } from "@pier/client";
 import { keyFingerprint } from "@pier/crypto";
 import {
 	type AccountLine,
 	type AgentConfigRuntime,
 	type AgentConfigScope,
+	type AgentInstallationResult,
 	type AppUpdateStatus,
 	type EventFrame,
 	type ExtensionReloadSummary,
@@ -45,17 +47,24 @@ import {
 	type RequestHandler,
 	type Transport,
 } from "./connection.ts";
+import { ContextLimitStore } from "./context-limits.ts";
+import { DiagnosticLog } from "./diagnostic-log.ts";
 import { GitService, samePath } from "./git.ts";
-import { listHostDirectories } from "./host-directories.ts";
+import { HermesRuntime, type HermesRuntimeOptions } from "./hermes/hermes-runtime.ts";
+import { absoluteHostDirectory, listHostDirectories } from "./host-directories.ts";
+import { hostFileTarget } from "./host-files.ts";
 import { HostProcessManager } from "./host-processes.ts";
 import { HostStatsSampler } from "./host-stats.ts";
 import { errorMessage, type ManagedSession } from "./managed-session.ts";
+import { ModelPriceSync } from "./model-price-sync.ts";
 import { LoopbackRelays } from "./oauth-loopback.ts";
+import { OpenCodeRuntime, type OpenCodeRuntimeOptions, opencodeConfigDir } from "./opencode/opencode-runtime.ts";
 import { detectPackageManagers } from "./package-managers.ts";
 import {
 	accountPath,
 	archivedSessionsPath,
 	configPath,
+	contextLimitsPath,
 	defaultPierDir,
 	extensionTrashDir,
 	locksDir,
@@ -65,18 +74,24 @@ import {
 import { PeerManager, type PeerManagerOptions } from "./peers/peers.ts";
 import { addPeerOverSsh, type SshAddHooks } from "./peers/ssh/add.ts";
 import { AccountManager } from "./pi/account.ts";
-import { PI_VERSION, PiEnvironment, type PiEnvironmentOptions } from "./pi/environment.ts";
+import { PiEnvironment, type PiEnvironmentOptions } from "./pi/environment.ts";
 import { ExtensionManager, type ExtensionTarget } from "./pi/extensions.ts";
+import { PiInstaller, type PiInstallerOptions } from "./pi/installer.ts";
+import { ModelPrices } from "./pi/model-prices.ts";
 import { NewApiManager, type NewApiManagerOptions } from "./pi/newapi.ts";
 import { PackageCatalog, type PackageCatalogOptions } from "./pi/package-catalog.ts";
 import { PiRuntime } from "./pi/pi-runtime.ts";
 import { ProviderManager } from "./pi/providers.ts";
+import { PI_PATH_OVERRIDE, PiLoader } from "./pi/sdk.ts";
 import { PiSettingsFiles } from "./pi/settings-files.ts";
 import { LocalPortForwards } from "./ports/forwards.ts";
 import { HostPortSampler } from "./ports/listening.ts";
+import { realPathSync } from "./real-path.ts";
 import { RemoteAccess, type RemoteAccessOptions } from "./remote/remote-access.ts";
 import { AgentConfigFiles } from "./runtimes/agent-config.ts";
-import { AgentInstaller, type AgentInstallerOptions } from "./runtimes/installation.ts";
+import { ClaudePlugins } from "./runtimes/claude-plugins.ts";
+import { AgentInstaller, type AgentInstallerOptions, type InstallableRuntime } from "./runtimes/installation.ts";
+import { configureInstallationPath } from "./runtimes/installation-path.ts";
 import { McpManager } from "./runtimes/mcp.ts";
 import { testMcp } from "./runtimes/mcp-client.ts";
 import { SkillManager } from "./runtimes/skills.ts";
@@ -84,10 +99,11 @@ import { ScheduledTasks } from "./scheduled-tasks.ts";
 import { SessionArchiveStore } from "./session-archive.ts";
 import { SessionPool } from "./session-pool.ts";
 import { needsTitle, summarizeTitle } from "./session-titles.ts";
-import type { AppShell, AppUpdater, ShellMethod } from "./shell.ts";
+import type { AppShell, AppUpdater, ShellMethod, TerminalProvider } from "./shell.ts";
 import { SpeechService } from "./speech.ts";
 import { standaloneExecutable } from "./standalone/self.ts";
 import { HostTerminals } from "./terminals.ts";
+import { UsageStatsCollector } from "./usage-stats.ts";
 import {
 	authorizeWorkspaceFilePreview,
 	createWorkspaceDirectory,
@@ -103,7 +119,31 @@ import {
 import { transferWorkspacePath } from "./workspace-path-transfers.ts";
 import { WorkspaceUploads } from "./workspace-uploads.ts";
 
-export const PIER_HOST_VERSION = "0.2.65";
+export const PIER_HOST_VERSION = "0.3.18";
+
+/** Methods that need the pi SDK: model providers, the default model and pi packages. */
+const PI_METHODS: ReadonlySet<MethodName> = new Set<MethodName>([
+	"provider.list",
+	"provider.login",
+	"provider.loginRespond",
+	"provider.loginCancel",
+	"provider.logout",
+	"provider.saveCustom",
+	"provider.removeCustom",
+	"provider.probeModels",
+	"model.setDefault",
+	"extension.list",
+	"extension.install",
+	"extension.remove",
+	"extension.update",
+	"extension.checkUpdates",
+	"extension.setEnabled",
+	"extension.delete",
+]);
+
+function agentPathOverride(runtime: InstallableRuntime): string {
+	return runtime === "codex" ? "PIER_CODEX_PATH" : runtime === "opencode" ? "PIER_OPENCODE_PATH" : "PIER_CLAUDE_PATH";
+}
 
 /**
  * How the single-file Pier running without its desktop (`pier run` or the installed service)
@@ -156,22 +196,41 @@ export interface PierHostOptions {
 	/** Native updater for an installed standalone service. */
 	updater?: AppUpdater;
 	/**
+	 * Terminals the host runs itself without the desktop app (`pty-terminals.ts`); the app's
+	 * `shell` runs its own instead.
+	 */
+	terminals?: TerminalProvider;
+	/**
 	 * Agent runtimes besides pi (1.22). Each is on by default and available when its CLI is
 	 * installed; `false` turns one off.
 	 */
 	agents?: {
 		claudeCode?: ClaudeCodeRuntimeOptions | false;
 		codex?: CodexRuntimeOptions | false;
+		opencode?: OpenCodeRuntimeOptions | false;
+		hermes?: HermesRuntimeOptions | false;
 	};
 	/**
-	 * Configuration directories of Claude Code and Codex for `agentConfig.*` (tests). Default to
-	 * the runtimes' own (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, else `~/.claude` / `~/.codex`).
+	 * Configuration directories of Claude Code, Codex and OpenCode for `agentConfig.*` (tests).
+	 * Default to the runtimes' own (`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `XDG_CONFIG_HOME`, else
+	 * `~/.claude` / `~/.codex` / `~/.config/opencode`).
 	 */
 	agentConfigDirs?: Partial<Record<AgentConfigRuntime, string>>;
 	/** Shared skill home (tests); defaults to the current user's home. */
 	resourceHome?: string;
 	/** Installer dependencies for tests; production always downloads official native releases. */
-	agentInstaller?: Pick<AgentInstallerOptions, "fetch" | "probe" | "homeDirectory" | "configurePath">;
+	agentInstaller?: Pick<
+		AgentInstallerOptions,
+		"fetch" | "probe" | "homeDirectory" | "configurePath" | "opencodeTarget"
+	>;
+	/** pi's installer (tests: a fake command runner). */
+	piInstaller?: Pick<PiInstallerOptions, "fetch" | "run" | "platform" | "findNode">;
+	/**
+	 * Reads the user's PATH again and adds its new entries to this process (main.ts: the registry on
+	 * Windows, the login shell on macOS / Linux unless the Host started in a terminal). Run before
+	 * installing pi, so a Node.js installed while the Host runs is found without a restart.
+	 */
+	refreshPath?: () => Promise<string[] | undefined>;
 	browser?: BrowserOptions;
 	remoteBrowser?: RemoteBrowserOptions;
 	/**
@@ -192,6 +251,8 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"mcp.setEnabled",
 	"mcp.delete",
 	"mcp.test",
+	"plugins.setEnabled",
+	"plugins.uninstall",
 	"tunnel.open",
 	"browser.remoteOpen",
 	"browser.remoteClose",
@@ -212,6 +273,7 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"session.archive",
 	"session.cleanup",
 	"session.fork",
+	"session.rewind",
 	"session.rename",
 	"session.prompt",
 	"session.steer",
@@ -223,6 +285,7 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"model.set",
 	"thinking.set",
 	"fast.set",
+	"contextLimit.set",
 	"ui.respond",
 	// Managing the computer (open to paired devices since 1.10).
 	"workspace.add",
@@ -235,6 +298,13 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"workspace.deletePath",
 	"workspace.transferPath",
 	"workspace.uploadStart",
+	"host.uploadStart",
+	"host.readFile",
+	"host.writeFile",
+	"host.createFile",
+	"host.createDirectory",
+	"host.deletePath",
+	"host.transferPath",
 	"workspace.uploadFinish",
 	"model.setDefault",
 	"provider.login",
@@ -255,7 +325,10 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"extension.setEnabled",
 	"extension.delete",
 	"update.install",
+	"update.setMirror",
 	"runtime.install",
+	"runtime.setAutoUpdate",
+	"suggestions.set",
 	"speech.configure",
 	"settings.update",
 	"settings.write",
@@ -280,6 +353,9 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"terminal.open",
 ]);
 
+/** `browser.remoteControl` operations recorded in the audit log (1.67). */
+const AUDITED_BROWSER_CONTROLS = new Set(["navigate", "newTab", "pick", "capture"]);
+
 function auditDetail(method: MethodName, params: Record<string, unknown>): Record<string, unknown> | undefined {
 	switch (method) {
 		case "host.killProcess":
@@ -293,6 +369,10 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 		case "mcp.delete":
 		case "mcp.test":
 			return { runtime: params.runtime, scope: params.scope, name: params.name, workspaceId: params.workspaceId };
+		case "plugins.setEnabled":
+			return { runtime: params.runtime, id: params.id, enabled: params.enabled, workspaceId: params.workspaceId };
+		case "plugins.uninstall":
+			return { runtime: params.runtime, id: params.id, keepData: params.keepData, workspaceId: params.workspaceId };
 		case "tunnel.open":
 			return { host: params.host, port: params.port };
 		case "browser.remoteOpen":
@@ -302,6 +382,8 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 			return { workspaceId: params.workspaceId, browserId: params.browserId };
 		case "browser.action":
 			return { workspaceId: params.workspaceId, action: (params.command as { action?: string })?.action };
+		case "browser.remoteControl":
+			return { browserId: params.browserId, op: (params.command as { op?: string })?.op };
 		case "task.create":
 			return { workspaceId: params.workspaceId, runtime: params.runtime };
 		case "task.update":
@@ -314,6 +396,10 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 			return { runId: params.runId };
 		case "runtime.install":
 			return { runtime: params.runtime, ...(params.source ? { source: params.source } : {}) };
+		case "runtime.setAutoUpdate":
+			return { runtime: params.runtime, enabled: params.enabled };
+		case "suggestions.set":
+			return { enabled: params.enabled };
 		case "session.prompt":
 		case "session.steer":
 		case "session.followUp":
@@ -338,6 +424,8 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 			return { level: params.level };
 		case "fast.set":
 			return { enabled: params.enabled };
+		case "contextLimit.set":
+			return { limit: params.limit, ...(params.asDefault ? { asDefault: true } : {}) };
 		case "workspace.add":
 			return { path: params.path, ...(params.policy ? { policy: params.policy } : {}) };
 		case "workspace.remove":
@@ -382,6 +470,28 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 				path: params.path,
 				bytes: params.size,
 				...(params.overwrite ? { overwrite: true } : {}),
+			};
+		case "host.readBytes":
+		case "host.uploadStart":
+		case "host.readFile":
+		case "host.createFile":
+		case "host.createDirectory":
+		case "host.deletePath":
+			return { directory: params.directory, path: params.path };
+		case "host.writeFile":
+			return {
+				directory: params.directory,
+				path: params.path,
+				bytes: typeof params.text === "string" ? Buffer.byteLength(params.text) : 0,
+			};
+		case "host.transferPath":
+			return {
+				directory: params.directory,
+				path: params.path,
+				destinationDirectory: params.destinationDirectory,
+				destinationPath: params.destinationPath,
+				mode: params.mode,
+				overwrite: params.overwrite === true,
 			};
 		case "workspace.uploadFinish":
 			return { uploadId: params.uploadId };
@@ -522,16 +632,21 @@ export class PierHost implements RequestHandler {
 	readonly packageCatalog: PackageCatalog;
 	readonly settings: PiSettingsFiles;
 	readonly agentConfig: AgentConfigFiles;
+	readonly claudePlugins: ClaudePlugins;
 	readonly skills: SkillManager;
 	readonly mcp: McpManager;
 	readonly agentInstaller: AgentInstaller;
+	readonly piInstaller: PiInstaller;
 	readonly peers: PeerManager;
+	private readonly diagnostics = new DiagnosticLog();
 	private readonly log: (message: string) => void;
 	private readonly sessionTitles: boolean;
 	private readonly connections = new Set<Connection>();
 	private readonly localToken: string;
 	private readonly handlers: Handlers;
 	private readonly stats = new HostStatsSampler();
+	private readonly usage: UsageStatsCollector;
+	private readonly modelPrices: ModelPriceSync;
 	private readonly shell: AppShell | undefined;
 	private readonly updater: AppUpdater | undefined;
 	private readonly terminals: HostTerminals;
@@ -553,27 +668,42 @@ export class PierHost implements RequestHandler {
 		this.speech = new SpeechService(join(this.pierDir, "speech.json"));
 		this.env = env;
 		this.localToken = options.localToken;
-		const log = options.log ?? (() => {});
+		const log = (message: string) => {
+			this.recordLog(message);
+			options.log?.(message);
+		};
 		this.log = log;
 		this.sessionTitles = options.sessionTitles !== false;
 		const agents = options.agents ?? {};
 		const managedDirectory = join(this.pierDir, "agents");
 		const installationHome = options.agentInstaller?.homeDirectory;
+		const nativeRuntimes = {
+			"claude-code":
+				agents.claudeCode === false
+					? undefined
+					: new ClaudeCodeRuntime({ log, managedDirectory, installationHome, ...agents.claudeCode }),
+			codex:
+				agents.codex === false
+					? undefined
+					: new CodexRuntime({ log, managedDirectory, installationHome, ...agents.codex }),
+		};
+		const opencode =
+			agents.opencode === false ? undefined : new OpenCodeRuntime({ installationHome, ...agents.opencode });
 		this.pool = new SessionPool({
 			runtimes: [
 				new PiRuntime(env),
-				...(agents.claudeCode === false
+				...Object.values(nativeRuntimes).filter((r) => r !== undefined),
+				...(opencode ? [opencode] : []),
+				...(agents.hermes === false
 					? []
-					: [new ClaudeCodeRuntime({ log, managedDirectory, installationHome, ...agents.claudeCode })]),
-				...(agents.codex === false
-					? []
-					: [new CodexRuntime({ log, managedDirectory, installationHome, ...agents.codex })]),
+					: [new HermesRuntime({ log, clientVersion: PIER_HOST_VERSION, ...agents.hermes })]),
 			],
 			log,
 			config: this.config,
 			locksDir: locksDir(this.pierDir),
 			trashDir: sessionTrashDir(this.pierDir),
-			archive: new SessionArchiveStore(archivedSessionsPath(this.pierDir), options.log),
+			archive: new SessionArchiveStore(archivedSessionsPath(this.pierDir), log),
+			contextLimits: new ContextLimitStore(contextLimitsPath(this.pierDir), log),
 			...(options.uiTimeoutMs === undefined ? {} : { uiTimeoutMs: options.uiTimeoutMs }),
 			...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
 			...(options.eventLogCapacity === undefined ? {} : { eventLogCapacity: options.eventLogCapacity }),
@@ -596,6 +726,18 @@ export class PierHost implements RequestHandler {
 				this.broadcast({ type: "session.listChanged", workspaceId: session.workspaceId });
 			},
 		});
+		this.modelPrices = new ModelPriceSync({ file: join(this.pierDir, "model-prices.json"), log });
+		this.usage = new UsageStatsCollector({
+			workspaces: () => this.config.listWorkspaces(),
+			storedSessions: (workspace) => this.pool.storedSessions(workspace),
+			isArchived: (sessionId) => this.pool.isArchived(sessionId),
+			// Pier's price file (synced, else bundled), then the installed pi's catalog.
+			prices: () => {
+				this.modelPrices.refreshIfStale();
+				return new ModelPrices([...this.modelPrices.indexes(), this.providers.catalogPriceIndex()]);
+			},
+			log,
+		});
 		this.tasks = new ScheduledTasks({
 			file: join(this.pierDir, "scheduled-tasks.json"),
 			pool: this.pool,
@@ -606,16 +748,57 @@ export class PierHost implements RequestHandler {
 		});
 		this.extensions = new ExtensionManager({
 			agentDir: env.agentDir,
+			sdk: () => env.ready(),
 			trashDir: extensionTrashDir(this.pierDir),
 			onProgress: (progress) => this.broadcast({ type: "extension.progress", ...progress }),
 			log,
 		});
 		this.agentInstaller = new AgentInstaller(managedDirectory, {
+			log,
 			...options.agentInstaller,
+			autoUpdateTarget: (runtime) => {
+				const settings = this.config.agentUpdate(runtime);
+				const agent = runtime === "codex" ? agents.codex : runtime === "opencode" ? agents.opencode : agents.claudeCode;
+				if (!settings.enabled || agent === false || agent?.executable || process.env[agentPathOverride(runtime)])
+					return;
+				const executable = (runtime === "opencode" ? opencode : nativeRuntimes[runtime])?.executable();
+				return executable ? { executable, source: settings.source } : undefined;
+			},
+			currentOpenCode: () => opencode?.executable(),
 			onInstalled: (runtime) => {
 				this.pool.runtime(runtime).installationChanged?.();
 				this.broadcast({ type: "runtime.changed", runtime });
 			},
+		});
+		this.piInstaller = new PiInstaller({
+			...(installationHome ? { home: installationHome } : {}),
+			configurePath: (bin) =>
+				(options.agentInstaller?.configurePath ?? configureInstallationPath)(bin, {
+					home: installationHome ?? homedir(),
+				}),
+			...(options.refreshPath ? { refreshPath: options.refreshPath } : {}),
+			...options.piInstaller,
+			locate: () => env.loader.locate(),
+			log,
+			autoUpdateSource: () => {
+				const settings = this.config.agentUpdate("pi");
+				return settings.enabled && !process.env[PI_PATH_OVERRIDE] ? settings.source : undefined;
+			},
+			// A pi installed while the Host runs is loaded now; an updated one after a restart.
+			onInstalled: async () => {
+				await env.ready().catch(() => undefined);
+				this.broadcast({ type: "runtime.changed", runtime: "pi" });
+			},
+		});
+		env.onLoaded(() => {
+			log(`pi ${env.version} loaded`);
+			void this.providers
+				.fillCapabilities()
+				.catch(() => 0)
+				.finally(() => {
+					this.broadcast({ type: "runtime.changed", runtime: "pi" });
+					this.broadcast({ type: "provider.changed" });
+				});
 		});
 		this.packageCatalog = new PackageCatalog({ userAgent: pierUserAgent(), log, ...options.packageCatalog });
 		this.settings = new PiSettingsFiles(env.agentDir);
@@ -624,19 +807,25 @@ export class PierHost implements RequestHandler {
 				options.agentConfigDirs?.["claude-code"] ??
 				claudeConfigDir(agents.claudeCode ? agents.claudeCode.configDir : undefined),
 			codex: () => options.agentConfigDirs?.codex ?? codexHome(agents.codex ? agents.codex.env : undefined),
+			opencode: () =>
+				options.agentConfigDirs?.opencode ??
+				opencodeConfigDir({ ...process.env, ...(agents.opencode ? agents.opencode.env : undefined) }),
 		});
+		this.claudePlugins = new ClaudePlugins(this.agentConfig, () => nativeRuntimes["claude-code"]?.executable());
 		this.skills = new SkillManager({
 			home: options.resourceHome ?? homedir(),
 			agentDir: env.agentDir,
 			trashDir: join(this.pierDir, "trash", "skills"),
 			extensions: this.extensions,
 			configs: this.agentConfig,
+			plugins: this.claudePlugins,
 		});
 		this.mcp = new McpManager({
 			home: options.resourceHome,
 			agentDir: env.agentDir,
 			pierDir: this.pierDir,
 			configs: this.agentConfig,
+			plugins: this.claudePlugins,
 		});
 		env.setMcpConfig((cwd) => this.mcp.piConfig(cwd));
 		this.providers = new ProviderManager(env, {
@@ -702,19 +891,30 @@ export class PierHost implements RequestHandler {
 			() => this.remote.browserIceServers(),
 			options.remoteBrowser,
 		);
-		this.terminals = new HostTerminals(this.shell, { log });
+		this.terminals = new HostTerminals(this.shell ?? options.terminals, { log });
 		this.uploads = new WorkspaceUploads({ log });
 		this.offUpdaterStatus = this.updater?.onUpdateStatus((status) => this.broadcast({ type: "update.status", status }));
 		this.handlers = this.createHandlers();
 	}
 
+	/** Record entry-point diagnostics too, without redirecting stdout (the shell control channel). */
+	recordLog(message: string): void {
+		this.diagnostics.append(message);
+	}
+
 	static async create(options: PierHostOptions): Promise<PierHost> {
-		const env = options.env instanceof PiEnvironment ? options.env : await PiEnvironment.create(options.env ?? {});
+		const env =
+			options.env instanceof PiEnvironment
+				? options.env
+				: await PiEnvironment.create({ loader: new PiLoader({ log: options.log }), ...options.env });
 		const host = new PierHost(options, env);
 		await host.providers.fillCapabilities().catch(() => 0);
 		host.pool.startSweeper();
 		await host.remote.apply();
 		host.tasks.start();
+		host.agentInstaller.startAutoUpdates();
+		host.piInstaller.startAutoUpdates();
+		if (options.agents?.codex !== false) void host.agentInstaller.repairInstallations();
 		return host;
 	}
 
@@ -725,7 +925,7 @@ export class PierHost implements RequestHandler {
 			version: PIER_HOST_VERSION,
 			protocolVersion: PROTOCOL_VERSION,
 			platform: platform(),
-			piVersion: PI_VERSION,
+			piVersion: this.env.version ?? "",
 			agentDir: this.env.agentDir,
 			...(this.terminals.supported ? { terminals: true } : {}),
 		};
@@ -849,7 +1049,13 @@ export class PierHost implements RequestHandler {
 				method === "workspace.readBytes" &&
 				(parsed.data as ParsedMethodParams<"workspace.readBytes">).expectedRealPath !== undefined &&
 				(parsed.data as ParsedMethodParams<"workspace.readBytes">).offset === 0;
-			if (connection.device && (AUDITED_METHODS.has(method) || authorizedDownload)) {
+			const hostDownload =
+				method === "host.readBytes" && (parsed.data as ParsedMethodParams<"host.readBytes">).offset === 0;
+			// The panel polls its browser's state every second: only what navigates or reads the page.
+			const browserControl =
+				method === "browser.remoteControl" &&
+				AUDITED_BROWSER_CONTROLS.has((parsed.data as ParsedMethodParams<"browser.remoteControl">).command.op);
+			if (connection.device && (AUDITED_METHODS.has(method) || authorizedDownload || hostDownload || browserControl)) {
 				const params = (parsed.data ?? {}) as Record<string, unknown>;
 				const detail = auditDetail(method, params);
 				this.remote.record({
@@ -860,6 +1066,9 @@ export class PierHost implements RequestHandler {
 					...(detail ? { detail } : {}),
 				});
 			}
+			// pi installed while the Host runs is loaded on first use; without pi these methods fail with
+			// a message that says how to install it.
+			if (PI_METHODS.has(method)) await this.env.ready();
 			const handler = this.handlers[method] as (ctx: HandlerContext, params: unknown) => unknown;
 			const result = await handler({ connection, after: (fn) => after.push(fn) }, parsed.data);
 			return { response: { type: "res", id: frame.id, ok: true, result: result ?? {} }, after };
@@ -870,6 +1079,19 @@ export class PierHost implements RequestHandler {
 			}
 			return response;
 		}
+	}
+
+	/** pi's installation status: the job, the loaded pi, and a newer pi on disk waiting for a restart. */
+	private async piInstallation(): Promise<AgentInstallationResult> {
+		const agent = await this.pool.runtime("pi").info();
+		const location = this.env.state().location;
+		const installed = location.state === "found" ? location.installation.version : undefined;
+		return {
+			installation: this.piInstaller.status(),
+			agent,
+			autoUpdate: this.config.agentUpdate("pi").enabled,
+			...(this.env.version && installed && installed !== this.env.version ? { installedVersion: installed } : {}),
+		};
 	}
 
 	private requireWorkspace(workspaceId: string): WorkspaceInfo {
@@ -883,6 +1105,8 @@ export class PierHost implements RequestHandler {
 	 * given in the meantime wins; when no title comes back the prompt stays the title.
 	 */
 	private titleSession(session: ManagedSession, text: string): void {
+		// Titles use pi's default model.
+		if (!this.env.loaded) return;
 		summarizeTitle(this.env, session.summary().cwd, text)
 			.then(async (title) => {
 				if (!title || this.shuttingDown || this.pool.get(session.id) !== session || session.summary().name) return;
@@ -965,8 +1189,9 @@ export class PierHost implements RequestHandler {
 	}
 
 	/**
-	 * A Claude Code or Codex configuration file changed: the runtime forgets what it read from
-	 * it (models), and every connection is told. Open sessions keep their settings until reopened.
+	 * A Claude Code, Codex or OpenCode configuration file changed: the runtime forgets what it read
+	 * from it (models), and every connection is told. Open sessions keep their settings until
+	 * reopened (OpenCode's shared server reloads once no turn is running).
 	 */
 	private applyAgentConfigChange(
 		runtime: AgentConfigRuntime,
@@ -1087,6 +1312,26 @@ export class PierHost implements RequestHandler {
 					this.mcp.connectionServer(p.runtime, p.scope, p.name, this.extensionTarget(p.workspaceId)),
 					p.workspaceId ? this.requireWorkspace(p.workspaceId).path : undefined,
 				),
+			"plugins.list": (_ctx, p) => {
+				if (p.runtime !== "claude-code") return { items: [], errors: [] };
+				const { plugins, errors } = this.claudePlugins.list(this.extensionTarget(p.workspaceId));
+				return {
+					items: plugins.map(({ skills: _skills, mcpServers: _servers, managed: _managed, ...info }) => info),
+					errors,
+				};
+			},
+			"plugins.setEnabled": async (_ctx, p) => {
+				if (p.runtime !== "claude-code") throw new PierProtocolError("BAD_REQUEST", "只有 Claude Code 支持插件");
+				const result = this.claudePlugins.setEnabled(p.id, p.enabled, this.extensionTarget(p.workspaceId));
+				await this.applyResourceChange(p.runtime, p.workspaceId);
+				return result;
+			},
+			"plugins.uninstall": async (_ctx, p) => {
+				if (p.runtime !== "claude-code") throw new PierProtocolError("BAD_REQUEST", "只有 Claude Code 支持插件");
+				await this.claudePlugins.uninstall(p.id, p.keepData, this.extensionTarget(p.workspaceId));
+				await this.applyResourceChange(p.runtime, p.workspaceId);
+				return { uninstalled: true };
+			},
 			"host.ports": () => this.ports.sample(),
 			"host.processes": () => this.processes.sample(),
 			"host.killProcess": (_ctx, params) => this.processes.kill(params.pid, params.startToken, params.force),
@@ -1112,6 +1357,9 @@ export class PierHost implements RequestHandler {
 				this.remoteBrowsers.setTransport(ctx.connection, params.browserId, params.transport),
 			"browser.setTransport": (ctx, params) =>
 				this.browsers.setTransport(ctx.connection, params.browserId, params.transport),
+			"browser.control": (ctx, params) => this.browsers.control(ctx.connection, params.browserId, params.command),
+			"browser.remoteControl": (ctx, params) =>
+				this.remoteBrowsers.control(ctx.connection, params.browserId, params.command),
 			"browser.list": (ctx) => ({
 				browsers: this.browsers.list(ctx.connection),
 				preparations: this.browsers.preparations(ctx.connection),
@@ -1169,12 +1417,99 @@ export class PierHost implements RequestHandler {
 				};
 			},
 			"host.info": () => this.info(),
+			"host.logs": () => ({ lines: this.diagnostics.read() }),
 			"host.listDirectories": (_ctx, params) => listHostDirectories(params?.path),
+			"host.files": async (_ctx, params) => {
+				const target = hostFileTarget(params.directory);
+				const { directory } = target;
+				const parent = dirname(directory);
+				const listing = await listWorkspaceDirectory(target.root, target.path);
+				return {
+					...listing,
+					path: "",
+					entries: listing.entries.map((entry) => ({ ...entry, path: target.local(entry.path) })),
+					directory,
+					separator: sep,
+					...(directory !== parent ? { parent } : {}),
+				};
+			},
+			"host.readBytes": async (_ctx, params) => {
+				const target = hostFileTarget(params.directory, params.path);
+				const result = await readWorkspaceBytes(target.root, target.path, params.offset, params.length);
+				return { ...result, path: target.local(result.path) };
+			},
+			"host.uploadStart": (ctx, params) =>
+				this.uploads.start(
+					ctx.connection.connectionId,
+					absoluteHostDirectory(params.directory),
+					params.path,
+					params.size,
+					params.overwrite,
+				),
+			"host.readFile": async (_ctx, params) => {
+				const target = hostFileTarget(params.directory, params.path);
+				const result = await readWorkspaceFile(target.root, target.path);
+				return { ...result, path: target.local(result.path) };
+			},
+			"host.writeFile": async (_ctx, params) => {
+				const target = hostFileTarget(params.directory, params.path);
+				const result = await writeWorkspaceFile(target.root, target.path, params.text, params.expectedModifiedAt);
+				return { ...result, path: target.local(result.path) };
+			},
+			"host.createFile": async (_ctx, params) => {
+				const target = hostFileTarget(params.directory, params.path);
+				const result = await createWorkspaceFile(target.root, target.path);
+				return { ...result, path: target.local(result.path) };
+			},
+			"host.createDirectory": async (_ctx, params) => {
+				const target = hostFileTarget(params.directory, params.path);
+				const result = await createWorkspaceDirectory(target.root, target.path);
+				return { path: target.local(result.path) };
+			},
+			"host.deletePath": async (_ctx, params) => {
+				const target = hostFileTarget(params.directory, params.path);
+				const result = await deleteWorkspacePath(target.root, target.path);
+				return { ...result, path: target.local(result.path) };
+			},
+			"host.transferPath": async (_ctx, params) => {
+				const source = hostFileTarget(params.directory, params.path);
+				const destination = hostFileTarget(params.destinationDirectory, params.destinationPath);
+				const result = await transferWorkspacePath(
+					source.root,
+					source.path,
+					destination.root,
+					destination.path,
+					params.mode,
+					params.overwrite,
+				);
+				return { ...result, sourcePath: source.local(result.sourcePath), path: destination.local(result.path) };
+			},
 			"host.stats": () => this.stats.sample(),
+			"usage.stats": (_ctx, params) =>
+				this.usage.stats({
+					...(params?.since ? { since: params.since } : {}),
+					...(params?.timeZone ? { timeZone: params.timeZone } : {}),
+				}),
 			"host.packageManagers": async () => ({ managers: await detectPackageManagers() }),
 
 			"update.status": () => this.updateStatus(),
 			"update.check": () => this.updateRequest("update.check"),
+			"update.setMirror": async (_ctx, { prefix }) => {
+				const updater = this.updater;
+				if (
+					!updater?.setMirror ||
+					updater.updateStatus?.mirrorPrefix === undefined ||
+					updater.updateStatus.state === "unsupported"
+				) {
+					throw new PierProtocolError("UNSUPPORTED", "这台电脑上的 Pier 不支持远程修改更新线路");
+				}
+				try {
+					prefix = normalizeUpdateMirror(prefix);
+				} catch (error) {
+					throw new PierProtocolError("BAD_REQUEST", (error as Error).message);
+				}
+				return updater.setMirror(prefix);
+			},
 			"update.install": async (ctx) => {
 				const status = await this.updateRequest("update.install");
 				const device = ctx.connection.device;
@@ -1196,7 +1531,7 @@ export class PierHost implements RequestHandler {
 				if (!existsSync(path) || !statSync(path).isDirectory()) {
 					throw new PierProtocolError("BAD_REQUEST", `Not a directory: ${path}`);
 				}
-				const real = realpathSync(path);
+				const real = realPathSync(path);
 				const workspace = this.config.addWorkspace({
 					path: real,
 					name: params.name ?? (basename(real) || real),
@@ -1341,13 +1676,50 @@ export class PierHost implements RequestHandler {
 				sessions: await this.pool.list(this.requireWorkspace(params.workspaceId)),
 			}),
 			"runtime.list": async () => ({ runtimes: await this.pool.runtimeInfos() }),
-			"runtime.installStatus": async (_ctx, params) => ({
-				installation: this.agentInstaller.status(params.runtime),
-				agent: await this.pool.runtime(params.runtime).info(params.refresh),
-			}),
+			"runtime.installStatus": async (_ctx, params) => {
+				if (params.runtime === "pi") return this.piInstallation();
+				return {
+					installation: this.agentInstaller.status(params.runtime),
+					agent: await this.pool.runtime(params.runtime).info(params.refresh),
+					autoUpdate: this.config.agentUpdate(params.runtime).enabled,
+				};
+			},
+			"runtime.setAutoUpdate": (_ctx, { runtime, enabled }) => {
+				this.pool.runtime(runtime);
+				this.config.setAgentUpdate(runtime, { enabled });
+				if (!enabled) {
+					if (runtime === "pi") this.piInstaller.disableAutoUpdate();
+					else this.agentInstaller.disableAutoUpdate(runtime);
+				}
+				this.broadcast({ type: "runtime.changed", runtime });
+				return { enabled };
+			},
+			"suggestions.get": () => ({ enabled: this.config.promptSuggestions }),
+			"suggestions.set": (_ctx, { enabled }) => {
+				this.pool.setPromptSuggestions(enabled);
+				return { enabled: this.config.promptSuggestions };
+			},
 			"runtime.install": async (ctx, params) => {
+				if (params.runtime === "pi") {
+					if (process.env[PI_PATH_OVERRIDE])
+						throw new PierProtocolError(
+							"CONFLICT",
+							`当前使用 ${PI_PATH_OVERRIDE} 指定的 pi，请在那里更新，或移除此环境变量后再使用 Pier 安装`,
+						);
+					const installation = this.piInstaller.start(params.source);
+					// Background updates keep the route of the last manual installation.
+					this.config.setAgentUpdate("pi", { source: installation.source ?? "official" });
+					const device = ctx.connection.device;
+					if (device)
+						this.broadcastLocal({
+							type: "host.notice",
+							level: "info",
+							message: `${device.name} 正在远程安装或更新 pi`,
+						});
+					return this.piInstallation();
+				}
 				const agent = this.pool.runtime(params.runtime);
-				const override = params.runtime === "codex" ? "PIER_CODEX_PATH" : "PIER_CLAUDE_PATH";
+				const override = agentPathOverride(params.runtime);
 				if (process.env[override])
 					throw new PierProtocolError(
 						"CONFLICT",
@@ -1355,6 +1727,7 @@ export class PierHost implements RequestHandler {
 					);
 				// Publication retains the old command if Windows prevents replacing an executable in use.
 				const installation = this.agentInstaller.start(params.runtime, params.source);
+				this.config.setAgentUpdate(params.runtime, { source: installation.source ?? "official" });
 				const device = ctx.connection.device;
 				if (device)
 					this.broadcastLocal({
@@ -1362,7 +1735,11 @@ export class PierHost implements RequestHandler {
 						level: "info",
 						message: `${device.name} 正在远程安装或更新 ${agent.name}`,
 					});
-				return { installation, agent: await agent.info() };
+				return {
+					installation,
+					agent: await agent.info(),
+					autoUpdate: this.config.agentUpdate(params.runtime).enabled,
+				};
 			},
 			"session.create": async (_ctx, params) => {
 				const session = await this.pool.create(this.requireWorkspace(params.workspaceId), params.name, params.runtime);
@@ -1429,13 +1806,40 @@ export class PierHost implements RequestHandler {
 					? { session: session.summary() }
 					: { session: session.summary(), selectedText };
 			},
+			"session.rewind": async (_ctx, params) => {
+				const session = this.pool.require(params.sessionId);
+				await session.rewind(params.entryId);
+				this.broadcast({ type: "session.listChanged", workspaceId: session.workspaceId });
+				return { session: session.summary() };
+			},
 			"session.rename": async (_ctx, params) => {
 				const summary = await this.pool.require(params.sessionId).rename(params.name);
 				this.broadcast({ type: "session.listChanged", workspaceId: summary.workspaceId });
 				return { session: summary };
 			},
-			"session.subscribe": (ctx, params) =>
-				this.subscribeConnection(ctx, this.pool.require(params.sessionId), params.sinceSeq, params.epoch, params.known),
+			"session.subscribe": async (ctx, params) => {
+				let session = this.pool.get(params.sessionId);
+				if (!session && params.workspaceId) {
+					// Opening and subscribing in one request saves the client a round trip (1.63).
+					session = await this.pool.open(this.requireWorkspace(params.workspaceId), { sessionId: params.sessionId });
+					const device = ctx.connection.device;
+					if (device) {
+						this.remote.record({
+							event: "session.open",
+							deviceId: device.id,
+							deviceName: device.name,
+							sessionId: params.sessionId,
+						});
+					}
+				}
+				return this.subscribeConnection(
+					ctx,
+					session ?? this.pool.require(params.sessionId),
+					params.sinceSeq,
+					params.epoch,
+					params.known,
+				);
+			},
 			"session.unsubscribe": (ctx, params) => {
 				const session = this.pool.get(params.sessionId);
 				if (!session) return { unsubscribed: false };
@@ -1482,16 +1886,15 @@ export class PierHost implements RequestHandler {
 			"model.list": async (_ctx, params) => {
 				if (params?.sessionId) {
 					const session = this.pool.require(params.sessionId);
-					const models = await this.pool.runtime(session.runtimeId).listModels();
+					const models = await this.pool.runtime(session.runtimeId).listModels(session.workspacePath);
 					const { model: current, thinkingLevel } = session.modelState();
 					return current ? { models, current, thinkingLevel } : { models, thinkingLevel };
 				}
 				const runtime = this.pool.runtime(params?.runtime);
-				const models = await runtime.listModels();
-				if (params?.workspaceId) {
-					const { model, thinkingLevel } = await runtime.newSessionDefaults(
-						this.requireWorkspace(params.workspaceId).path,
-					);
+				const directory = params?.workspaceId ? this.requireWorkspace(params.workspaceId).path : undefined;
+				const models = await runtime.listModels(directory);
+				if (directory) {
+					const { model, thinkingLevel } = await runtime.newSessionDefaults(directory, models);
 					return model ? { models, current: model, thinkingLevel } : { models, thinkingLevel };
 				}
 				return { models };
@@ -1507,6 +1910,8 @@ export class PierHost implements RequestHandler {
 			"fast.set": async (_ctx, params) => ({
 				enabled: await this.pool.require(params.sessionId).setFast(params.enabled),
 			}),
+			"contextLimit.set": (_ctx, params) =>
+				this.pool.setContextLimit(params.sessionId, params.limit ?? undefined, params.asDefault ?? false),
 			"model.setDefault": async (_ctx, params) => ({
 				defaultModel: await this.providers.setDefault(params.provider, params.modelId),
 			}),
@@ -1790,6 +2195,7 @@ export class PierHost implements RequestHandler {
 		this.peers.shutdown();
 		this.terminals.shutdown();
 		await this.agentInstaller.shutdown();
+		await this.piInstaller.shutdown();
 		await this.uploads.shutdown();
 		await this.remote.shutdown();
 		await this.pool.disposeAll();

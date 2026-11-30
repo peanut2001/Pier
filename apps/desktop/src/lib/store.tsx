@@ -1,10 +1,19 @@
-import { ChatController, type ChatView } from "@pier/chat-state";
-import { CLOSE_DEVICE_REVOKED, type ClientState, PierClient } from "@pier/client";
+import {
+	ChatController,
+	type ChatState,
+	type ChatView,
+	cacheableChatState,
+	localTimeZone,
+	stripImageHints,
+	usageSince,
+} from "@pier/chat-state";
+import { CLOSE_DEVICE_REVOKED, type ClientState, PierClient, resourceRequestTimeoutMs } from "@pier/client";
 import type {
 	AgentConfigChangeResult,
 	AgentConfigResult,
 	AgentConfigRuntime,
 	AgentConfigScope,
+	AgentInstallRuntime,
 	AgentInstallSource,
 	AgentRuntimeId,
 	AgentRuntimeInfo,
@@ -13,6 +22,8 @@ import type {
 	AuthMethod,
 	AuthNotice,
 	AuthPromptInfo,
+	BrowserControl,
+	BrowserControlResult,
 	CustomModel,
 	CustomProvider,
 	CustomProviderApi,
@@ -54,6 +65,7 @@ import type {
 	SshAddProgress,
 	SshAddResult,
 	ThinkingLevel,
+	UsageStats,
 	WorkspaceFileContent,
 	WorkspaceFilesResult,
 	WorkspaceFileWriteResult,
@@ -67,15 +79,24 @@ import type { Bridge, HostStatus, LocalFileSink, UpdateStatus } from "./bridge.t
 import { remoteServiceUrl } from "./browser-url.ts";
 import { fileToken } from "./composer-text.ts";
 import { workspaceNameError } from "./file-names.ts";
+import { imageFileName, parseDataUrl } from "./image-clipboard.ts";
 import { newSessionDefaultsFromSettings } from "./new-session-defaults.ts";
+import { withSessionActivity } from "./session-list.ts";
 import { remotePageBlocker } from "./settings-target.ts";
 import { beginWorkspacePaste, finishWorkspacePaste, renameWorkspaceClipboardPath } from "./workspace-clipboard.ts";
 import { movedToLine } from "./yunlian.ts";
 
-export const APP_VERSION = "0.2.65";
+export const APP_VERSION = "0.3.18";
 
 /** Node id of this computer; any other node is a paired computer's host id. */
 export const LOCAL_NODE = "local";
+
+/** The status bar follows the selected host tool or the workspace on screen. */
+export function statusBarNode(state: AppState): string {
+	if (!state.hostHubOpen) return state.node;
+	const node = state.hostHubView?.node;
+	return node && state.peers.some((p) => p.id === node) ? node : LOCAL_NODE;
+}
 
 /** One computer (node) whose workspaces and sessions the sidebar lists. */
 export interface NodeState {
@@ -113,9 +134,15 @@ export function hostAllowsRemoteManagement(info: HostInfo | undefined): boolean 
 }
 
 /** Whether a host speaks protocol `1.<minor>` or a later version. */
-function hostSpeaks(info: HostInfo | undefined, minor: number): boolean {
+export function hostSpeaks(info: HostInfo | undefined, minor: number): boolean {
 	const version = info ? parseProtocolVersion(info.protocolVersion) : undefined;
 	return version !== undefined && (version.major > 1 || (version.major === 1 && version.minor >= minor));
+}
+
+/** The user's language for the pages of the panel's browser, when it is a plain BCP 47 tag. */
+function browserLocale(): { locale?: string } {
+	const locale = typeof navigator === "undefined" ? "" : navigator.language;
+	return /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8}){0,3}$/.test(locale) ? { locale } : {};
 }
 
 /** Whether the shown host can delete workspace files and directories (`workspace.deletePath`, 1.11). */
@@ -169,6 +196,11 @@ export function hostRunsAgents(info: HostInfo | undefined): boolean {
 /** Whether a host reports its resource usage (`host.stats`, 1.12). */
 export function hostReportsStats(info: HostInfo | undefined): boolean {
 	return hostSpeaks(info, 12);
+}
+
+/** Whether a host reports the token usage of its sessions (`usage.stats`, 1.68). */
+export function hostReportsUsage(info: HostInfo | undefined): boolean {
+	return hostSpeaks(info, 68);
 }
 
 /** Whether Pier on a computer can be updated from here (`update.*`, 1.13). */
@@ -236,6 +268,24 @@ export interface HostStatsEntry {
 /** Subscriptions kept alive for recently viewed sessions (so approvals elsewhere stay visible). */
 const MAX_LIVE_CHATS = 8;
 
+/** The pages that take the window's place beside the navigation rail, all closed: at most one is open. */
+const NO_PAGE = {
+	settings: undefined,
+	scheduledTasksOpen: false,
+	hostHubOpen: false,
+	usageOpen: false,
+	studioOpen: false,
+} as const;
+/**
+ * Chats no longer live whose state is kept in memory: opening one again shows it at once and
+ * resumes from it, so the host sends only what is new instead of the whole transcript.
+ */
+const MAX_CACHED_CHATS = 16;
+/** How long a live chat may disagree with its host's session list before it follows the session again. */
+const CHAT_CHECK_DELAY_MS = 3000;
+/** Minimum time between two such attempts for one chat. */
+const CHAT_RECOVER_INTERVAL_MS = 30_000;
+
 export interface Toast {
 	id: number;
 	level: "info" | "warning" | "error";
@@ -245,6 +295,68 @@ export interface Toast {
 export interface Draft {
 	text: string;
 	images: Array<{ data: string; mimeType: string; name: string }>;
+	/**
+	 * What was picked in the workspace browser (an element, a marked-up screenshot): shown as
+	 * chips above the text, and sent before it as plain text the Agent can read.
+	 */
+	contexts?: DraftContext[] | undefined;
+}
+
+/** A piece of context attached to a draft from outside the text (see `Draft.contexts`). */
+export interface DraftContext {
+	id: string;
+	kind: "element" | "screenshot";
+	/** The chip's text, e.g. `div.card` or 区域截图. */
+	label: string;
+	/** What the user wrote about it, shown after the label. */
+	note?: string | undefined;
+	/** What the Agent receives. */
+	text: string;
+}
+
+/** What the workspace browser adds to a composer. */
+export interface ComposerAttachment {
+	context?: DraftContext;
+	images?: Draft["images"];
+}
+
+/** A mounted composer, for the panels that add to it. */
+export interface ComposerHandle {
+	insertFile(path: string, directory: boolean): void;
+	attach(attachment: ComposerAttachment): void;
+	/** Put back a message that could not be sent, after what the composer already has. */
+	restore(draft: Draft): void;
+}
+
+/**
+ * The session's fork point for a user message of the transcript, which has no entry ids. The fork
+ * points are the same user messages in order (older ones may only be there after a compaction), so
+ * count `fromEnd` (the user messages after it) from the end, and check the text: older pi hosts
+ * keep pi's image notes in it, and list the messages of every branch.
+ */
+export function editedMessagePoint<P extends { entryId: string; text: string }>(
+	points: readonly P[],
+	text: string,
+	fromEnd: number,
+): P | undefined {
+	const same = (point: P | undefined) => point !== undefined && stripImageHints(point.text).trim() === text.trim();
+	const counted = points[points.length - 1 - fromEnd];
+	return same(counted) ? counted : points.findLast(same);
+}
+
+/** `draft` with `restored` (a message that could not be sent) after its text and images. */
+export function restoreToDraft(draft: Draft, restored: Draft): Draft {
+	const text = draft.text.trim() ? `${draft.text.replace(/\s+$/, "")}\n${restored.text}` : restored.text;
+	return { ...draft, text, images: [...draft.images, ...restored.images].slice(0, 16) };
+}
+
+/** Add an attachment to a draft; at most 16 images, as when pasting. */
+export function attachToDraft(draft: Draft, attachment: ComposerAttachment): Draft {
+	return {
+		...draft,
+		images: [...draft.images, ...(attachment.images ?? [])].slice(0, 16),
+		...(attachment.context ? { contexts: [...(draft.contexts ?? []), attachment.context] } : {}),
+	};
 }
 
 /** Model, thinking level and Fast mode picked for new chats (see `AppState.newChatModel`). */
@@ -278,7 +390,7 @@ export type SettingsSection =
 	| "pi"
 	| "claude"
 	| "codex"
-	| "remote"
+	| "opencode"
 	| "logs"
 	| "about";
 
@@ -290,9 +402,33 @@ export interface ExtensionProgressState {
 	message?: string;
 }
 
+/** Days the token usage page counts: today, the last 7 or 30 days, or everything. */
+export type UsageRange = "today" | "7d" | "30d" | "all";
+
+/** Days each bounded range covers, today included. */
+export const USAGE_RANGE_DAYS: Record<Exclude<UsageRange, "all">, number> = { today: 1, "7d": 7, "30d": 30 };
+
+/** Token usage of one computer for the usage page (`usage.stats`, 1.68). */
+export interface UsageNodeData {
+	state: "loading" | "ok" | "error" | "unsupported" | "offline";
+	range: UsageRange;
+	/** The latest statistics, kept while newer ones load. */
+	stats?: UsageStats;
+	error?: string;
+}
+
 export interface AppState {
+	hostHubOpen: boolean;
+	hostHubView?: { node: string; tab: "connection" | "shell" | "files" };
 	scheduledTasksOpen: boolean;
 	taskData: Record<string, { tasks: ScheduledTask[]; runs: ScheduledTaskRun[]; error?: string }>;
+	/** The token usage page is on screen (1.68). */
+	usageOpen: boolean;
+	/** The Agent studio, an animated view of what every agent does, is on screen. */
+	studioOpen: boolean;
+	usageRange: UsageRange;
+	/** Token usage of each computer, by node. */
+	usageData: Record<string, UsageNodeData>;
 	host: HostStatus;
 	/**
 	 * Every computer whose workspaces the sidebar lists: this one (`LOCAL_NODE`) and each paired
@@ -367,6 +503,11 @@ export interface AppState {
 	settingsSyncedAt?: number | undefined;
 	/** Model providers and credentials of `settingsNode` (undefined until loaded). */
 	providers?: ProviderListResult | undefined;
+	/**
+	 * Why `settingsNode`'s providers could not be read, e.g. pi is not installed there (since
+	 * protocol 1.61 pi is the user's own installation). Cleared once they are read.
+	 */
+	providersError?: string | undefined;
 	/** This computer's model providers (the "no models" hints of the main window). */
 	localProviders?: ProviderListResult | undefined;
 	auth?: AuthFlowState;
@@ -377,21 +518,44 @@ export interface AppState {
 	sidebar: boolean;
 	/** Width of the left-hand sidebar in pixels. */
 	sidebarWidth: number;
+	/**
+	 * The sidebar lists workspaces and their sessions by latest activity, so a session that starts
+	 * running moves to the top of its workspace and the workspace to the top of the list; off (the
+	 * default), sessions by creation time and workspaces in the user's own order (`workspaceOrder`,
+	 * kept while this is on). Remembered on this device (`pier.sessionSort`).
+	 */
+	sortSessionsByActivity: boolean;
 	/** The right-hand workspace file panel is shown. */
 	filesPanel: boolean;
 	/** Width of the file panel in pixels. */
 	filesPanelWidth: number;
-	/** What the right-hand panel shows: workspace files, Git source control or a subagent. */
-	rightPanelTab: RightPanelTab;
+	/**
+	 * The views open as tabs in the right-hand panel, in tab order: workspace files, Git source
+	 * control, a subagent. They are opened on demand from the panel's launcher (`+`).
+	 */
+	rightPanelTabs: RightPanelTab[];
+	/**
+	 * What the right-hand panel shows when no file tab is on top: one of `rightPanelTabs`, or the
+	 * launcher that opens the other views (`launcher`).
+	 */
+	rightPanelTab: RightPanelView;
 	/** The subagent whose conversation the right-hand panel shows (tab `subagent`). */
 	subagentView?: { sessionId: string; subagentId: string } | undefined;
 	/** Bumped per workspace when its files may have changed (an agent run finished). */
 	filesVersion: Record<string, number>;
+	/** The files open in the file preview, one tab each, in tab order. */
+	filePreviews: FilePreviewTab[];
+	/** The id of the file preview tab on screen. */
+	activeFilePreview?: string | undefined;
+	/** How the file preview shows: a resizable panel on the right, or a full-window dialog. */
+	filePreviewMode: FilePreviewMode;
+	/** Width of the file preview panel in pixels; undefined follows the window width. */
+	filePreviewWidth?: number | undefined;
 	/**
-	 * The workspace file shown in the preview dialog. `composerKey` is the composer that the
-	 * dialog's "insert" button targets, when there is one.
+	 * The active file tab is on screen: in the right-hand panel instead of its `rightPanelTab`
+	 * view (`panel` mode), or in the full-window dialog (`modal` mode). See `isRightPanelOpen`.
 	 */
-	filePreview?: { workspaceId: string; path: string; composerKey?: string; fromMarkdown?: boolean } | undefined;
+	filePreviewShown: boolean;
 	/** Bumped when pi extension or package settings changed, so the extensions page reloads. */
 	extensionsVersion: number;
 	/** Bumped when a pi settings file may have changed, so the pi settings page reloads. */
@@ -453,9 +617,73 @@ const SELECTION_KEY = "pier.selection";
 /** Draft key of the new-chat composer (session ids are UUIDs, so no clash). */
 export const NEW_CHAT_DRAFT = "#new-chat";
 const FILES_PANEL_KEY = "pier.filesPanel";
-/** The views of the right-hand panel. */
-export type RightPanelTab = "files" | "git" | "subagent";
+/** The views of the right-hand panel that open as tabs. */
+export type RightPanelTab = "files" | "git" | "browser" | "terminal" | "subagent";
+/** What the right-hand panel shows: a view's tab, or the launcher listing what can be opened. */
+export type RightPanelView = RightPanelTab | "launcher";
+/** The tabs remembered across restarts (not the terminals, whose shells end, or a subagent's conversation). */
+const SAVED_PANEL_TABS: readonly RightPanelTab[] = ["files", "git", "browser"];
+
+/**
+ * The tabs of the right-hand panel from `localStorage[FILES_PANEL_KEY]`. Before tabs were
+ * opened on demand only `tab` was saved, and both views were always there: an open panel
+ * keeps the view it showed.
+ */
+function savedPanelTabs(panel: { open?: unknown; tab?: unknown; tabs?: unknown }): {
+	tabs: RightPanelTab[];
+	tab: RightPanelView;
+} {
+	const known = (tab: unknown): tab is RightPanelTab => SAVED_PANEL_TABS.includes(tab as RightPanelTab);
+	const tabs = Array.isArray(panel.tabs)
+		? [...new Set(panel.tabs.filter(known))]
+		: panel.open === true
+			? [panel.tab === "git" ? ("git" as const) : ("files" as const)]
+			: [];
+	return {
+		tabs,
+		tab:
+			panel.tab === "launcher"
+				? "launcher"
+				: known(panel.tab) && tabs.includes(panel.tab)
+					? panel.tab
+					: (tabs[0] ?? "launcher"),
+	};
+}
+const FILE_PREVIEW_KEY = "pier.filePreview";
+/** `panel`: tabs in a resizable panel on the window's right; `modal`: a dialog filling the window. */
+export type FilePreviewMode = "panel" | "modal";
+/** One file open in the file preview. */
+export interface FilePreviewTab {
+	/** Stable per file: opening the same file again shows its tab. */
+	id: string;
+	workspaceId: string;
+	path: string;
+	/** The composer the preview's "insert" button targets, when there is one. */
+	composerKey?: string;
+	/** Opened from a link in Markdown: read with the Markdown preview rules, read-only. */
+	fromMarkdown?: boolean;
+}
+export const FILE_PREVIEW_MIN_WIDTH = 360;
+export const FILE_PREVIEW_MAX_WIDTH = 2400;
+
+/**
+ * Whether the right-hand panel is open beside the conversation: on its files / source control
+ * view, or on a file tab in `panel` mode. (A `modal` file dialog does not count.)
+ */
+export function isRightPanelOpen(state: AppState): boolean {
+	return (
+		(state.filesPanel && state.workspaces.length > 0) ||
+		(state.filePreviewMode === "panel" && state.filePreviewShown && state.filePreviews.length > 0)
+	);
+}
+
+/** Whether the right-hand panel shows `view`, with no file tab on top of it. */
+export function isRightPanelViewShown(state: AppState, view: RightPanelView): boolean {
+	return state.filesPanel && state.rightPanelTab === view && !state.filePreviewShown;
+}
 const SIDEBAR_KEY = "pier.sidebar";
+/** `activity` when the sidebar sorts sessions by latest activity (see `sortSessionsByActivity`). */
+const SESSION_SORT_KEY = "pier.sessionSort";
 const WORKSPACE_ORDER_KEY = "pier.workspaceOrder";
 export const SIDEBAR_MIN_WIDTH = 180;
 export const SIDEBAR_MAX_WIDTH = 480;
@@ -474,6 +702,11 @@ function clampSidebarWidth(width: number): number {
 function clampPanelWidth(width: number): number {
 	if (!Number.isFinite(width)) return FILES_PANEL_DEFAULT_WIDTH;
 	return Math.round(Math.min(FILES_PANEL_MAX_WIDTH, Math.max(FILES_PANEL_MIN_WIDTH, width)));
+}
+
+function clampPreviewWidth(width: unknown): number | undefined {
+	if (typeof width !== "number" || !Number.isFinite(width)) return undefined;
+	return Math.round(Math.min(FILE_PREVIEW_MAX_WIDTH, Math.max(FILE_PREVIEW_MIN_WIDTH, width)));
 }
 /** Refresh-timer keys for the device and provider lists (workspace ids are UUIDs, so no clash). */
 const DEVICES_KEY = "#devices";
@@ -506,7 +739,7 @@ export function peerPairingErrorText(error: unknown): string {
 		case "INVALID_LINK":
 			return `配对链接无效：${message.replace(/^Invalid pairing link: /, "")}`;
 		case "SELF":
-			return "这是本机自己的配对链接。请在另一台电脑的「设置 → 设备与远程」中生成配对链接。";
+			return "这是本机自己的配对链接。请在另一台电脑的「远程主机 → 本机 → 连接管理」中生成配对链接。";
 		case "UNREACHABLE":
 			return `无法连接到那台电脑（${message}）。请确认两台电脑在同一局域网或 Tailscale 网络中，且那台电脑已开启局域网访问。`;
 		case "PAIRING_INVALID":
@@ -520,6 +753,11 @@ export function peerPairingErrorText(error: unknown): string {
 		default:
 			return message;
 	}
+}
+
+/** Key of a session of a computer in the chat cache. */
+function chatCacheKey(node: string, sessionId: string): string {
+	return `${node}\n${sessionId}`;
 }
 
 function errorText(error: unknown): string {
@@ -541,6 +779,11 @@ export class PierStore {
 	private readonly chats = new Map<string, ChatController>();
 	/** The computer each live chat runs on. */
 	private readonly chatNodes = new WeakMap<ChatController, string>();
+	/** Pending checks of live chats that disagreed with their host's session list. */
+	private readonly chatChecks = new Map<ChatController, ReturnType<typeof setTimeout>>();
+	private readonly chatRecoveredAt = new WeakMap<ChatController, number>();
+	/** States of chats that were live before, by computer and session (see {@link MAX_CACHED_CHATS}). */
+	private readonly chatCache = new Map<string, ChatState>();
 	private recent: string[] = [];
 	private readonly drafts = new Map<string, Draft>();
 	/** Sessions created from the new-chat screen whose draft is sent as soon as they load. */
@@ -549,6 +792,7 @@ export class PierStore {
 	private readonly refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private readonly workspaceLoadSeq = new Map<string, number>();
 	private readonly taskLoadSeq = new Map<string, number>();
+	private readonly usageLoadSeq = new Map<string, number>();
 	/** Sign-in events that arrived before `provider.login` answered with their flow id. */
 	private authBacklog: EventFrame[] = [];
 	private openedAuthUrls = new Set<string>();
@@ -559,7 +803,7 @@ export class PierStore {
 	private announcedUpdate: string | undefined;
 	private updateRequest = 0;
 	/** Mounted composers, by session, that accept text inserted from elsewhere (the file panel). */
-	private readonly composerInserts = new Map<string, (path: string, directory: boolean) => void>();
+	private readonly composers = new Map<string, ComposerHandle>();
 	/** Mounted views sampling the shown computer (`summary`) or every computer (`detail`). */
 	private readonly statsWatchers = { summary: 0, detail: 0 };
 	private statsTimer: ReturnType<typeof setInterval> | undefined;
@@ -590,10 +834,11 @@ export class PierStore {
 		}
 		const panel = (() => {
 			try {
-				return JSON.parse(localStorage.getItem(FILES_PANEL_KEY) ?? "{}") as {
+				return (JSON.parse(localStorage.getItem(FILES_PANEL_KEY) ?? "{}") ?? {}) as {
 					open?: boolean;
 					width?: number;
-					tab?: string;
+					tab?: unknown;
+					tabs?: unknown;
 				};
 			} catch {
 				return {};
@@ -606,6 +851,18 @@ export class PierStore {
 				return {};
 			}
 		})();
+		const preview = (() => {
+			try {
+				return (JSON.parse(localStorage.getItem(FILE_PREVIEW_KEY) ?? "{}") ?? {}) as {
+					mode?: unknown;
+					width?: unknown;
+				};
+			} catch {
+				return {};
+			}
+		})();
+		const previewWidth = clampPreviewWidth(preview.width);
+		const panelTabs = savedPanelTabs(panel);
 		const workspaceOrder = (() => {
 			try {
 				const saved: unknown = JSON.parse(localStorage.getItem(WORKSPACE_ORDER_KEY) ?? "[]");
@@ -615,8 +872,13 @@ export class PierStore {
 			}
 		})();
 		const state: AppState = {
+			hostHubOpen: false,
 			scheduledTasksOpen: false,
 			taskData: {},
+			usageOpen: false,
+			studioOpen: false,
+			usageRange: "7d",
+			usageData: {},
 			host: { state: "starting", restarts: 0, generation: 0 },
 			nodes,
 			node,
@@ -643,9 +905,15 @@ export class PierStore {
 			update: { state: "idle", currentVersion: APP_VERSION, autoCheck: true, downloaded: 0 },
 			sidebar: sidebar.open !== false,
 			sidebarWidth: clampSidebarWidth(sidebar.width ?? SIDEBAR_DEFAULT_WIDTH),
+			sortSessionsByActivity: localStorage.getItem(SESSION_SORT_KEY) === "activity",
 			filesPanel: panel.open === true,
 			filesPanelWidth: clampPanelWidth(panel.width ?? FILES_PANEL_DEFAULT_WIDTH),
-			rightPanelTab: panel.tab === "git" ? "git" : "files",
+			rightPanelTabs: panelTabs.tabs,
+			rightPanelTab: panelTabs.tab,
+			filePreviews: [],
+			filePreviewShown: false,
+			filePreviewMode: preview.mode === "modal" ? "modal" : "panel",
+			...(previewWidth ? { filePreviewWidth: previewWidth } : {}),
 			filesVersion: {},
 			extensionsVersion: 0,
 			piSettingsVersion: 0,
@@ -701,17 +969,33 @@ export class PierStore {
 		if ("sidebar" in next || "sidebarWidth" in next) {
 			localStorage.setItem(SIDEBAR_KEY, JSON.stringify({ open: this.state.sidebar, width: this.state.sidebarWidth }));
 		}
+		if ("sortSessionsByActivity" in next) {
+			localStorage.setItem(SESSION_SORT_KEY, state.sortSessionsByActivity ? "activity" : "created");
+		}
 		if ("workspaceOrder" in next) {
 			localStorage.setItem(WORKSPACE_ORDER_KEY, JSON.stringify(state.workspaceOrder));
 		}
-		if ("filesPanel" in next || "filesPanelWidth" in next || "rightPanelTab" in next) {
+		if ("filesPanel" in next || "filesPanelWidth" in next || "rightPanelTab" in next || "rightPanelTabs" in next) {
+			// The terminals and a subagent's conversation are not restored after a restart.
+			const tabs = this.state.rightPanelTabs.filter((tab) => SAVED_PANEL_TABS.includes(tab));
+			const tab = this.state.rightPanelTab;
+			const saved = tab === "launcher" || SAVED_PANEL_TABS.includes(tab);
 			localStorage.setItem(
 				FILES_PANEL_KEY,
 				JSON.stringify({
 					open: this.state.filesPanel,
 					width: this.state.filesPanelWidth,
-					// A subagent's conversation is not restored after a restart.
-					tab: this.state.rightPanelTab === "git" ? "git" : "files",
+					tab: saved ? tab : (tabs[tabs.length - 1] ?? "launcher"),
+					tabs,
+				}),
+			);
+		}
+		if ("filePreviewMode" in next || "filePreviewWidth" in next) {
+			localStorage.setItem(
+				FILE_PREVIEW_KEY,
+				JSON.stringify({
+					mode: this.state.filePreviewMode,
+					...(this.state.filePreviewWidth ? { width: this.state.filePreviewWidth } : {}),
 				}),
 			);
 		}
@@ -895,6 +1179,7 @@ export class PierStore {
 	/** Forget a computer that is no longer paired: its connection, workspaces and selection. */
 	private forgetNode(node: string): void {
 		this.closeNode(node);
+		this.forgetCachedChats((key) => key.startsWith(chatCacheKey(node, "")));
 		const workspaceIds = new Set((this.state.nodes[node]?.workspaces ?? []).map((w) => w.id));
 		this.set((s) => {
 			const { [node]: _gone, ...nodes } = s.nodes;
@@ -911,12 +1196,14 @@ export class PierStore {
 							settingsNode: LOCAL_NODE,
 							settingsSync: s.settingsSync + 1,
 							providers: s.localProviders,
+							providersError: undefined,
 							settingsSyncedAt: undefined,
 							extensionProgress: undefined,
 						}
 					: {}),
 				peerUpdates: Object.fromEntries(Object.entries(s.peerUpdates).filter(([id]) => id !== node)),
 				taskData: Object.fromEntries(Object.entries(s.taskData).filter(([id]) => id !== node)),
+				usageData: Object.fromEntries(Object.entries(s.usageData).filter(([id]) => id !== node)),
 			};
 		});
 		this.saveNodeCache();
@@ -1130,15 +1417,11 @@ export class PierStore {
 			const sessionId = String(event.sessionId);
 			const state = event.state as SessionRunState;
 			const pendingUi = Number(event.pendingUi) || 0;
-			if (this.state.sessions[workspaceId]?.some((session) => session.id === sessionId)) {
-				this.set((s) => ({
-					sessions: {
-						...s.sessions,
-						[workspaceId]: s.sessions[workspaceId]?.map((session) =>
-							session.id === sessionId ? { ...session, state, pendingUi, active: true } : session,
-						),
-					},
-				}));
+			const listed = this.state.sessions[workspaceId];
+			const next = listed && withSessionActivity(listed, sessionId, state, pendingUi);
+			if (next) {
+				this.set((s) => ({ sessions: { ...s.sessions, [workspaceId]: next } }));
+				this.checkChats(workspaceId, sessionId);
 			} else {
 				this.scheduleRefresh(workspaceId);
 			}
@@ -1285,6 +1568,24 @@ export class PierStore {
 				else void this.refreshSessions(key);
 			}, 150),
 		);
+	}
+
+	/** Read-only settings snapshots, explicitly bound to the selected computer, never local fallback. */
+	async remoteOverview(node: string) {
+		const client = this.openClient(node);
+		if (!client) throw new Error(`${this.nodeName(node)} 未连接`);
+		const [remote, { devices }, { peers }] = await Promise.all([
+			client.request("remote.status"),
+			client.request("device.list"),
+			client.request("peer.list"),
+		]);
+		return { remote, devices, peers };
+	}
+
+	async hostLogs(node: string): Promise<string[]> {
+		const client = this.openClient(node);
+		if (!client) throw new Error(`${this.nodeName(node)} 未连接`);
+		return (await client.request("host.logs")).lines;
 	}
 
 	// ---- remote access and devices (this computer) -------------------------------------
@@ -1506,7 +1807,7 @@ export class PierStore {
 
 	private async pollHostStats(): Promise<void> {
 		if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-		const nodes = new Set([this.state.node]);
+		const nodes = new Set([statusBarNode(this.state)]);
 		if (this.statsWatchers.detail > 0) {
 			nodes.add(LOCAL_NODE);
 			for (const peer of this.state.peers) nodes.add(peer.id);
@@ -1565,11 +1866,14 @@ export class PierStore {
 			if (this.clients.get(node) !== client) return false;
 			this.set((s) => ({
 				...(node === LOCAL_NODE ? { localProviders: providers } : {}),
-				...(node === s.settingsNode ? { providers, settingsSyncedAt: Date.now() } : {}),
+				...(node === s.settingsNode ? { providers, providersError: undefined, settingsSyncedAt: Date.now() } : {}),
 			}));
 			return true;
 		} catch (error) {
-			if (report || (node === this.state.settingsNode && this.state.settings === "models")) {
+			// Without providers on screen the models page shows the error itself (e.g. pi is missing).
+			const inline = this.clients.get(node) === client && node === this.state.settingsNode && !this.state.providers;
+			if (inline) this.set({ providersError: errorText(error) });
+			else if (report || (node === this.state.settingsNode && this.state.settings === "models")) {
 				const where = node === LOCAL_NODE ? "" : `${this.nodeName(node)} 的`;
 				this.toast("error", `读取${where}模型配置失败：${errorText(error)}`);
 			}
@@ -1827,6 +2131,7 @@ export class PierStore {
 			const { sessions } = await client.request("session.list", { workspaceId });
 			if (!current()) return;
 			this.set((s) => ({ sessions: { ...s.sessions, [workspaceId]: sessions } }));
+			this.checkChats(workspaceId);
 		} catch (error) {
 			if (!current()) return;
 			if (error instanceof PierProtocolError && error.code === "NOT_FOUND") {
@@ -1957,8 +2262,9 @@ export class PierStore {
 
 	// ---- Claude Code and Codex configuration files ----------------------------------------
 
+	/** `pi` needs protocol 1.61. */
 	async getAgentInstallation(
-		runtime: AgentConfigRuntime,
+		runtime: AgentInstallRuntime,
 		refresh = false,
 	): Promise<MethodResult<"runtime.installStatus">> {
 		const client = this.settingsClient;
@@ -1966,14 +2272,41 @@ export class PierStore {
 		return client.request("runtime.installStatus", { runtime, ...(refresh ? { refresh } : {}) });
 	}
 
+	/** pi and OpenCode need protocol 1.73; Claude Code and Codex 1.56. */
+	async setAgentAutoUpdate(runtime: AgentInstallRuntime, enabled: boolean): Promise<void> {
+		const client = this.settingsClient;
+		if (!client) throw this.settingsOffline();
+		await client.request("runtime.setAutoUpdate", { runtime, enabled });
+	}
+
+	/** Whether the managed computer predicts the next prompt after each reply (protocol 1.76). */
+	async getPromptSuggestions(): Promise<boolean> {
+		const client = this.settingsClient;
+		if (!client) throw this.settingsOffline();
+		return (await client.request("suggestions.get", {})).enabled;
+	}
+
+	async setPromptSuggestions(enabled: boolean): Promise<boolean> {
+		const client = this.settingsClient;
+		if (!client) throw this.settingsOffline();
+		return (await client.request("suggestions.set", { enabled })).enabled;
+	}
+
 	/** `source` needs protocol 1.50; older Hosts always download from the official route. */
 	async installAgent(
-		runtime: AgentConfigRuntime,
+		runtime: AgentInstallRuntime,
 		source?: AgentInstallSource,
 	): Promise<MethodResult<"runtime.install">> {
 		const client = this.settingsClient;
 		if (!client) throw this.settingsOffline();
 		return client.request("runtime.install", { runtime, ...(source ? { source } : {}) });
+	}
+
+	/** The agent runtimes of the computer the settings screen manages (1.22). */
+	async listSettingsRuntimes(): Promise<AgentRuntimeInfo[]> {
+		const client = this.settingsClient;
+		if (!client) throw this.settingsOffline();
+		return (await client.request("runtime.list", {})).runtimes;
 	}
 
 	/** Models offered by an agent on the computer the settings screen manages. */
@@ -1993,7 +2326,7 @@ export class PierStore {
 	async resourceRequest<M extends ResourceMethod>(method: M, params: MethodParams<M>): Promise<MethodResult<M>> {
 		const client = this.settingsClient;
 		if (!client) throw this.settingsOffline();
-		return client.request(method, params, { timeoutMs: method === "mcp.test" ? 60_000 : 45_000 });
+		return client.request(method, params, { timeoutMs: resourceRequestTimeoutMs(method) });
 	}
 
 	/** Set (or, without `value`, remove) settings in one file. Failures are reported as a toast. */
@@ -2205,37 +2538,94 @@ export class PierStore {
 		if (sidebarWidth !== this.state.sidebarWidth) this.set({ sidebarWidth });
 	}
 
-	toggleFilesPanel(open = !this.state.filesPanel): void {
-		if (open !== this.state.filesPanel) this.set({ filesPanel: open });
-	}
-
-	/** Show the right-hand panel on `tab` (files or source control). */
-	showRightPanel(tab: RightPanelTab): void {
-		if (tab === "subagent" && !this.state.subagentView) return;
-		if (tab !== this.state.rightPanelTab || !this.state.filesPanel) {
-			this.set({ rightPanelTab: tab, filesPanel: true });
+	/**
+	 * Show (`open`) or hide the right-hand panel; by default toggle what `isRightPanelOpen`
+	 * reports. Hiding keeps the open tabs for the next time; with no view open, the panel shows
+	 * its launcher.
+	 */
+	toggleFilesPanel(open = !isRightPanelOpen(this.state)): void {
+		if (open) {
+			if (!this.state.filesPanel) this.set({ filesPanel: true });
+			return;
+		}
+		const hidePreview = this.state.filePreviewShown && this.state.filePreviewMode === "panel";
+		if (this.state.filesPanel || hidePreview) {
+			this.set({ filesPanel: false, ...(hidePreview ? { filePreviewShown: false } : {}) });
 		}
 	}
 
-	/** Show a subagent's conversation in the right-hand panel. */
+	/**
+	 * Show the right-hand panel on `tab` (files, source control, the browser, the terminals or a
+	 * subagent) rather than a file tab, opening the view's tab (after the others) when it is not
+	 * open yet.
+	 */
+	showRightPanel(tab: RightPanelTab): void {
+		if (tab === "subagent" && !this.state.subagentView) return;
+		const tabs = this.state.rightPanelTabs;
+		const opened = tabs.includes(tab);
+		if (!opened || tab !== this.state.rightPanelTab || !this.state.filesPanel || this.state.filePreviewShown) {
+			this.set({
+				...(opened ? {} : { rightPanelTabs: [...tabs, tab] }),
+				rightPanelTab: tab,
+				filesPanel: true,
+				filePreviewShown: false,
+			});
+		}
+	}
+
+	/** Show the right-hand panel's launcher, which opens its views (the `+` after its tabs). */
+	showRightPanelLauncher(): void {
+		if (this.state.rightPanelTab !== "launcher" || !this.state.filesPanel || this.state.filePreviewShown) {
+			this.set({ rightPanelTab: "launcher", filesPanel: true, filePreviewShown: false });
+		}
+	}
+
+	/**
+	 * Close a view's tab; closing the subagent's also forgets the subagent. When the view was on
+	 * screen its right-hand neighbour takes over, as in a browser: the next view, else the first
+	 * file tab (`panel` mode), else the previous view, else the launcher. The panel stays open.
+	 */
+	closeRightPanelTab(tab: RightPanelTab): void {
+		const tabs = this.state.rightPanelTabs;
+		const index = tabs.indexOf(tab);
+		const forget = tab === "subagent" && this.state.subagentView ? { subagentView: undefined } : {};
+		if (index < 0) {
+			if ("subagentView" in forget) this.set(forget);
+			return;
+		}
+		const rightPanelTabs = tabs.filter((t) => t !== tab);
+		if (this.state.rightPanelTab !== tab) {
+			this.set({ rightPanelTabs, ...forget });
+			return;
+		}
+		const next = rightPanelTabs[index];
+		const firstFile = this.state.filePreviewMode === "panel" ? this.state.filePreviews[0] : undefined;
+		const onScreen = this.state.filesPanel && !this.state.filePreviewShown;
+		this.set({
+			rightPanelTabs,
+			...forget,
+			rightPanelTab: next ?? rightPanelTabs[index - 1] ?? "launcher",
+			...(!next && firstFile && onScreen ? { activeFilePreview: firstFile.id, filePreviewShown: true } : {}),
+		});
+	}
+
+	/** Show a subagent's conversation in the right-hand panel, in its own tab. */
 	openSubagent(sessionId: string, subagentId: string): void {
+		const tabs = this.state.rightPanelTabs;
 		this.set({
 			subagentView: { sessionId, subagentId },
+			...(tabs.includes("subagent") ? {} : { rightPanelTabs: [...tabs, "subagent" as const] }),
 			rightPanelTab: "subagent",
 			filesPanel: true,
+			filePreviewShown: false,
 			// Conversations need more room than the file tree.
 			filesPanelWidth: clampPanelWidth(Math.max(this.state.filesPanelWidth, SUBAGENT_PANEL_MIN_WIDTH)),
 		});
 	}
 
-	/** Stop showing a subagent; `keepPanel` switches the panel back to the files instead of closing it. */
-	closeSubagent(keepPanel = false): void {
-		if (!this.state.subagentView && this.state.rightPanelTab !== "subagent") return;
-		const onSubagent = this.state.rightPanelTab === "subagent";
-		this.set({
-			subagentView: undefined,
-			...(onSubagent ? { rightPanelTab: "files" as const, ...(keepPanel ? {} : { filesPanel: false }) } : {}),
-		});
+	/** Stop showing a subagent: close its tab (see `closeRightPanelTab`). */
+	closeSubagent(): void {
+		this.closeRightPanelTab("subagent");
 	}
 
 	/**
@@ -2400,12 +2790,11 @@ export class PierStore {
 		return result;
 	}
 
-	/** A preview of a moved/deleted path must not keep showing stale source content. */
+	/** Previews of a moved/deleted path (or anything inside it) must not keep showing stale content. */
 	closeMovedFilePreview(workspaceId: string, path: string): void {
-		const preview = this.state.filePreview;
-		if (preview?.workspaceId === workspaceId && (preview.path === path || preview.path.startsWith(`${path}/`))) {
-			this.closeFilePreview();
-		}
+		const moved = (tab: FilePreviewTab) =>
+			tab.workspaceId === workspaceId && (tab.path === path || tab.path.startsWith(`${path}/`));
+		for (const tab of this.state.filePreviews.filter(moved)) this.closeFilePreview(tab.id);
 	}
 
 	/**
@@ -2431,24 +2820,117 @@ export class PierStore {
 		this.set((s) => ({ filesVersion: { ...s.filesVersion, [workspaceId]: (s.filesVersion[workspaceId] ?? 0) + 1 } }));
 	}
 
+	/** Show a workspace file in the preview: its existing tab, else a new one after the current tab. */
 	openFilePreview(workspaceId: string, path: string, composerKey?: string): void {
-		this.set({ filePreview: { workspaceId, path, ...(composerKey ? { composerKey } : {}) } });
+		this.showFilePreview({ workspaceId, path, ...(composerKey ? { composerKey } : {}) });
 	}
 
+	/** Show a file linked from Markdown (read with the Markdown preview rules) in the preview. */
 	openMarkdownFilePreview(workspaceId: string, path: string): void {
-		this.set({ filePreview: { workspaceId, path, fromMarkdown: true } });
+		this.showFilePreview({ workspaceId, path, fromMarkdown: true });
 	}
 
-	closeFilePreview(): void {
-		if (this.state.filePreview) this.set({ filePreview: undefined });
+	private showFilePreview(file: Omit<FilePreviewTab, "id">): void {
+		const id = `${file.fromMarkdown ? "markdown" : "file"}:${file.workspaceId}:${file.path}`;
+		const tabs = this.state.filePreviews;
+		const index = tabs.findIndex((tab) => tab.id === id);
+		if (index >= 0) {
+			const tab = tabs[index] as FilePreviewTab;
+			const composerKey = file.composerKey;
+			const filePreviews =
+				composerKey && composerKey !== tab.composerKey
+					? tabs.map((t) => (t.id === id ? { ...t, composerKey } : t))
+					: tabs;
+			this.set({ filePreviews, activeFilePreview: id, filePreviewShown: true });
+			return;
+		}
+		const active = tabs.findIndex((tab) => tab.id === this.state.activeFilePreview);
+		const at = active >= 0 ? active + 1 : tabs.length;
+		this.set({
+			filePreviews: [...tabs.slice(0, at), { ...file, id }, ...tabs.slice(at)],
+			activeFilePreview: id,
+			filePreviewShown: true,
+		});
+	}
+
+	/** Show a file tab (in the right-hand panel instead of its files / source control view). */
+	selectFilePreview(id: string): void {
+		if (
+			(id !== this.state.activeFilePreview || !this.state.filePreviewShown) &&
+			this.state.filePreviews.some((tab) => tab.id === id)
+		) {
+			this.set({ activeFilePreview: id, filePreviewShown: true });
+		}
+	}
+
+	/**
+	 * Close one preview tab (its right-hand neighbour, else its left one, takes over), or all of
+	 * them when `id` is omitted. Unsaved edits are the caller's to confirm. With no file left,
+	 * the right-hand panel goes back to its files / source control view, or closes if that was hidden.
+	 */
+	closeFilePreview(id?: string): void {
+		const tabs = this.state.filePreviews;
+		if (id === undefined) {
+			if (tabs.length || this.state.activeFilePreview || this.state.filePreviewShown) {
+				this.set({ filePreviews: [], activeFilePreview: undefined, filePreviewShown: false });
+			}
+			return;
+		}
+		const index = tabs.findIndex((tab) => tab.id === id);
+		if (index < 0) return;
+		const filePreviews = tabs.filter((tab) => tab.id !== id);
+		const activeFilePreview =
+			this.state.activeFilePreview === id
+				? (filePreviews[index] ?? filePreviews[index - 1])?.id
+				: this.state.activeFilePreview;
+		this.set({
+			filePreviews,
+			activeFilePreview,
+			...(filePreviews.length ? {} : { filePreviewShown: false }),
+		});
+	}
+
+	setFilePreviewMode(mode: FilePreviewMode): void {
+		if (mode !== this.state.filePreviewMode) this.set({ filePreviewMode: mode });
+	}
+
+	/**
+	 * Sort the sidebar's workspaces and sessions by latest activity, or (`false`) sessions by
+	 * creation time and workspaces in the user's own order.
+	 */
+	setSortSessionsByActivity(enabled: boolean): void {
+		if (enabled !== this.state.sortSessionsByActivity) this.set({ sortSessionsByActivity: enabled });
+	}
+
+	/** Set the preview panel's width; undefined goes back to following the window width. */
+	setFilePreviewWidth(width: number | undefined): void {
+		const filePreviewWidth = clampPreviewWidth(width);
+		if (filePreviewWidth !== this.state.filePreviewWidth) this.set({ filePreviewWidth });
 	}
 
 	/** Called by a mounted composer; returns the unregister function. */
-	registerComposer(sessionId: string, insert: (path: string, directory: boolean) => void): () => void {
-		this.composerInserts.set(sessionId, insert);
+	registerComposer(sessionId: string, handle: ComposerHandle): () => void {
+		this.composers.set(sessionId, handle);
 		return () => {
-			if (this.composerInserts.get(sessionId) === insert) this.composerInserts.delete(sessionId);
+			if (this.composers.get(sessionId) === handle) this.composers.delete(sessionId);
 		};
+	}
+
+	/**
+	 * Add what was picked in the workspace browser to the session's composer (`NEW_CHAT_DRAFT`
+	 * for the new-chat one), or to its saved draft when that composer is not on screen.
+	 */
+	attachToComposer(sessionId: string, attachment: ComposerAttachment): void {
+		const composer = this.composers.get(sessionId);
+		if (composer) composer.attach(attachment);
+		else this.saveDraft(sessionId, attachToDraft(this.draft(sessionId), attachment));
+	}
+
+	/** Put a message that could not be sent back into the session's composer (or its saved draft). */
+	restoreToComposer(sessionId: string, draft: Draft): void {
+		const composer = this.composers.get(sessionId);
+		if (composer) composer.restore(draft);
+		else this.saveDraft(sessionId, restoreToDraft(this.draft(sessionId), draft));
 	}
 
 	/**
@@ -2456,9 +2938,9 @@ export class PierStore {
 	 * append it to the saved draft when that composer is not on screen.
 	 */
 	insertFileIntoComposer(sessionId: string, path: string, directory = false): void {
-		const insert = this.composerInserts.get(sessionId);
-		if (insert) {
-			insert(path, directory);
+		const composer = this.composers.get(sessionId);
+		if (composer) {
+			composer.insertFile(path, directory);
 			return;
 		}
 		const draft = this.draft(sessionId);
@@ -2505,8 +2987,9 @@ export class PierStore {
 		clearTimeout(this.refreshTimers.get(workspaceId));
 		this.refreshTimers.delete(workspaceId);
 		for (const [id, chat] of this.chats) {
-			if (chat.workspaceId === workspaceId) this.dropChat(id);
+			if (chat.workspaceId === workspaceId) this.dropChat(id, false);
 		}
+		this.forgetCachedChats((key) => this.chatCache.get(key)?.session?.workspaceId === workspaceId);
 		const workspaces = this.state.nodes[node]?.workspaces ?? [];
 		if (workspaces.some((w) => w.id === workspaceId)) {
 			this.patchNode(node, { workspaces: workspaces.filter((w) => w.id !== workspaceId) });
@@ -2729,7 +3212,10 @@ export class PierStore {
 
 	selectSession(session: SessionSummary): void {
 		this.set((s) => ({
+			hostHubOpen: false,
 			scheduledTasksOpen: false,
+			usageOpen: false,
+			studioOpen: false,
 			selectedWorkspaceId: session.workspaceId,
 			selectedSessionId: session.id,
 			newChat: undefined,
@@ -2746,6 +3232,16 @@ export class PierStore {
 		return this.chats.get(sessionId)?.chat.session;
 	}
 
+	/**
+	 * The workspace on screen, whose tools the right-hand panel shows: the open session's, else
+	 * the new-chat target, else the selected one (as the main screen picks its page).
+	 */
+	screenWorkspaceId(): string | undefined {
+		const { selectedSessionId, newChat, selectedWorkspaceId } = this.state;
+		const session = this.findSession(selectedSessionId);
+		return session ? session.workspaceId : newChat ? newChat.workspaceId : selectedWorkspaceId;
+	}
+
 	/** Live controller for a session (created and subscribed on first use). */
 	chat(session: SessionSummary): ChatController | undefined {
 		let chat = this.chats.get(session.id);
@@ -2753,12 +3249,20 @@ export class PierStore {
 			const node = this.nodeOf(session.workspaceId);
 			const client = this.clients.get(node);
 			if (!client || this.state.nodes[node]?.connection !== "open") return undefined;
-			chat = new ChatController(client, session, {
-				onReplaced: (previousId, next) => this.onReplaced(previousId, next),
-				onSettled: (c) => this.scheduleRefresh(c.workspaceId),
-				onChange: () => this.set((s) => ({ chatsVersion: s.chatsVersion + 1 })),
-				onError: (m) => this.toast("error", m),
-			});
+			const cacheKey = chatCacheKey(node, session.id);
+			const cached = this.chatCache.get(cacheKey);
+			this.chatCache.delete(cacheKey);
+			chat = new ChatController(
+				client,
+				session,
+				{
+					onReplaced: (previousId, next) => this.onReplaced(previousId, next),
+					onSettled: (c) => this.scheduleRefresh(c.workspaceId),
+					onChange: () => this.set((s) => ({ chatsVersion: s.chatsVersion + 1 })),
+					onError: (m) => this.toast("error", m),
+				},
+				cached,
+			);
 			this.chats.set(session.id, chat);
 			this.chatNodes.set(chat, node);
 			void chat.start();
@@ -2772,6 +3276,39 @@ export class PierStore {
 		return this.chats.get(sessionId);
 	}
 
+	/** Whether a live chat disagrees with what its host lists for the session. */
+	private chatOutOfSync(chat: ChatController): boolean {
+		const state = chat.chat;
+		if (!state.loaded || state.closed) return false;
+		const node = this.chatNodes.get(chat);
+		if (node === undefined || this.state.nodes[node]?.connection !== "open") return false;
+		const listed = this.state.sessions[chat.workspaceId]?.find((s) => s.id === chat.sessionId);
+		return listed !== undefined && (!listed.active || listed.state !== state.runState);
+	}
+
+	/**
+	 * Live chats follow their sessions' events, so they agree with the host's session list (which
+	 * `session.activity` keeps current). One that still disagrees a moment later missed events: it
+	 * may show a run as going on although the host finished it, and even closed the idle session
+	 * since, so stopping it fails. It follows the session again, which brings the view (and the
+	 * sidebar's running badge) up to date and reopens a session the host closed.
+	 */
+	private checkChats(workspaceId: string, sessionId?: string): void {
+		for (const chat of this.chats.values()) {
+			if (chat.workspaceId !== workspaceId || (sessionId !== undefined && chat.sessionId !== sessionId)) continue;
+			if (this.chatChecks.has(chat) || !this.chatOutOfSync(chat)) continue;
+			const timer = setTimeout(() => {
+				this.chatChecks.delete(chat);
+				if (this.chats.get(chat.sessionId) !== chat || !this.chatOutOfSync(chat)) return;
+				const now = Date.now();
+				if (now - (this.chatRecoveredAt.get(chat) ?? 0) < CHAT_RECOVER_INTERVAL_MS) return;
+				this.chatRecoveredAt.set(chat, now);
+				void chat.recover().then(() => this.scheduleRefresh(workspaceId));
+			}, CHAT_CHECK_DELAY_MS);
+			this.chatChecks.set(chat, timer);
+		}
+	}
+
 	private touch(sessionId: string): void {
 		this.recent = [sessionId, ...this.recent.filter((id) => id !== sessionId)];
 		if (this.recent.length <= MAX_LIVE_CHATS) return;
@@ -2783,10 +3320,35 @@ export class PierStore {
 		}
 	}
 
-	private dropChat(sessionId: string): void {
-		this.chats.get(sessionId)?.dispose();
+	/** Stop following a session; its state stays cached unless `keep` is false (it is gone). */
+	private dropChat(sessionId: string, keep = true): void {
+		const chat = this.chats.get(sessionId);
+		if (chat) {
+			clearTimeout(this.chatChecks.get(chat));
+			this.chatChecks.delete(chat);
+			if (keep) this.cacheChat(chat);
+			chat.dispose();
+		}
+		if (!keep) this.forgetCachedChats((key) => key.endsWith(chatCacheKey("", sessionId)));
 		this.chats.delete(sessionId);
 		this.recent = this.recent.filter((id) => id !== sessionId);
+	}
+
+	private cacheChat(chat: ChatController): void {
+		const node = this.chatNodes.get(chat);
+		const state = cacheableChatState(chat.chat);
+		if (node === undefined || !state) return;
+		const key = chatCacheKey(node, state.sessionId);
+		this.chatCache.delete(key);
+		this.chatCache.set(key, state);
+		for (const oldest of this.chatCache.keys()) {
+			if (this.chatCache.size <= MAX_CACHED_CHATS) break;
+			this.chatCache.delete(oldest);
+		}
+	}
+
+	private forgetCachedChats(match: (key: string) => boolean): void {
+		for (const key of [...this.chatCache.keys()]) if (match(key)) this.chatCache.delete(key);
 	}
 
 	private onReplaced(previousId: string, session: SessionSummary): void {
@@ -2820,7 +3382,7 @@ export class PierStore {
 			c.request("session.delete", { workspaceId: session.workspaceId, sessionId: session.id, force }),
 		);
 		if (!result) return false;
-		this.dropChat(session.id);
+		this.dropChat(session.id, false);
 		this.drafts.delete(session.id);
 		this.autoSend.delete(session.id);
 		this.set((s) => ({
@@ -2909,7 +3471,7 @@ export class PierStore {
 		if (request.action === "delete") {
 			const deleted = new Set(result.sessionIds);
 			for (const id of deleted) {
-				this.dropChat(id);
+				this.dropChat(id, false);
 				this.drafts.delete(id);
 				this.autoSend.delete(id);
 			}
@@ -2941,37 +3503,56 @@ export class PierStore {
 	}
 
 	/**
-	 * Send an edited copy of an earlier message: fork the session just before it, which keeps what
-	 * was said until then, and send the new text with the message's images in the fork. The original
-	 * session stays as it was. `fromEnd` counts the user messages after it in the transcript.
+	 * Send an edited version of an earlier message, as in ChatGPT. Hosts that can go back in a
+	 * session (`session.rewind`, 1.72) drop the message and everything after it from the session
+	 * itself and send the edit there; if that send fails, the edit goes to the composer so it is not
+	 * lost. Older hosts fork the session just before the message and send the edit in the fork,
+	 * leaving the original as it was. `fromEnd` counts the user messages after it in the transcript.
 	 */
 	async resendEdited(
 		session: SessionSummary,
-		original: { text: string; images: ReadonlyArray<{ data: string; mimeType: string }> },
+		original: { text: string },
 		fromEnd: number,
-		text: string,
+		edit: { text: string; images: ReadonlyArray<{ data: string; mimeType: string; name?: string }> },
 	): Promise<boolean> {
-		const forked = await this.callWith(this.clientFor(session.workspaceId), "编辑消息", async (c) => {
-			const { points } = await c.request("session.forkPoints", { sessionId: session.id });
-			// The transcript has no entry ids. The fork points are the same user messages in order (older
-			// ones may only be there after a compaction), so count from the end, and check the text.
-			const same = (point: { text: string } | undefined) => point?.text.trim() === original.text.trim();
-			const counted = points[points.length - 1 - fromEnd];
-			const point = same(counted) ? counted : points.findLast(same);
-			if (!point) throw new Error("找不到这条消息在会话里的位置");
-			return c.request("session.fork", { sessionId: session.id, entryId: point.entryId, position: "before" });
-		});
-		if (!forked) return false;
-		const images = original.images.map((image, i) => ({
+		const controller = this.chats.get(session.id);
+		const inPlace = controller?.chat.capabilities?.rewind === true;
+		const images = edit.images.map((image, i) => ({
 			data: image.data,
 			mimeType: image.mimeType,
-			name: `image-${i + 1}`,
+			name: image.name ?? `image-${i + 1}`,
 		}));
-		this.saveDraft(forked.session.id, { text, images });
-		this.autoSend.add(forked.session.id);
-		this.upsertSession(forked.session);
-		this.selectSession(forked.session);
-		return true;
+		const done = await this.callWith(this.clientFor(session.workspaceId), "编辑消息", async (c) => {
+			const { points } = await c.request("session.forkPoints", { sessionId: session.id });
+			const point = editedMessagePoint(points, original.text, fromEnd);
+			if (!point) throw new Error("找不到这条消息在会话里的位置");
+			if (inPlace) {
+				await c.request("session.rewind", { sessionId: session.id, entryId: point.entryId });
+				return { forked: undefined };
+			}
+			const forked = await c.request("session.fork", {
+				sessionId: session.id,
+				entryId: point.entryId,
+				position: "before",
+			});
+			return { forked: forked.session };
+		});
+		if (!done) return false;
+		if (done.forked) {
+			this.saveDraft(done.forked.id, { text: edit.text, images });
+			this.autoSend.add(done.forked.id);
+			this.upsertSession(done.forked);
+			this.selectSession(done.forked);
+			return true;
+		}
+		const sent = await controller?.send(
+			edit.text,
+			images.map(({ data, mimeType }) => ({ type: "image" as const, data, mimeType })),
+			"auto",
+		);
+		if (sent !== undefined) return true;
+		this.restoreToComposer(session.id, { text: edit.text, images });
+		return false;
 	}
 
 	// ---- drafts ------------------------------------------------------------------------
@@ -2981,7 +3562,7 @@ export class PierStore {
 	}
 
 	saveDraft(sessionId: string, draft: Draft): void {
-		if (!draft.text && !draft.images.length) this.drafts.delete(sessionId);
+		if (!draft.text && !draft.images.length && !draft.contexts?.length) this.drafts.delete(sessionId);
 		else this.drafts.set(sessionId, draft);
 	}
 
@@ -3008,17 +3589,83 @@ export class PierStore {
 		if (section === "about" && this.state.settingsNode === LOCAL_NODE && this.state.update.version) {
 			this.announcedUpdate = this.state.update.version;
 		}
-		this.set({ settings: section, scheduledTasksOpen: false });
+		this.set({ ...NO_PAGE, settings: section });
 		if (section === "models" || section === "account") void this.loadProviders();
 	}
 
 	closeSettings(): void {
-		this.set({ settings: undefined, scheduledTasksOpen: false });
+		this.set(NO_PAGE);
+	}
+
+	openHostHub(): void {
+		this.set({ ...NO_PAGE, hostHubOpen: true });
+	}
+
+	selectHostView(node: string, tab: "connection" | "shell" | "files"): void {
+		this.set({ hostHubView: { node, tab } });
 	}
 
 	openScheduledTasks(): void {
-		this.set({ settings: undefined, scheduledTasksOpen: true, filePreview: undefined });
+		this.set({ ...NO_PAGE, scheduledTasksOpen: true });
 		for (const node of this.clients.keys()) void this.loadTasks(node);
+	}
+
+	// ---- Agent studio ------------------------------------------------------------------------
+
+	openStudio(): void {
+		this.set({ ...NO_PAGE, studioOpen: true });
+	}
+
+	// ---- token usage page (1.68) ----------------------------------------------------------
+
+	openUsage(): void {
+		this.set({ ...NO_PAGE, usageOpen: true });
+		this.loadUsage();
+	}
+
+	setUsageRange(range: UsageRange): void {
+		if (range === this.state.usageRange) return;
+		this.set({ usageRange: range });
+		this.loadUsage();
+	}
+
+	/** Read the token usage of this computer and every paired one for the page's range. */
+	loadUsage(): void {
+		for (const node of [LOCAL_NODE, ...this.state.peers.map((p) => p.id)]) void this.loadUsageOf(node);
+	}
+
+	async loadUsageOf(node: string): Promise<void> {
+		const range = this.state.usageRange;
+		const previous = this.state.usageData[node];
+		const put = (data: Omit<UsageNodeData, "range">) => {
+			// Nothing new (the page asks again whenever computers change).
+			if (data.state === previous?.state && range === previous.range && !data.stats && !data.error) return;
+			// Statistics of another range stay out of this one's totals.
+			const stats = data.stats ?? (previous?.range === range ? previous.stats : undefined);
+			this.set((s) => ({ usageData: { ...s.usageData, [node]: { ...data, range, ...(stats ? { stats } : {}) } } }));
+		};
+		const client = this.openClient(node);
+		if (!client?.host) return put({ state: "offline" });
+		if (!hostReportsUsage(client.host)) return put({ state: "unsupported" });
+		const seq = (this.usageLoadSeq.get(node) ?? 0) + 1;
+		this.usageLoadSeq.set(node, seq);
+		put({ state: "loading" });
+		const current = () =>
+			this.clients.get(node) === client && this.usageLoadSeq.get(node) === seq && this.state.usageRange === range;
+		try {
+			const timeZone = localTimeZone();
+			const stats = await client.request(
+				"usage.stats",
+				{
+					...(range === "all" ? {} : { since: usageSince(USAGE_RANGE_DAYS[range]) }),
+					...(timeZone ? { timeZone } : {}),
+				},
+				{ timeoutMs: 180_000 },
+			);
+			if (current()) put({ state: "ok", stats });
+		} catch (error) {
+			if (current()) put({ state: "error", error: errorText(error) });
+		}
 	}
 
 	async loadTasks(node: string): Promise<void> {
@@ -3085,6 +3732,7 @@ export class PierStore {
 			settingsSyncing: false,
 			settingsSyncedAt: undefined,
 			providers: target === LOCAL_NODE ? s.localProviders : undefined,
+			providersError: undefined,
 			extensionProgress: undefined,
 		}));
 		if (target !== LOCAL_NODE && this.state.nodes[target]?.connection !== "open") this.retryNode(target);
@@ -3285,9 +3933,16 @@ export class PierStore {
 	async checkPeerUpdate(node: string, quiet = false): Promise<void> {
 		const client = this.openPeerClient(node);
 		if (!client || this.state.peerUpdates[node]?.busy) return;
+		const previous = this.state.peerUpdates[node]?.status;
 		this.patchPeerUpdate(node, { busy: "check" });
 		try {
 			const status = await client.request("update.check", {}, { timeoutMs: 120_000 });
+			const current = this.state.peerUpdates[node]?.status;
+			if (
+				this.openPeerClient(node) !== client ||
+				(current !== previous && current?.mirrorPrefix !== status.mirrorPrefix)
+			)
+				return;
 			this.patchPeerUpdate(node, { status });
 			if (status.state === "error" && !quiet) {
 				this.toast("error", `${this.nodeName(node)}：${status.error ?? "检查更新失败"}`);
@@ -3296,6 +3951,22 @@ export class PierStore {
 			if (!quiet) this.toast("error", `${this.nodeName(node)} 检查更新失败：${errorText(error)}`);
 		} finally {
 			this.patchPeerUpdate(node, { busy: undefined });
+		}
+	}
+
+	async setPeerUpdateMirror(node: string, prefix: string): Promise<boolean> {
+		const client = this.openPeerClient(node);
+		if (!client) return false;
+		const previous = this.state.peerUpdates[node]?.status;
+		try {
+			const status = await client.request("update.setMirror", { prefix });
+			if (this.openPeerClient(node) !== client) return false;
+			// A newer status event may already have arrived as the host rechecks the route.
+			if (this.state.peerUpdates[node]?.status === previous) this.patchPeerUpdate(node, { status });
+			return true;
+		} catch (error) {
+			this.toast("error", `${this.nodeName(node)} 保存更新线路失败：${errorText(error)}`);
+			return false;
 		}
 	}
 
@@ -3352,49 +4023,119 @@ export class PierStore {
 		return this.bridge.saveFile(name);
 	}
 
-	/** Browser location follows the workspace host. Default local browsing needs no managed session. */
+	/** Copy an image shown in a chat (a data URL) to the clipboard. */
+	async copyImage(src: string): Promise<void> {
+		try {
+			await this.bridge.copyImage(src);
+			this.toast("info", "已复制图片");
+		} catch (error) {
+			this.toast("error", `复制图片失败：${errorText(error)}`);
+		}
+	}
+
+	/** Save an image shown in a chat (a base64 data URL) to a file on this computer. */
+	async saveImage(src: string): Promise<void> {
+		const image = parseDataUrl(src);
+		if (!image) {
+			this.toast("error", "无法保存这张图片");
+			return;
+		}
+		let sink: LocalFileSink | null = null;
+		try {
+			sink = await this.saveLocalFile(imageFileName(image.mimeType));
+			if (!sink) return;
+			await sink.write(image.base64);
+			const savedTo = (await sink.finish()) ?? sink.path;
+			this.toast("info", savedTo ? `已保存图片到 ${savedTo}` : "已保存图片");
+		} catch (error) {
+			await sink?.abort().catch(() => {});
+			this.toast("error", `保存图片失败：${errorText(error)}`);
+		}
+	}
+
+	/**
+	 * Browser location follows the workspace host. Default local browsing needs no managed session;
+	 * `managed` (the panel's browser) launches a Pier-managed browser on this computer instead,
+	 * drawn in the panel (1.69) or, on an older Host, in its own window.
+	 */
 	async openBrowser(
 		workspaceId: string,
 		url: string,
 		controlled = false,
 		transport: "webrtc" | "websockets" = "webrtc",
+		managed = false,
 	) {
 		const parsed = new URL(url);
 		if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password)
 			throw new Error("请输入不带用户名和密码的 HTTP 或 HTTPS 地址");
 		const node = this.nodeOf(workspaceId);
-		if (node === LOCAL_NODE && !controlled) {
+		if (node === LOCAL_NODE && !controlled && !managed) {
 			await this.bridge.openExternal(parsed.href);
 			return undefined;
 		}
 		const local = this.nodeClient(LOCAL_NODE);
 		if (!local) throw new Error("尚未连接到本机 Pier Host");
-		if (node !== LOCAL_NODE) {
-			const version = local.host?.protocolVersion?.split(".").map(Number);
-			if (version?.[0] !== 1 || (version[1] ?? 0) < 48)
-				throw new Error("请先更新本机 Pier（自动准备远程浏览器需要协议 1.48）");
-		}
+		const version = local.host?.protocolVersion?.split(".").map(Number);
+		const minor = version?.[0] === 1 ? (version[1] ?? 0) : 0;
+		if (node !== LOCAL_NODE && minor < 48) throw new Error("请先更新本机 Pier（自动准备远程浏览器需要协议 1.48）");
+		if (node === LOCAL_NODE && managed && !controlled && minor < 67)
+			throw new Error("请先更新本机 Pier（面板中的浏览器需要协议 1.67）");
 		return local.request(
 			"browser.open",
 			{
 				workspaceId,
 				url: parsed.href,
 				controlled,
-				...(node === LOCAL_NODE ? { mode: "service" as const } : { mode: "remote" as const, peerId: node, transport }),
+				...(node === LOCAL_NODE
+					? {
+							mode: "service" as const,
+							...(managed && minor >= 67 ? { managed: true } : {}),
+							...(managed && minor >= 69 ? { embedded: true, ...browserLocale() } : {}),
+						}
+					: { mode: "remote" as const, peerId: node, transport }),
 			},
 			{ timeoutMs: node === LOCAL_NODE ? 60_000 : BROWSER_OPEN_TIMEOUT_MS },
 		);
 	}
 
+	/** Ask for files to upload to a web page in the panel's browser; empty when cancelled. */
+	pickFiles(multiple: boolean): Promise<string[]> {
+		return this.bridge.pickFiles(multiple);
+	}
+
+	/** Whether this computer's Host can drive the browsers it opens (`browser.control`, 1.67). */
+	get canControlBrowsers(): boolean {
+		const version = parseProtocolVersion(this.nodeClient(LOCAL_NODE)?.host?.protocolVersion ?? "");
+		return !!version && version.major === 1 && version.minor >= 67;
+	}
+
+	/** Whether this computer's Host draws the panel's browser in the panel (`embedded`, 1.69). */
+	get canEmbedBrowsers(): boolean {
+		const version = parseProtocolVersion(this.nodeClient(LOCAL_NODE)?.host?.protocolVersion ?? "");
+		return !!version && version.major === 1 && version.minor >= 69;
+	}
+
+	/** Drive a browser this window opened: the panel's address bar, tabs, element picking. */
+	async browserControl(browserId: string, command: BrowserControl, timeoutMs = 30_000): Promise<BrowserControlResult> {
+		const local = this.nodeClient(LOCAL_NODE);
+		if (!local) throw new Error("尚未连接到本机 Pier Host");
+		return local.request("browser.control", { browserId, command }, { timeoutMs });
+	}
+
 	/** Resolve localhost against the conversation/terminal's host before opening it locally. */
-	async openWorkspaceUrl(url: string, workspaceId?: string): Promise<void> {
-		const node = workspaceId ? this.nodeOf(workspaceId) : LOCAL_NODE;
+	async openWorkspaceUrl(url: string, workspaceId?: string, hostNode?: string): Promise<void> {
+		const node = hostNode ?? (workspaceId ? this.nodeOf(workspaceId) : LOCAL_NODE);
 		const remoteUrl = remoteServiceUrl(url);
-		if (!workspaceId || node === LOCAL_NODE || !remoteUrl) {
+		if (node === LOCAL_NODE || !remoteUrl) {
 			this.openExternal(url);
 			return;
 		}
 		const client = this.nodeClient(LOCAL_NODE);
+		const browserWorkspace = workspaceId ?? this.state.nodes[node]?.workspaces[0]?.id;
+		if (!browserWorkspace) {
+			this.toast("info", "此链接位于远程主机。可在下方「端口」中映射后打开。");
+			return;
+		}
 		if (!client) {
 			this.toast("error", "尚未连接到本机 Pier Host");
 			return;
@@ -3402,7 +4143,7 @@ export class PierStore {
 		try {
 			const info = await client.request(
 				"browser.open",
-				{ peerId: node, workspaceId, url: remoteUrl, mode: "service" },
+				{ peerId: node, workspaceId: browserWorkspace, url: remoteUrl, mode: "service" },
 				{ timeoutMs: 60_000 },
 			);
 			await this.bridge.openExternal(info.localUrl);
@@ -3418,6 +4159,11 @@ export class PierStore {
 	/** Whether local paths can be shown in the system file manager (desktop app only). */
 	get canRevealPaths(): boolean {
 		return Boolean(this.bridge.revealPath) && this.isLocalNode;
+	}
+
+	/** Whether this computer's paths can be shown in the system file manager, whatever is on screen. */
+	get canRevealLocalPaths(): boolean {
+		return Boolean(this.bridge.revealPath);
 	}
 
 	revealPath(path: string): void {

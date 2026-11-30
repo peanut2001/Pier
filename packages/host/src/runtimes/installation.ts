@@ -1,22 +1,37 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { chmod, cp, lstat, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { UPDATE_ROUTES, updateDownloadUrl } from "@pier/client";
 import {
 	AGENT_INSTALL_SOURCES,
-	type AgentConfigRuntime,
 	type AgentInstallationStatus,
+	type AgentInstallRuntime,
 	type AgentInstallSource,
+	type NativeAgentRuntime,
+	NativeAgentRuntimeSchema,
 	PierProtocolError,
 } from "@pier/protocol";
+import {
+	detectOpenCodeTarget,
+	opencodePaths,
+	opencodeRelease,
+	publishOpenCode,
+	removeReplacedOpenCode,
+} from "../opencode/installer.ts";
+import { compareVersions } from "../peers/ssh/remote.ts";
 import { probeVersion } from "./executable.ts";
 import { configureInstallationPath } from "./installation-path.ts";
-import { publishAgentCommand, sharedAgentExecutable, sharedAgentPaths } from "./shared-installation.ts";
+import {
+	publishAgentCommand,
+	retireCopiedCommands,
+	sharedAgentExecutable,
+	sharedAgentPaths,
+} from "./shared-installation.ts";
 
 const CLAUDE_DOWNLOADS = "https://downloads.claude.ai/claude-code-releases";
 /** Claude Code publishes the same native executables as per-platform npm packages. */
@@ -25,6 +40,19 @@ const CODEX_RELEASE = "https://api.github.com/repos/openai/codex/releases/latest
 const VERSION = /^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?$/;
 const CHECKSUM = /^[a-f0-9]{64}$/i;
 const MAX_DOWNLOAD_BYTES = 600 * 1024 * 1024;
+/** Background checks start a minute after the Host and repeat every six hours. */
+export const AUTO_UPDATE_DELAY = 60_000;
+export const AUTO_UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
+/** The abort reason when a user turns background updates off during a check. */
+export const AUTO_UPDATE_DISABLED = new Error("后台自动更新已关闭");
+
+/**
+ * Background updates only move forward to stable releases; build metadata of the installed version
+ * has no precedence.
+ */
+export function isNewerStableRelease(latest: string, installed: string): boolean {
+	return /^\d+\.\d+\.\d+$/.test(latest) && compareVersions(latest, installed.replace(/\+.*/, "")) > 0;
+}
 
 export function installationTarget(
 	platform = process.platform,
@@ -46,13 +74,25 @@ export function installationTarget(
 	};
 }
 
+/** Agents this installer downloads and verifies; pi runs its own installer (`PiInstaller`). */
+export type InstallableRuntime = Exclude<AgentInstallRuntime, "pi">;
+
 export interface AgentInstallerOptions {
 	/** Defaults to the OS user's home; tests use a separate temporary home. */
 	homeDirectory?: string;
 	configurePath?: typeof configureInstallationPath;
 	fetch?: typeof fetch;
 	probe?: typeof probeVersion;
-	onInstalled?: (runtime: AgentConfigRuntime) => Promise<void> | void;
+	/** The installed agent to keep updated in the background, when its switch is on. */
+	autoUpdateTarget?: (runtime: InstallableRuntime) => { executable: string; source: AgentInstallSource } | undefined;
+	onInstalled?: (runtime: InstallableRuntime) => Promise<void> | void;
+	/** This computer's OpenCode build (`linux-x64`, `windows-x64-baseline`, …); detected by default. */
+	opencodeTarget?: () => Promise<string>;
+	/** The OpenCode the Host uses now, wherever it is installed; it is not replaced while current. */
+	currentOpenCode?: () => string | undefined;
+	/** Defaults to this computer's; tests repair a Windows installation on other systems. */
+	platform?: NodeJS.Platform;
+	log?: (message: string) => void;
 }
 
 interface Release {
@@ -67,8 +107,12 @@ interface Release {
 }
 
 interface Job {
-	runtime: AgentConfigRuntime;
+	runtime: InstallableRuntime;
 	source: AgentInstallSource;
+	/** The active command to check; manual jobs may also do a first-time installation. */
+	autoExecutable?: string;
+	/** A local repair at startup; installations queue behind it instead of replacing it. */
+	repair?: boolean;
 	abort: AbortController;
 	done: Promise<void>;
 }
@@ -79,8 +123,9 @@ function sourceName(source: AgentInstallSource): string {
 	return `${UPDATE_ROUTES.find((route) => route.id === source)?.label ?? source} 加速线路`;
 }
 
-function verifyChecksum(actual: string, expected: string): void {
-	if (actual.toLowerCase() !== expected.toLowerCase()) throw new Error("SHA-256 校验失败，下载文件未安装，请重试");
+function verifyChecksum(actual: string, expected: string, algorithm: "sha256" | "sha512" = "sha256"): void {
+	if (actual.toLowerCase() !== expected.toLowerCase())
+		throw new Error(`${algorithm === "sha512" ? "SHA-512" : "SHA-256"} 校验失败，下载文件未安装，请重试`);
 }
 
 async function fileChecksum(path: string): Promise<string> {
@@ -96,21 +141,49 @@ function extract(
 	directory: string,
 	signal: AbortSignal,
 	member?: string,
+	/** `-xf` lets tar detect the format, for zip archives (bsdtar on macOS and Windows). */
+	mode: "-xzf" | "-xf" = "-xzf",
 ): Promise<void> {
 	return new Promise<void>((resolve, reject) =>
 		execFile(
 			"tar",
-			["-xzf", archive, "-C", directory, ...(member ? [member] : [])],
+			[mode, archive, "-C", directory, ...(member ? [member] : [])],
 			{ signal, timeout: 120_000, windowsHide: true },
 			(error) => (error ? reject(new Error(`解压 ${name} 失败，请确认系统已安装 tar：${error.message}`)) : resolve()),
 		),
 	);
 }
 
+/** The Codex package directory around `<package>/bin/<executable>`, when it is complete. */
+function completePackage(executable: string): string | undefined {
+	const root = dirname(dirname(executable));
+	return basename(dirname(executable)) === "bin" && existsSync(join(root, "codex-package.json")) ? root : undefined;
+}
+
+/** A complete Codex package of `version` that this installer verified and kept in `versions`. */
+function keptPackage(versions: string, version: string, filename: string): string | undefined {
+	let names: string[];
+	try {
+		names = readdirSync(versions);
+	} catch {
+		return undefined;
+	}
+	for (const name of names.filter((n) => n.startsWith(`${version}-`))) {
+		const executable = join(versions, name, "bin", filename);
+		try {
+			if (statSync(executable).isFile() && completePackage(executable)) return join(versions, name);
+		} catch {
+			// Not a release directory.
+		}
+	}
+	return undefined;
+}
+
 /** Verified native releases, with public user-level commands shared by Pier and external terminals. */
 export class AgentInstaller {
-	private readonly statuses = new Map<AgentConfigRuntime, AgentInstallationStatus>();
-	private readonly jobs = new Map<AgentConfigRuntime, Job>();
+	private readonly statuses = new Map<InstallableRuntime, AgentInstallationStatus>();
+	private readonly jobs = new Map<InstallableRuntime, Job>();
+	private autoTimer?: ReturnType<typeof setTimeout>;
 	private closed = false;
 
 	constructor(
@@ -119,7 +192,7 @@ export class AgentInstaller {
 	) {}
 
 	/** Prefer the shared command; retain old Pier-only installations until the next install/update. */
-	static executable(directory: string, runtime: AgentConfigRuntime, homeDirectory = homedir()): string | undefined {
+	static executable(directory: string, runtime: NativeAgentRuntime, homeDirectory = homedir()): string | undefined {
 		const shared = sharedAgentExecutable(runtime, homeDirectory);
 		if (shared) return shared;
 		try {
@@ -135,23 +208,108 @@ export class AgentInstaller {
 		}
 	}
 
-	status(runtime: AgentConfigRuntime): AgentInstallationStatus {
+	status(runtime: InstallableRuntime): AgentInstallationStatus {
 		return this.statuses.get(runtime) ?? { runtime, state: "idle" };
 	}
 
+	startAutoUpdates(): void {
+		const targetFor = this.options.autoUpdateTarget;
+		if (!targetFor || this.closed || this.autoTimer) return;
+		const check = () => {
+			for (const runtime of [...NativeAgentRuntimeSchema.options, "opencode" as const]) {
+				if (this.jobs.has(runtime)) continue;
+				try {
+					const target = targetFor(runtime);
+					if (target) this.startJob(runtime, target.source, target.executable);
+				} catch (error) {
+					this.statuses.set(runtime, { runtime, state: "error", error: String(error) });
+				}
+			}
+			this.autoTimer = setTimeout(check, AUTO_UPDATE_INTERVAL);
+			this.autoTimer.unref();
+		};
+		this.autoTimer = setTimeout(check, AUTO_UPDATE_DELAY);
+		this.autoTimer.unref();
+	}
+
+	disableAutoUpdate(runtime: InstallableRuntime): void {
+		const job = this.jobs.get(runtime);
+		if (job?.autoExecutable) job.abort.abort(AUTO_UPDATE_DISABLED);
+	}
+
+	/**
+	 * Earlier Pier versions published Codex on Windows by copying the files of its `bin` to
+	 * `~/.local/bin`, where Codex 0.157 and later cannot find the rest of its package and refuse to
+	 * start their background server. Select the complete package those copies came from instead,
+	 * without downloading it again, and remove the copies.
+	 */
+	repairInstallations(): Promise<void> {
+		const platform = this.options.platform ?? process.platform;
+		if (platform !== "win32" || this.closed || this.jobs.has("codex")) return Promise.resolve();
+		const job: Job = {
+			runtime: "codex",
+			source: "official",
+			repair: true,
+			abort: new AbortController(),
+			done: Promise.resolve(),
+		};
+		job.done = this.repairCodex(job.abort.signal, platform)
+			.catch((error: unknown) => {
+				if (!job.abort.signal.aborted)
+					this.options.log?.(`修复 Codex 安装失败：${error instanceof Error ? error.message : String(error)}`);
+			})
+			.finally(() => {
+				if (this.jobs.get("codex") === job) this.jobs.delete("codex");
+			});
+		this.jobs.set("codex", job);
+		return job.done;
+	}
+
+	private async repairCodex(signal: AbortSignal, platform: NodeJS.Platform): Promise<void> {
+		const home = this.options.homeDirectory ?? homedir();
+		const paths = sharedAgentPaths("codex", home, platform);
+		const filename = basename(paths.executable);
+		const copy = join(paths.commands, filename);
+		if (!existsSync(copy)) return;
+		// Copies an earlier removal could not delete because they were running.
+		if (sharedAgentExecutable("codex", home, platform)) return retireCopiedCommands("codex", home, platform);
+		const version = await (this.options.probe ?? probeVersion)(copy);
+		signal.throwIfAborted();
+		const release = version && VERSION.test(version) ? keptPackage(paths.versions, version, filename) : undefined;
+		// Without one, the next installation or update downloads the complete package.
+		if (!release) return;
+		await (this.options.configurePath ?? configureInstallationPath)(paths.bin, { home });
+		signal.throwIfAborted();
+		await publishAgentCommand("codex", join(release, "bin", filename), home, platform);
+		this.options.log?.(`Codex ${version} 改为从完整发行包 ${release} 运行`);
+		await this.options.onInstalled?.("codex");
+	}
+
 	/** Choosing another route while a job still fetches metadata or downloads restarts it on that route. */
-	start(runtime: AgentConfigRuntime, source: AgentInstallSource = "official"): AgentInstallationStatus {
+	start(runtime: InstallableRuntime, source: AgentInstallSource = "official"): AgentInstallationStatus {
+		return this.startJob(runtime, source);
+	}
+
+	private startJob(
+		runtime: InstallableRuntime,
+		source: AgentInstallSource,
+		autoExecutable?: string,
+	): AgentInstallationStatus {
 		if (this.closed) throw new PierProtocolError("CONFLICT", "Pier Host 正在退出");
 		if (!AGENT_INSTALL_SOURCES[runtime].includes(source)) {
 			throw new PierProtocolError("BAD_REQUEST", "这个 Agent 不支持所选下载线路");
 		}
 		const previous = this.jobs.get(runtime);
-		if (previous && (previous.source === source || !["checking", "downloading"].includes(this.status(runtime).state))) {
+		if (
+			previous &&
+			!previous.repair &&
+			(previous.source === source || !["checking", "downloading"].includes(this.status(runtime).state))
+		) {
 			throw new PierProtocolError("CONFLICT", "这个 Agent 正在安装，请等待完成");
 		}
 		installationTarget();
-		previous?.abort.abort(new Error("已切换下载线路"));
-		const job: Job = { runtime, source, abort: new AbortController(), done: Promise.resolve() };
+		if (!previous?.repair) previous?.abort.abort(new Error("已切换下载线路"));
+		const job: Job = { runtime, source, autoExecutable, abort: new AbortController(), done: Promise.resolve() };
 		this.statuses.set(runtime, { runtime, state: "checking", source });
 		// Queue the job so it is registered before any asynchronous work can finish. A replaced job
 		// removes its staging files first, so two jobs never write the same installation.
@@ -202,7 +360,7 @@ export class AgentInstaller {
 
 	/** Versions and checksums always come from the official services; only downloads follow `source`. */
 	private async release(
-		runtime: AgentConfigRuntime,
+		runtime: NativeAgentRuntime,
 		source: AgentInstallSource,
 		signal: AbortSignal,
 	): Promise<Release> {
@@ -247,14 +405,22 @@ export class AgentInstaller {
 		return { version, checksum, format: "package", url: updateDownloadUrl(asset.browser_download_url, mirror) };
 	}
 
-	/** Downloads `release` to `path` and returns its SHA-256. */
-	private async download(job: Job, release: Release, path: string, signal: AbortSignal): Promise<string> {
+	/**
+	 * Downloads `release` to `path` and returns its digest: SHA-256 unless `release.algorithm` says
+	 * otherwise (OpenCode's npm packages publish SHA-512).
+	 */
+	private async download(
+		job: Job,
+		release: { url: string; algorithm?: "sha256" | "sha512" },
+		path: string,
+		signal: AbortSignal,
+	): Promise<string> {
 		const response = await this.response(release.url, signal, 600_000, job.source);
 		if (!response.body) throw new Error("下载内容为空");
 		const total = Number(response.headers.get("content-length")) || undefined;
 		if (total && total > MAX_DOWNLOAD_BYTES) throw new Error("下载文件过大");
 		this.update(job, { state: "downloading", downloadedBytes: 0, ...(total ? { totalBytes: total } : {}) });
-		const hash = createHash("sha256");
+		const hash = createHash(release.algorithm ?? "sha256");
 		let bytes = 0;
 		const progress = new Transform({
 			transform: (chunk: Buffer, _encoding, callback) => {
@@ -275,85 +441,184 @@ export class AgentInstaller {
 	}
 
 	private async install(job: Job): Promise<void> {
-		const { runtime } = job;
 		const { signal } = job.abort;
-		let staging: string | undefined;
+		// Temporary files to remove when the job ends, unless they were published.
+		const staging: { path?: string } = {};
 		const timeout = setTimeout(() => job.abort.abort(new Error("安装超过 10 分钟，请检查网络后重试")), 600_000);
 		timeout.unref?.();
 		try {
 			signal.throwIfAborted();
-			const home = this.options.homeDirectory ?? homedir();
-			const paths = sharedAgentPaths(runtime, home);
-			const release = await this.release(runtime, job.source, signal);
-			this.update(job, { version: release.version });
-			const current = AgentInstaller.executable(this.directory, runtime, home);
-			const upToDate = current && (await (this.options.probe ?? probeVersion)(current)) === release.version;
-			if (upToDate && sharedAgentExecutable(runtime, home)) {
-				signal.throwIfAborted();
-				await (this.options.configurePath ?? configureInstallationPath)(paths.bin, { home });
-				await this.options.onInstalled?.(runtime);
-				this.update(job, { state: "ready" });
-				return;
-			}
-			const root = paths.versions;
-			await mkdir(root, { recursive: true, mode: 0o700 });
-			staging = await mkdtemp(join(root, ".install-"));
-			const name = runtime === "codex" ? "Codex" : "Claude Code";
-			const filename = `${runtime === "codex" ? "codex" : "claude"}${process.platform === "win32" ? ".exe" : ""}`;
-			const executable = join(staging, ...(release.format === "package" ? ["bin", filename] : [filename]));
-			if (upToDate && current) {
-				// Migrate an already verified Pier-only installation even when its version is latest.
-				if (release.format === "package") await cp(dirname(current), join(staging, "bin"), { recursive: true });
-				else await cp(current, executable);
-				this.update(job, { state: "installing" });
-			} else {
-				const downloaded = release.format === "binary" ? executable : join(staging, "download.tar.gz");
-				const checksum = await this.download(job, release, downloaded, signal);
-				this.update(job, { state: "verifying" });
-				if (release.format === "npm") {
-					// The official manifest checksums the executable inside the package, not the tarball.
-					await extract(name, downloaded, staging, signal, `package/${filename}`);
-					const extracted = join(staging, "package", filename);
-					if (!(await lstat(extracted)).isFile()) throw new Error(`${sourceName(job.source)}返回的安装包无效`);
-					verifyChecksum(await fileChecksum(extracted), release.checksum);
-					await rename(extracted, executable);
-					await rm(join(staging, "package"), { recursive: true, force: true });
-				} else {
-					verifyChecksum(checksum, release.checksum);
-				}
-				this.update(job, { state: "installing" });
-				if (release.format === "package") await extract(name, downloaded, staging, signal);
-				if (downloaded !== executable) await rm(downloaded);
-			}
-			await chmod(executable, 0o755);
-			signal.throwIfAborted();
-			const version = await (this.options.probe ?? probeVersion)(executable, 15_000);
-			if (version !== release.version) throw new Error("安装后版本验证失败，已保留之前的 Agent，请重试");
-			signal.throwIfAborted();
-			const destination = join(root, `${release.version}-${randomUUID()}`);
-			await rename(staging, destination);
-			staging = destination;
-			await (this.options.configurePath ?? configureInstallationPath)(paths.bin, { home });
-			signal.throwIfAborted();
-			// Retain this verified release if publication/rollback encounters a filesystem error.
-			staging = undefined;
-			await publishAgentCommand(
-				runtime,
-				join(destination, ...(release.format === "package" ? ["bin", filename] : [filename])),
-				home,
-			);
-			await this.options.onInstalled?.(runtime);
-			this.update(job, { state: "ready" });
+			if (job.runtime === "opencode") await this.installOpenCode(job, staging);
+			else await this.installNative(job, job.runtime, staging);
 		} catch (error) {
-			this.update(job, { state: "error", error: error instanceof Error ? error.message : String(error) });
+			if (signal.reason === AUTO_UPDATE_DISABLED) {
+				this.update(job, { state: "idle" });
+			} else {
+				this.update(job, { state: "error", error: error instanceof Error ? error.message : String(error) });
+			}
 		} finally {
 			clearTimeout(timeout);
-			if (staging) await rm(staging, { recursive: true, force: true }).catch(() => {});
+			if (staging.path) await rm(staging.path, { recursive: true, force: true }).catch(() => {});
 		}
+	}
+
+	private async installNative(job: Job, runtime: NativeAgentRuntime, staging: { path?: string }): Promise<void> {
+		const { signal } = job.abort;
+		const home = this.options.homeDirectory ?? homedir();
+		const paths = sharedAgentPaths(runtime, home);
+		const release = await this.release(runtime, job.source, signal);
+		this.update(job, { version: release.version });
+		const current = job.autoExecutable ?? AgentInstaller.executable(this.directory, runtime, home);
+		const installed = current && (await (this.options.probe ?? probeVersion)(current));
+		if (job.autoExecutable) {
+			signal.throwIfAborted();
+			if (!installed || !VERSION.test(installed))
+				throw new Error("无法确认已安装的 Agent 版本，将在下次后台检查时重试");
+			if (!isNewerStableRelease(release.version, installed)) {
+				this.update(job, { state: "idle" });
+				return;
+			}
+		}
+		const upToDate = current && installed === release.version;
+		if (upToDate && sharedAgentExecutable(runtime, home)) {
+			signal.throwIfAborted();
+			await (this.options.configurePath ?? configureInstallationPath)(paths.bin, { home });
+			await retireCopiedCommands(runtime, home);
+			await this.options.onInstalled?.(runtime);
+			this.update(job, { state: "ready" });
+			return;
+		}
+		const root = paths.versions;
+		await mkdir(root, { recursive: true, mode: 0o700 });
+		staging.path = await mkdtemp(join(root, ".install-"));
+		const name = runtime === "codex" ? "Codex" : "Claude Code";
+		const filename = `${runtime === "codex" ? "codex" : "claude"}${process.platform === "win32" ? ".exe" : ""}`;
+		const executable = join(staging.path, ...(release.format === "package" ? ["bin", filename] : [filename]));
+		if (upToDate && current) {
+			// Migrate an already verified Pier-only installation even when its version is latest.
+			if (release.format === "package") {
+				// It holds Codex's complete package around `bin`; Codex needs all of it.
+				const root = completePackage(current);
+				if (root) await cp(root, staging.path, { recursive: true });
+				else await cp(dirname(current), join(staging.path, "bin"), { recursive: true });
+			} else await cp(current, executable);
+			this.update(job, { state: "installing" });
+		} else {
+			const downloaded = release.format === "binary" ? executable : join(staging.path, "download.tar.gz");
+			const checksum = await this.download(job, release, downloaded, signal);
+			this.update(job, { state: "verifying" });
+			if (release.format === "npm") {
+				// The official manifest checksums the executable inside the package, not the tarball.
+				await extract(name, downloaded, staging.path, signal, `package/${filename}`);
+				const extracted = join(staging.path, "package", filename);
+				if (!(await lstat(extracted)).isFile()) throw new Error(`${sourceName(job.source)}返回的安装包无效`);
+				verifyChecksum(await fileChecksum(extracted), release.checksum);
+				await rename(extracted, executable);
+				await rm(join(staging.path, "package"), { recursive: true, force: true });
+			} else {
+				verifyChecksum(checksum, release.checksum);
+			}
+			this.update(job, { state: "installing" });
+			if (release.format === "package") await extract(name, downloaded, staging.path, signal);
+			if (downloaded !== executable) await rm(downloaded);
+		}
+		await chmod(executable, 0o755);
+		signal.throwIfAborted();
+		const version = await (this.options.probe ?? probeVersion)(executable, 15_000);
+		if (version !== release.version) throw new Error("安装后版本验证失败，已保留之前的 Agent，请重试");
+		if (job.autoExecutable && (await this.activeChanged(job, job.autoExecutable, installed))) {
+			this.update(job, { state: "idle" });
+			return;
+		}
+		signal.throwIfAborted();
+		const destination = join(root, `${release.version}-${randomUUID()}`);
+		await rename(staging.path, destination);
+		staging.path = destination;
+		await (this.options.configurePath ?? configureInstallationPath)(paths.bin, { home });
+		signal.throwIfAborted();
+		// Retain this verified release if publication/rollback encounters a filesystem error.
+		staging.path = undefined;
+		await publishAgentCommand(
+			runtime,
+			join(destination, ...(release.format === "package" ? ["bin", filename] : [filename])),
+			home,
+		);
+		await this.options.onInstalled?.(runtime);
+		this.update(job, { state: "ready" });
+	}
+
+	/** Whether an external updater or uninstall changed the active CLI while a background job ran. */
+	private async activeChanged(job: Job, executable: string, installed: string | undefined): Promise<boolean> {
+		const active = this.options.autoUpdateTarget?.(job.runtime)?.executable;
+		return active !== executable || (await (this.options.probe ?? probeVersion)(active)) !== installed;
+	}
+
+	/**
+	 * OpenCode's native release goes into `~/.opencode/bin`, where OpenCode's own installer puts it,
+	 * replacing an earlier copy there in one step. An up-to-date OpenCode the Host already uses,
+	 * wherever it is installed, is kept as it is. A background job (`autoExecutable`) only installs a
+	 * stable release newer than the OpenCode the Host uses, so an OpenCode 2 is never replaced.
+	 */
+	private async installOpenCode(job: Job, staging: { path?: string }): Promise<void> {
+		const { signal } = job.abort;
+		const home = this.options.homeDirectory ?? homedir();
+		const paths = opencodePaths(home);
+		const probe = this.options.probe ?? probeVersion;
+		const target = await (this.options.opencodeTarget ?? detectOpenCodeTarget)();
+		const release = await opencodeRelease(job.source, target, (url) => this.response(url, signal), signal);
+		this.update(job, { version: release.version });
+		let installed: string | undefined;
+		if (job.autoExecutable) {
+			installed = await probe(job.autoExecutable);
+			signal.throwIfAborted();
+			if (!installed || !VERSION.test(installed))
+				throw new Error("无法确认已安装的 OpenCode 版本，将在下次后台检查时重试");
+			if (!isNewerStableRelease(release.version, installed)) {
+				this.update(job, { state: "idle" });
+				return;
+			}
+		}
+		const current = this.options.currentOpenCode?.() ?? (existsSync(paths.executable) ? paths.executable : undefined);
+		if (current && (await probe(current)) === release.version) {
+			signal.throwIfAborted();
+			if (current === paths.executable)
+				await (this.options.configurePath ?? configureInstallationPath)(paths.bin, { home });
+			this.update(job, { state: "ready" });
+			return;
+		}
+		await mkdir(paths.bin, { recursive: true });
+		await removeReplacedOpenCode(paths.bin);
+		// Staged beside the command directory, so publishing it is a rename on the same file system.
+		staging.path = await mkdtemp(join(paths.root, ".pier-install-"));
+		const archive = join(staging.path, release.gzip ? "download.tgz" : "download.zip");
+		const checksum = await this.download(job, release, archive, signal);
+		this.update(job, { state: "verifying" });
+		verifyChecksum(checksum, release.checksum, release.algorithm);
+		this.update(job, { state: "installing" });
+		await extract("OpenCode", archive, staging.path, signal, release.member, release.gzip ? "-xzf" : "-xf");
+		await rm(archive);
+		const extracted = join(staging.path, ...release.member.split("/"));
+		if (!(await lstat(extracted)).isFile()) throw new Error(`${sourceName(job.source)}返回的安装包无效`);
+		const executable = join(staging.path, basename(paths.executable));
+		if (extracted !== executable) await rename(extracted, executable);
+		await chmod(executable, 0o755);
+		signal.throwIfAborted();
+		const version = await probe(executable, 15_000);
+		if (version !== release.version) throw new Error("安装后版本验证失败，已保留之前的 OpenCode，请重试");
+		if (job.autoExecutable && (await this.activeChanged(job, job.autoExecutable, installed))) {
+			this.update(job, { state: "idle" });
+			return;
+		}
+		await (this.options.configurePath ?? configureInstallationPath)(paths.bin, { home });
+		signal.throwIfAborted();
+		await publishOpenCode(executable, paths.executable);
+		await this.options.onInstalled?.("opencode");
+		this.update(job, { state: "ready" });
 	}
 
 	async shutdown(): Promise<void> {
 		this.closed = true;
+		clearTimeout(this.autoTimer);
 		for (const job of this.jobs.values()) job.abort.abort(new Error("Pier Host 已停止安装"));
 		await Promise.allSettled([...this.jobs.values()].map((j) => j.done));
 	}

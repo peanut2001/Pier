@@ -5,9 +5,9 @@ import {
 	supportedThinkingLevels,
 	thinkingLabel,
 } from "@pier/chat-state";
-import type { AgentRuntimeInfo, ModelInfo, ThinkingLevel, WorkspaceInfo } from "@pier/protocol";
-import { type KeyboardEvent, type PointerEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { LOCAL_NODE, useAppState, useStore } from "../lib/store.tsx";
+import type { AgentRuntimeInfo, ModelInfo, ProviderListResult, ThinkingLevel, WorkspaceInfo } from "@pier/protocol";
+import { type KeyboardEvent, type PointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type AppState, LOCAL_NODE, useAppState, useStore } from "../lib/store.tsx";
 import {
 	IconArrowLeft,
 	IconBrain,
@@ -158,12 +158,84 @@ function ThinkingPanel({
 	);
 }
 
+/** The gap between the chip and the menu that opens above it (`.dropdown-menu.up`). */
+const MENU_GAP = 8;
+/** Room kept between the menu and the top of the area it shows in. */
+const MENU_MARGIN = 8;
+/** The model list's usual height; it is also never taller than half the window. */
+const LIST_MAX_HEIGHT = 360;
+/** The list keeps at least this height, so a couple of models always show. */
+const LIST_MIN_HEIGHT = 96;
+
+/** The top of the area `el` can be seen in: the window, cut by every ancestor that clips its overflow. */
+function visibleTop(el: HTMLElement): number {
+	let top = 0;
+	for (let node = el.parentElement; node; node = node.parentElement) {
+		if (getComputedStyle(node).overflowY !== "visible") top = Math.max(top, node.getBoundingClientRect().top);
+	}
+	return top;
+}
+
+/**
+ * How tall the model list can be for the whole menu to fit above the chip. The new-chat screen's
+ * composer sits in the middle of a scrolling pane, so with many models the menu used to grow past
+ * the pane's top, which cut off its header and search box.
+ */
+function fitListHeight(
+	anchor: HTMLElement | null,
+	menu: HTMLElement | null,
+	frame: HTMLElement | null,
+	body: HTMLElement | null,
+	list: HTMLElement | null,
+): number | undefined {
+	if (!anchor || !menu || !frame || !body || !list) return undefined;
+	const room = anchor.getBoundingClientRect().top - MENU_GAP - MENU_MARGIN - visibleTop(anchor);
+	// Everything in the menu but the list: its padding and border, the header, search box and "manage" row.
+	const rest = menu.offsetHeight - frame.offsetHeight + body.offsetHeight - list.offsetHeight;
+	return Math.round(Math.max(LIST_MIN_HEIGHT, Math.min(LIST_MAX_HEIGHT, window.innerHeight / 2, room - rest)));
+}
+
 /**
  * The model's name on the composer chip. Claude Code calls its default model "Default (recommended)";
  * the note helps while choosing, so the list keeps it, but on the chip it only takes room.
  */
 function chipName(model: ModelInfo): string {
 	return (model.name || model.id).replace(/\s*\(recommended\)$/i, "");
+}
+
+/**
+ * The chip's tooltip: which model it is, then what the chip does. Claude Code's "Default" says nothing
+ * about the model it runs; its description does ("Use the default model (currently Opus 5.5) · …").
+ */
+function chipTitle(model: ModelInfo | undefined, fast: boolean): string {
+	const action = fast ? "切换模型、思考程度与 Fast 模式" : "切换模型与思考程度";
+	if (!model) return action;
+	const name = model.name || model.id;
+	return `${model.description ? `${name}：${model.description}` : name}\n${action}`;
+}
+
+/** Whether `model` matches what was typed in the list's search box: its id, name, provider or description. */
+export function modelMatches(model: ModelInfo, filter: string, names?: ReadonlyMap<string, string>): boolean {
+	const text = `${model.provider}/${model.id} ${model.name} ${providerLabel(model, names)} ${model.description ?? ""}`;
+	return text.toLowerCase().includes(filter.trim().toLowerCase());
+}
+
+/**
+ * What a model's provider is called: the name the host sends (1.60), else its name in `names`
+ * (older hosts send only the id), else the id. A 云链API group shows as `云链API · claude企业级`
+ * rather than its id `yunlian-claude-11r9sb4`.
+ */
+export function providerLabel(
+	model: Pick<ModelInfo, "provider" | "providerName">,
+	names?: ReadonlyMap<string, string>,
+) {
+	return model.providerName || names?.get(model.provider) || model.provider;
+}
+
+/** The providers of `node` the app has read: this computer's, or the ones the settings screen shows. */
+function loadedProviders(state: AppState, node: string): ProviderListResult | undefined {
+	if (node === LOCAL_NODE) return state.localProviders;
+	return state.settingsNode === node ? state.providers : undefined;
 }
 
 interface ModelMenuProps {
@@ -204,13 +276,21 @@ function ModelMenu({
 	onFast,
 }: ModelMenuProps) {
 	const store = useStore();
+	// pi's providers of this computer, when loaded: names for hosts that send only provider ids.
+	const providerList = useAppState((s) => (manageable ? loadedProviders(s, node) : undefined));
+	const names = useMemo(() => new Map(providerList?.providers.map((p) => [p.id, p.name])), [providerList]);
 	const [open, setOpen] = useState(false);
 	const [view, setView] = useState<"main" | "models">("main");
 	/** Which way the last view switch went, so the new view slides in from that side. */
 	const [motion, setMotion] = useState<"forward" | "back" | undefined>();
 	/** The open menu's content height, so it can animate when the view or list changes. */
 	const [height, setHeight] = useState<number | undefined>();
+	/** The model list's height limit, fitted to the room above the chip. */
+	const [listHeight, setListHeight] = useState<number | undefined>();
+	const menu = useRef<HTMLDivElement>(null);
+	const frame = useRef<HTMLDivElement>(null);
 	const body = useRef<HTMLDivElement>(null);
+	const list = useRef<HTMLDivElement>(null);
 	const [models, setModels] = useState<ModelInfo[] | undefined>();
 	const [error, setError] = useState<string | undefined>();
 	const [filter, setFilter] = useState("");
@@ -241,6 +321,24 @@ function ModelMenu({
 		};
 	}, [open]);
 
+	// The list shows in the "models" view, and in place of the main view until there is a model.
+	const listView = view === "models" || !model;
+	useLayoutEffect(() => {
+		if (!open || !listView) return;
+		const fit = () => {
+			const next = fitListHeight(ref.current, menu.current, frame.current, body.current, list.current);
+			if (next !== undefined) setListHeight(next);
+		};
+		fit();
+		// The chip moves when the window is resized or the new-chat screen scrolls.
+		window.addEventListener("resize", fit);
+		document.addEventListener("scroll", fit, true);
+		return () => {
+			window.removeEventListener("resize", fit);
+			document.removeEventListener("scroll", fit, true);
+		};
+	}, [open, listView, ref]);
+
 	const go = (next: "main" | "models") => {
 		setMotion(next === "models" ? "forward" : "back");
 		setView(next);
@@ -266,9 +364,7 @@ function ModelMenu({
 		setOpen(true);
 	};
 
-	const visible = (models ?? []).filter((m) =>
-		`${m.provider}/${m.id} ${m.name}`.toLowerCase().includes(filter.trim().toLowerCase()),
-	);
+	const visible = (models ?? []).filter((m) => modelMatches(m, filter, names));
 	const groups = new Map<string, ModelInfo[]>();
 	for (const m of visible) groups.set(m.provider, [...(groups.get(m.provider) ?? []), m]);
 
@@ -296,7 +392,7 @@ function ModelMenu({
 				data-level={level}
 				disabled={disabled}
 				onClick={toggle}
-				title={onFast ? "切换模型、思考程度与 Fast 模式" : "切换模型与思考程度"}
+				title={chipTitle(model, !!onFast)}
 			>
 				<span className="composer-model-name">{model ? chipName(model) : loading ? "加载模型…" : "选择模型"}</span>
 				{model && canThink ? (
@@ -313,8 +409,8 @@ function ModelMenu({
 				<IconChevronUp size={13} className="chip-caret" />
 			</button>
 			{open ? (
-				<div className={`dropdown-menu up right model-menu${view === "models" ? " list" : ""}`}>
-					<div className="model-menu-frame" style={height === undefined ? undefined : { height }}>
+				<div ref={menu} className={`dropdown-menu up right model-menu${view === "models" ? " list" : ""}`}>
+					<div ref={frame} className="model-menu-frame" style={height === undefined ? undefined : { height }}>
 						<div ref={body}>
 							<div key={view} className={`model-menu-view${motion ? ` ${motion}` : ""}`}>
 								{view === "main" && model ? (
@@ -350,7 +446,12 @@ function ModelMenu({
 												<IconSparkles size={14} />
 												<span className="model-menu-current-text">
 													<span className="model-menu-current-name">{model.name || model.id}</span>
-													<span className="muted">{model.provider}</span>
+													{model.description ? (
+														<span className="model-description" title={model.description}>
+															{model.description}
+														</span>
+													) : null}
+													<span className="muted">{providerLabel(model, names)}</span>
 												</span>
 											</span>
 											<span className="model-menu-switch">
@@ -379,7 +480,11 @@ function ModelMenu({
 												onChange={(e) => setFilter(e.target.value)}
 											/>
 										</div>
-										<div className="model-menu-list">
+										<div
+											ref={list}
+											className="model-menu-list"
+											style={listHeight === undefined ? undefined : { maxHeight: listHeight }}
+										>
 											{error ? <div className="dropdown-empty error">{error}</div> : null}
 											{!models && !error ? <div className="dropdown-empty">加载中…</div> : null}
 											{models && !visible.length ? (
@@ -387,34 +492,49 @@ function ModelMenu({
 													{models.length ? "没有匹配的模型。" : "还没有可用的模型。"}
 												</div>
 											) : null}
-											{[...groups].map(([provider, list]) => (
-												<div key={provider} className="dropdown-group">
-													<div className="dropdown-group-title">{provider}</div>
-													{list.map((m) => {
-														const selected = model?.provider === m.provider && model.id === m.id;
-														return (
-															<button
-																type="button"
-																key={m.id}
-																className={`dropdown-item${selected ? " selected" : ""}`}
-																onClick={() => {
-																	go("main");
-																	if (!selected) onModel(m);
-																}}
-															>
-																<span className="model-item-text">
-																	<span className="model-item-name">
-																		{m.name || m.id}
-																		{m.reasoning ? <span className="mini-tag">推理</span> : null}
+											{[...groups].map(([provider, list]) => {
+												const label = list[0] ? providerLabel(list[0], names) : provider;
+												return (
+													<div key={provider} className="dropdown-group">
+														<div
+															className="dropdown-group-title no-caps"
+															title={label === provider ? undefined : provider}
+														>
+															{label}
+														</div>
+														{list.map((m) => {
+															const selected = model?.provider === m.provider && model.id === m.id;
+															return (
+																<button
+																	type="button"
+																	key={m.id}
+																	className={`dropdown-item${selected ? " selected" : ""}`}
+																	title={m.description ? `${m.id}\n${m.description}` : undefined}
+																	onClick={() => {
+																		go("main");
+																		if (!selected) onModel(m);
+																	}}
+																>
+																	<span className="model-item-text">
+																		<span className="model-item-name">
+																			{m.name || m.id}
+																			{m.reasoning ? <span className="mini-tag">推理</span> : null}
+																		</span>
+																		{/* The description says which model it is, as Claude Code's `/model` does;
+																		    the id (an alias like `default`) moves to the tooltip. */}
+																		{m.description ? (
+																			<span className="model-description">{m.description}</span>
+																		) : (
+																			<span className="muted">{m.id}</span>
+																		)}
 																	</span>
-																	<span className="muted">{m.id}</span>
-																</span>
-																{selected ? <IconCheck size={15} className="policy-check" /> : null}
-															</button>
-														);
-													})}
-												</div>
-											))}
+																	{selected ? <IconCheck size={15} className="policy-check" /> : null}
+																</button>
+															);
+														})}
+													</div>
+												);
+											})}
 										</div>
 										{manage}
 									</>

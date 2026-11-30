@@ -1,10 +1,6 @@
-import {
-	type AgentSession,
-	type AgentSessionEvent,
-	type AgentSessionRuntime,
-	SessionManager,
-} from "@earendil-works/pi-coding-agent";
-import { stripImageHints } from "@pier/chat-state";
+import type { Api, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { AgentSession, AgentSessionEvent, AgentSessionRuntime } from "@earendil-works/pi-coding-agent";
+import { stripImageHints, userText } from "@pier/chat-state";
 import {
 	type AgentRuntimeCapabilities,
 	type ApprovalDetails,
@@ -23,15 +19,17 @@ import {
 	errorMessage,
 	ManagedSession,
 	type ManagedSessionOptions,
+	MIN_CONTEXT_LIMIT,
 	type SessionContent,
 	type SessionDescription,
 	textOf,
 } from "../managed-session.ts";
 import type { TranscriptMessage } from "../runtimes/live-transcript.ts";
+import { SUGGESTION_INSTRUCTION } from "../runtimes/prompt-suggestion.ts";
 import type { SubagentRuntimeHooks } from "../runtimes/subagents.ts";
 import { ExternalChangeGuard } from "../session-lock.ts";
 import { createApprovalExtension } from "./approval-extension.ts";
-import { type PiEnvironment, toModelInfo } from "./environment.ts";
+import type { PiEnvironment } from "./environment.ts";
 import { toWireEvent } from "./events.ts";
 import { PI_SUBAGENT_TOOL, piSubagentUpdates, storedPiSubagents } from "./subagents.ts";
 import { createUiContext } from "./ui-context.ts";
@@ -44,13 +42,30 @@ export const PI_CAPABILITIES: AgentRuntimeCapabilities = {
 	followUp: true,
 	compact: true,
 	fork: true,
+	rewind: true,
 	rename: true,
 	setModel: true,
 	thinking: true,
 	reload: true,
 	images: true,
 	piExtensions: true,
+	contextLimit: { min: MIN_CONTEXT_LIMIT, enforcement: "request" },
 };
+
+/** pi's API id of virtual models, which route each request to another (physical) model. */
+const VIRTUAL_MODEL_API = "pi-virtual";
+
+/**
+ * `model` as the session uses it under a context limit: with the limit as its context window, so
+ * pi compacts (before each request and after each turn), detects overflow and sizes replies
+ * against it. Virtual models are left alone: pi checks the physical model of each request.
+ */
+function limitWindow(model: Model<Api> | undefined, limit: number | undefined): Model<Api> | undefined {
+	if (!model || limit === undefined || model.api === VIRTUAL_MODEL_API) return model;
+	const window = model.contextWindow;
+	if (typeof window === "number" && window > 0 && window <= limit) return model;
+	return { ...model, contextWindow: limit };
+}
 
 export interface PiSessionOptions extends ManagedSessionOptions {
 	env: PiEnvironment;
@@ -80,6 +95,10 @@ export class PiManagedSession extends ManagedSession {
 	private boundSessionId: string | undefined;
 	/** pi session file of each `pi-subagents` child, for its conversation. */
 	private readonly subagentFiles = new Map<string, string>();
+	/** The session's model as pi resolved it, before the context limit (see {@link limitModel}). */
+	private rawModel: (() => Model<Api> | undefined) | undefined;
+	/** The raw model of each agent state that follows the limit. */
+	private readonly limitedStates = new WeakMap<object, () => Model<Api> | undefined>();
 
 	private constructor(private readonly piOptions: PiSessionOptions) {
 		super(piOptions);
@@ -120,19 +139,67 @@ export class PiManagedSession extends ManagedSession {
 		};
 	}
 
-	private contextInfo(model = this.runtime.session.model): SessionContextInfo {
+	/** The session's model without the context limit. */
+	private realModel(): Model<Api> | undefined {
+		return this.rawModel ? this.rawModel() : this.runtime.session.model;
+	}
+
+	private contextInfo(model = this.realModel()): SessionContextInfo {
 		const settings = this.runtime.session.settingsManager.getCompactionSettings(model);
 		const contextWindow =
 			typeof model?.contextWindow === "number" && model.contextWindow > 0 ? model.contextWindow : undefined;
-		return {
+		const limited = limitWindow(model, this.contextLimit)?.contextWindow;
+		const window = typeof limited === "number" && limited > 0 ? limited : undefined;
+		return this.withContextLimit({
 			autoCompaction: settings.enabled ? "configured" : "disabled",
 			...(contextWindow !== undefined ? { contextWindow } : {}),
-			...(settings.enabled && contextWindow !== undefined
-				? { compactionThreshold: Math.max(0, contextWindow - settings.reserveTokens) }
+			...(settings.enabled && window !== undefined
+				? { compactionThreshold: Math.max(0, window - settings.reserveTokens) }
 				: {}),
 			reserveTokens: settings.reserveTokens,
 			keepRecentTokens: settings.keepRecentTokens,
-		};
+		});
+	}
+
+	/**
+	 * Make the session's model follow the context limit, however it is chosen (Pier, pi's own model
+	 * refresh, extensions): pi reads `agent.state.model` for every compaction check and request, so
+	 * reading it yields the model with the limit as its window, while writing it records the model
+	 * pi picked. The limit is read on each access, so changing it applies to the next request.
+	 */
+	private limitModel(session: AgentSession): void {
+		const state = session.agent.state as { model: Model<Api> | undefined };
+		// Bound again (pi rebinding the same session): the state already follows the limit.
+		const known = this.limitedStates.get(state);
+		if (known) {
+			this.rawModel = known;
+			return;
+		}
+		let raw = state.model;
+		let last: { raw: Model<Api> | undefined; limit: number | undefined; model: Model<Api> | undefined } | undefined;
+		try {
+			Object.defineProperty(state, "model", {
+				configurable: true,
+				enumerable: true,
+				get: () => {
+					const limit = this.contextLimit;
+					// The same object while nothing changed: pi's model refresh compares models by identity.
+					if (!last || last.raw !== raw || last.limit !== limit) last = { raw, limit, model: limitWindow(raw, limit) };
+					return last.model;
+				},
+				set: (model: Model<Api> | undefined) => {
+					raw = model;
+				},
+			});
+			this.rawModel = () => raw;
+			this.limitedStates.set(state, this.rawModel);
+		} catch (error) {
+			this.rawModel = undefined;
+			this.bridge.notify(
+				`Pier could not apply the context limit to this pi session: ${errorMessage(error)}`,
+				"warning",
+			);
+		}
 	}
 
 	get session(): AgentSession {
@@ -157,6 +224,7 @@ export class PiManagedSession extends ManagedSession {
 		if (replaced) {
 			this.bridge.cancelAll();
 			this.allowances.clear();
+			this.clearSuggestion();
 			this.emit({ type: "session.replaced", previousSessionId: previousId, session: this.summary() }, previousId);
 			this.releaseLock();
 			this.acquireLock(session.sessionFile);
@@ -164,10 +232,11 @@ export class PiManagedSession extends ManagedSession {
 		}
 		if (replaced || previousId === undefined) this.loadSubagents(session);
 		this.boundSessionId = session.sessionId;
+		this.limitModel(session);
 		this.guard.setPath(session.sessionFile);
 
 		await session.bindExtensions({
-			uiContext: createUiContext(this.bridge),
+			uiContext: createUiContext(this.bridge, this.piOptions.env.sdk().agent.initTheme),
 			mode: "rpc",
 			commandContextActions: {
 				waitForIdle: () => session.waitForIdle(),
@@ -207,6 +276,50 @@ export class PiManagedSession extends ManagedSession {
 		if (event.type === "tool_execution_update" || event.type === "tool_execution_end") this.trackSubagents(event);
 		if (WRITE_EVENTS.has(event.type)) this.guard.record();
 		this.updateRunState();
+		if (event.type === "agent_settled" && !event.aborted && this.repliedInFull()) {
+			this.suggestNext((signal) => this.predictNextPrompt(signal));
+		}
+	}
+
+	/** Whether the run that just settled ended with a whole reply (not an error, a cut-off or a stop). */
+	private repliedInFull(): boolean {
+		const last = this.runtime.session.messages.at(-1) as { role?: string; stopReason?: string } | undefined;
+		return last?.role === "assistant" && last.stopReason === "stop";
+	}
+
+	/**
+	 * Predict the user's next prompt (1.76): one more request with the session's model and the
+	 * context its last request had (pi's context hooks applied), plus the instruction, so it reads
+	 * the same prompt cache. It goes straight to pi's model runtime: nothing is added to the
+	 * session, no tool runs, and pi's cache warming keeps following the session's own requests.
+	 */
+	private async predictNextPrompt(signal: AbortSignal): Promise<string | undefined> {
+		const session = this.runtime.session;
+		const agent = session.agent;
+		const model = agent.state.model as Model<Api> | undefined;
+		if (!model) return undefined;
+		try {
+			const messages = agent.transformContext
+				? await agent.transformContext(agent.state.messages, signal)
+				: agent.state.messages;
+			const context: Context = {
+				messages: [
+					...(await agent.convertToLlm(messages)),
+					{ role: "user", content: [{ type: "text", text: SUGGESTION_INSTRUCTION }], timestamp: Date.now() },
+				],
+			};
+			const level = session.thinkingLevel;
+			const reply = await this.piOptions.env.modelRuntime.completeSimple(model, context, {
+				signal,
+				...(agent.sessionId ? { sessionId: agent.sessionId } : {}),
+				...(model.reasoning && level !== "off" ? { reasoning: level as SimpleStreamOptions["reasoning"] } : {}),
+			});
+			if (reply.stopReason !== "stop") return undefined;
+			return reply.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+		} catch {
+			// A failed prediction only means no suggestion this time.
+			return undefined;
+		}
 	}
 
 	/** Subagents recorded in the session's stored `subagent` tool results. */
@@ -243,7 +356,7 @@ export class PiManagedSession extends ManagedSession {
 			load: async (subagent) => {
 				const file = this.subagentFiles.get(subagent.id);
 				if (!file) return undefined;
-				const manager = SessionManager.open(file);
+				const manager = this.piOptions.env.readSessionFile(file);
 				return manager.buildSessionContext().messages as unknown as TranscriptMessage[];
 			},
 		};
@@ -281,12 +394,12 @@ export class PiManagedSession extends ManagedSession {
 	protected content(): SessionContent {
 		const session = this.runtime.session;
 		const state = session.state;
-		const model = session.model;
+		const model = this.realModel();
 		return {
 			messages: [...session.messages],
 			...(state.streamingMessage ? { streamingMessage: state.streamingMessage } : {}),
 			pendingToolCalls: [...state.pendingToolCalls],
-			...(model ? { model: toModelInfo(model) } : {}),
+			...(model ? { model: this.piOptions.env.modelInfo(model) } : {}),
 			contextInfo: this.contextInfo(model),
 			thinkingLevel: session.thinkingLevel as ThinkingLevel,
 			...(state.errorMessage ? { errorMessage: state.errorMessage } : {}),
@@ -399,11 +512,11 @@ export class PiManagedSession extends ManagedSession {
 		this.assertWritable();
 		await this.runtime.session.setModel(model, { persist });
 		this.guard.record();
-		const info = toModelInfo(model);
+		const info = this.piOptions.env.modelInfo(model);
 		this.emit({
 			type: "session.model",
 			model: info,
-			contextInfo: this.contextInfo(model),
+			contextInfo: this.contextInfo(),
 			thinkingLevel: this.runtime.session.thinkingLevel,
 		});
 		return info;
@@ -416,11 +529,11 @@ export class PiManagedSession extends ManagedSession {
 	 */
 	override refreshModel(): void {
 		const session = this.runtime.session;
-		const current = session.model;
+		const current = this.realModel();
 		if (!current) return;
 		const refreshed = this.piOptions.env.modelRuntime.getModel(current.provider, current.id);
 		if (!refreshed || refreshed === current) return;
-		const before = JSON.stringify(toModelInfo(current));
+		const before = JSON.stringify(this.piOptions.env.modelInfo(current));
 		const levelBefore = session.thinkingLevel;
 		session.agent.state.model = refreshed;
 		if (
@@ -440,12 +553,12 @@ export class PiManagedSession extends ManagedSession {
 				this.guard.record();
 			}
 		}
-		const info = toModelInfo(refreshed);
+		const info = this.piOptions.env.modelInfo(refreshed);
 		if (JSON.stringify(info) === before && session.thinkingLevel === levelBefore) return;
 		this.emit({
 			type: "session.model",
 			model: info,
-			contextInfo: this.contextInfo(refreshed),
+			contextInfo: this.contextInfo(),
 			thinkingLevel: session.thinkingLevel,
 		});
 	}
@@ -498,8 +611,37 @@ export class PiManagedSession extends ManagedSession {
 		await this.runtime.session.reload();
 	}
 
+	/**
+	 * The user messages of the current branch, as the transcript shows them (without pi's image
+	 * notes). pi's own list (`getUserMessagesForForking`) has those of every branch in the file.
+	 */
 	override forkPoints(): Array<{ entryId: string; text: string }> {
-		return this.runtime.session.getUserMessagesForForking();
+		const points: Array<{ entryId: string; text: string }> = [];
+		for (const entry of this.runtime.session.sessionManager.getBranch()) {
+			if (entry.type !== "message" || entry.message.role !== "user") continue;
+			points.push({ entryId: entry.id, text: userText(entry.message.content) });
+		}
+		return points;
+	}
+
+	/**
+	 * pi's tree navigation, as `/tree` does it: the leaf moves to the message's parent, so the next
+	 * prompt starts a new branch there; the old branch stays in the session file.
+	 */
+	protected override async rewindTo(entryId: string): Promise<void> {
+		this.assertWritable();
+		const session = this.runtime.session;
+		if (!this.forkPoints().some((point) => point.entryId === entryId)) {
+			throw new PierProtocolError("BAD_REQUEST", "Invalid entry ID for rewinding");
+		}
+		let result: Awaited<ReturnType<AgentSession["navigateTree"]>>;
+		try {
+			result = await session.navigateTree(entryId);
+		} catch (error) {
+			throw new PierProtocolError("CONFLICT", errorMessage(error));
+		}
+		if (result.cancelled) throw new PierProtocolError("CONFLICT", "An extension cancelled going back");
+		this.loadSubagents(session);
 	}
 
 	protected async disposeRuntime(): Promise<void> {

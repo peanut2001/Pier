@@ -6,9 +6,10 @@
  * file panel; uploads run one file at a time, in the order they were added.
  */
 import type { PierClient } from "@pier/client";
-import { PierProtocolError, type WorkspaceInfo } from "@pier/protocol";
+import { PierProtocolError, type WorkspaceFileBytes, type WorkspaceInfo } from "@pier/protocol";
 import { useSyncExternalStore } from "react";
 import { workspaceNameError } from "./file-names.ts";
+import { hostSpeaksMinor } from "./settings-target.ts";
 import type { PierStore } from "./store.tsx";
 import {
 	beginWorkspacePaste,
@@ -72,7 +73,8 @@ export function pasteNameError(name: string, existingName: string): string | und
 	return undefined;
 }
 
-function suggestedPasteName(name: string, kind: string): string {
+/** The name offered when a pasted entry already exists, e.g. `a (副本).txt`. */
+export function suggestedPasteName(name: string, kind: string): string {
 	const dot = kind === "file" ? name.lastIndexOf(".") : -1;
 	const stem = dot > 0 ? name.slice(0, dot) : name;
 	const extension = dot > 0 ? name.slice(dot) : "";
@@ -167,7 +169,7 @@ class CancelledError extends Error {
 	}
 }
 
-function errorMessage(error: unknown): string {
+export function transferErrorMessage(error: unknown): string {
 	if (error instanceof PierProtocolError) {
 		if (error.code === "NOT_FOUND") return error.message.startsWith("Upload") ? "上传已失效，请重试" : "文件不存在";
 		if (error.code === "FORBIDDEN") return "没有权限，或路径位于工作区之外";
@@ -192,6 +194,14 @@ function base64Bytes(data: string): number {
 	return (data.length / 4) * 3 - padding;
 }
 
+/** The bytes of a base64 string. */
+export function base64ToBytes(data: string): Uint8Array<ArrayBuffer> {
+	const binary = atob(data);
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+	return bytes;
+}
+
 export function bytesToBase64(bytes: Uint8Array): string {
 	let binary = "";
 	for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -205,22 +215,66 @@ function baseName(path: string): string {
 	return path.slice(path.lastIndexOf("/") + 1);
 }
 
+/** A host directory is independent of the workspace selected in the chat view. */
+type TransferLocation = WorkspaceInfo | { node: string; directory: string };
+
+export function hostTransferKey(node: string): string {
+	return `host:${node}`;
+}
+
+function transferClient(store: PierStore, location: TransferLocation): PierClient {
+	if (!("node" in location)) return store.fileTransferClient(location.id);
+	const host = store.getState().nodes[location.node];
+	const client = store.nodeClient(location.node);
+	if (!client || host?.connection !== "open") throw new Error("主机未连接");
+	if (!hostSpeaksMinor(host.hostInfo, 57)) throw new Error("请更新此主机的 Pier 以传输工作区以外的文件");
+	return client;
+}
+
+/** Reads `length` bytes of one file from `offset`. */
+export type ReadBytes = (offset: number, length: number) => Promise<WorkspaceFileBytes>;
+
+/**
+ * A reader of byte ranges of a workspace, preview or host file, as downloads and media previews
+ * use it; throws when the file's computer is not connected or cannot transfer files.
+ */
+export function fileBytesReader(
+	store: PierStore,
+	location: TransferLocation,
+	path: string,
+	expectedRealPath?: string,
+	preview = false,
+): ReadBytes {
+	const client = transferClient(store, location);
+	return (offset, length) => {
+		const range = { path, offset, length };
+		return "node" in location
+			? client.request("host.readBytes", { directory: location.directory, ...range })
+			: client.request("workspace.readBytes", {
+					workspaceId: location.id,
+					...range,
+					...(expectedRealPath ? { expectedRealPath } : {}),
+					...(preview ? { preview: true } : {}),
+				});
+	};
+}
+
 /**
  * Download a workspace or preview file to this computer: asks where to save it, then copies it
  * in chunks. Resolves once the download ended (or the save dialog was cancelled).
  */
 export async function downloadFile(
 	store: PierStore,
-	workspace: WorkspaceInfo,
+	location: TransferLocation,
 	path: string,
 	expectedRealPath?: string,
 	preview = false,
 ): Promise<void> {
-	let client: PierClient;
+	let read: ReadBytes;
 	try {
-		client = store.fileTransferClient(workspace.id);
+		read = fileBytesReader(store, location, path, expectedRealPath, preview);
 	} catch (error) {
-		store.toast("error", errorMessage(error));
+		store.toast("error", transferErrorMessage(error));
 		return;
 	}
 	const name = baseName(path);
@@ -228,24 +282,18 @@ export async function downloadFile(
 	try {
 		sink = await store.saveLocalFile(name);
 	} catch (error) {
-		store.toast("error", `无法保存文件：${errorMessage(error)}`);
+		store.toast("error", `无法保存文件：${transferErrorMessage(error)}`);
 		return;
 	}
 	if (!sink) return;
-	const item = transfers.add({ kind: "download", workspaceId: workspace.id, path, name, state: "running" });
+	const key = "node" in location ? hostTransferKey(location.node) : location.id;
+	const item = transfers.add({ kind: "download", workspaceId: key, path, name, state: "running" });
 	let offset = 0;
 	let version: string | undefined;
 	try {
 		for (;;) {
 			if (transfers.isCancelled(item.id)) throw new CancelledError();
-			const chunk = await client.request("workspace.readBytes", {
-				workspaceId: workspace.id,
-				path,
-				offset,
-				length: TRANSFER_CHUNK_BYTES,
-				...(expectedRealPath ? { expectedRealPath } : {}),
-				...(preview ? { preview: true } : {}),
-			});
+			const chunk = await read(offset, TRANSFER_CHUNK_BYTES);
 			const stamp = `${chunk.size}@${chunk.modifiedAt}`;
 			if (version !== undefined && stamp !== version) throw new Error("文件在下载过程中被修改，请重新下载");
 			version = stamp;
@@ -261,7 +309,7 @@ export async function downloadFile(
 	} catch (error) {
 		await sink.abort().catch(() => {});
 		if (error instanceof CancelledError) transfers.update(item.id, { state: "cancelled" });
-		else transfers.update(item.id, { state: "error", error: errorMessage(error) });
+		else transfers.update(item.id, { state: "error", error: transferErrorMessage(error) });
 	}
 }
 
@@ -271,23 +319,24 @@ export async function downloadFile(
  */
 export async function uploadFiles(
 	store: PierStore,
-	workspace: WorkspaceInfo,
+	location: TransferLocation,
 	items: UploadItem[],
 	ask: (question: OverwriteQuestion) => Promise<OverwriteAnswer>,
 ): Promise<void> {
 	if (!items.length) return;
 	let client: PierClient;
 	try {
-		client = store.fileTransferClient(workspace.id);
+		client = transferClient(store, location);
 	} catch (error) {
-		store.toast("error", errorMessage(error));
+		store.toast("error", transferErrorMessage(error));
 		return;
 	}
+	const key = "node" in location ? hostTransferKey(location.node) : location.id;
 	const queued = items.map((item) => ({
 		item,
 		transfer: transfers.add({
 			kind: "upload",
-			workspaceId: workspace.id,
+			workspaceId: key,
 			path: item.path,
 			name: baseName(item.path),
 			total: item.file.size,
@@ -303,13 +352,12 @@ export async function uploadFiles(
 		transfers.update(transfer.id, { state: "running" });
 		let uploadId: string | undefined;
 		try {
-			const start = (overwrite: boolean) =>
-				client.request("workspace.uploadStart", {
-					workspaceId: workspace.id,
-					path: item.path,
-					size: item.file.size,
-					...(overwrite ? { overwrite: true } : {}),
-				});
+			const start = (overwrite: boolean) => {
+				const params = { path: item.path, size: item.file.size, ...(overwrite ? { overwrite: true } : {}) };
+				return "node" in location
+					? client.request("host.uploadStart", { directory: location.directory, ...params })
+					: client.request("workspace.uploadStart", { workspaceId: location.id, ...params });
+			};
 			let started: Awaited<ReturnType<typeof start>>;
 			try {
 				started = await start(always === "overwrite");
@@ -359,11 +407,16 @@ export async function uploadFiles(
 				const kind = (error.data as { kind?: string } | undefined)?.kind;
 				transfers.update(transfer.id, {
 					state: "error",
-					error: kind === "directory" ? "同名文件夹已存在" : kind === "file" ? "同名文件已存在" : errorMessage(error),
+					error:
+						kind === "directory"
+							? "同名文件夹已存在"
+							: kind === "file"
+								? "同名文件已存在"
+								: transferErrorMessage(error),
 				});
-			} else transfers.update(transfer.id, { state: "error", error: errorMessage(error) });
+			} else transfers.update(transfer.id, { state: "error", error: transferErrorMessage(error) });
 		}
-		store.bumpFiles(workspace.id);
+		store.bumpFiles(key);
 	}
 }
 
@@ -405,7 +458,7 @@ async function runWorkspacePaste(
 			throw new Error("跨电脑暂只支持普通文件；文件夹和符号链接可在同一台电脑的工作区之间复制或移动");
 		}
 	} catch (error) {
-		store.toast("error", errorMessage(error));
+		store.toast("error", transferErrorMessage(error));
 		return;
 	}
 	const queued = clipboard.entries.map((entry) => {
@@ -515,7 +568,7 @@ async function runWorkspacePaste(
 				transfers.update(item.transfer.id, { state: "cancelled" });
 			} else {
 				failures++;
-				transfers.update(item.transfer.id, { state: "error", error: errorMessage(error) });
+				transfers.update(item.transfer.id, { state: "error", error: transferErrorMessage(error) });
 			}
 		} finally {
 			store.bumpFiles(sourceWorkspaceId);
@@ -595,7 +648,7 @@ async function copyBetweenHosts(
 					expectedSize,
 				});
 			} catch (error) {
-				throw new Error(`文件已复制，但删除源文件失败：${errorMessage(error)}`);
+				throw new Error(`文件已复制，但删除源文件失败：${transferErrorMessage(error)}`);
 			}
 		}
 	} finally {

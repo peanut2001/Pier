@@ -1,120 +1,28 @@
-/* Right-hand workspace file panel. */
+/* The right-hand panel's files view, and the file viewer of its file tabs (SidePanel.tsx). */
 
-/* The files shell always provides the main panel's right gap (8px when collapsed). */
-.app.with-files-shell .main {
+/* The right-hand panel's shell always provides the main panel's right gap (8px when collapsed). */
+.app.with-side-panel .main {
 	margin-right: 0;
 }
 
-/*
- * Mirrors the left sidebar: the panel sits in a shell whose width animates, anchored to the
- * right edge so it is clipped from the left, while the panel itself slides and fades out.
- */
-.files-shell {
-	display: flex;
-	justify-content: flex-end;
-	width: var(--files-width);
-	min-width: 0;
-	min-height: 0;
-	overflow: hidden;
-	transition: width var(--sidebar-duration) var(--sidebar-ease);
-}
-
-.files-shell.collapsed {
-	width: 8px;
-}
-
-/* Dragging the resize handle must track the pointer without easing. */
-body.resizing-panel .files-shell {
-	transition: none;
-}
-
+/* A view of the right-hand panel (files, source control, a subagent), filling its window. */
 .files-panel {
 	position: relative;
 	display: flex;
+	flex: 1;
 	flex-direction: column;
-	flex: none;
-	width: calc(var(--files-width, 280px) - 16px);
 	min-width: 0;
 	min-height: 0;
-	margin: 8px 8px 8px 8px;
-	background: var(--bg);
-	border-radius: var(--radius-lg);
-	box-shadow: var(--panel-shadow);
 	overflow: hidden;
-	/* `transform: none` when open so fixed-position menus inside are not contained. */
-	transform: none;
-	animation: files-in var(--sidebar-duration) var(--sidebar-ease);
-	transition:
-		opacity 0.22s var(--ease) 0.04s,
-		transform var(--sidebar-duration) var(--sidebar-ease);
 }
 
-.files-shell.collapsed > .files-panel {
-	opacity: 0;
-	transform: translateX(28px);
-	visibility: hidden;
-	transition:
-		opacity 0.14s ease-out,
-		transform var(--sidebar-duration) var(--sidebar-ease),
-		visibility 0s linear var(--sidebar-duration);
-}
-
-@keyframes files-in {
-	from {
-		opacity: 0;
-		transform: translateX(28px);
-	}
-}
-
-.files-resize {
-	position: absolute;
-	top: 0;
-	bottom: 0;
-	left: 0;
-	width: 6px;
-	cursor: col-resize;
-	touch-action: none;
-	z-index: 3;
-}
-
-/* Like the sidebar's strip (base.css): it stays clear; a short grip shows in its middle. */
-.files-resize::after {
-	content: "";
-	position: absolute;
-	top: 50%;
-	left: 1px;
-	width: 4px;
-	height: 40px;
-	margin-top: -20px;
-	border-radius: 2px;
-	background: var(--text-faint);
-	opacity: 0;
-	transition: opacity 0.15s var(--ease);
-}
-
-/* After a beat, so the pointer passing over does not flash it. */
-.files-resize:hover::after {
-	opacity: 0.45;
-	transition-delay: 0.2s;
-}
-
-body.resizing-panel .files-resize::after {
-	background: var(--accent);
-	opacity: 1;
-	transition-delay: 0s;
-}
-
-body.resizing-panel {
-	cursor: col-resize;
-	user-select: none;
-}
-
+/* The workspace the view shows, with the view's own tools. */
 .files-header {
 	display: flex;
 	align-items: center;
 	gap: 2px;
-	min-height: 56px;
-	padding: 8px 8px 8px 16px;
+	min-height: 42px;
+	padding: 6px 8px 6px 14px;
 	border-bottom: 1px solid var(--border);
 }
 
@@ -128,19 +36,15 @@ body.resizing-panel {
 	flex-wrap: wrap;
 	justify-content: flex-end;
 	gap: 2px;
-	width: 100%;
+	margin-left: auto;
 }
 
 .files-heading {
-	flex: 1;
+	flex: 1 1 60px;
 	min-width: 0;
 	display: flex;
 	flex-direction: column;
 	gap: 1px;
-}
-
-.files-header-with-toolbar .files-heading {
-	flex-basis: 100%;
 }
 
 .files-title {
@@ -149,8 +53,9 @@ body.resizing-panel {
 }
 
 .files-workspace {
-	font-size: 11.5px;
-	color: var(--text-faint);
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--text-muted);
 	overflow: hidden;
 	white-space: nowrap;
 	text-overflow: ellipsis;
@@ -280,10 +185,12 @@ body.resizing-panel {
 	display: inline-flex;
 }
 
+/* Laid out in the row before the hover actions, so the translucent badge never covers them or the name. */
 .files-copied {
-	position: absolute;
-	right: 6px;
+	flex: none;
+	margin: 0 6px 0 2px;
 	padding: 1px 6px;
+	white-space: nowrap;
 	border-radius: 999px;
 	font-size: 11px;
 	background: var(--accent-soft);
@@ -312,6 +219,138 @@ body.resizing-panel {
 	color: var(--text-faint);
 }
 
+/* The path bar of the files view: up, back to the workspace root, and the shown folder. */
+.files-path {
+	flex: none;
+	padding: 4px 6px;
+	border-bottom: 1px solid var(--border);
+}
+
+.files-path-bar {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+	min-width: 0;
+}
+
+.files-path-bar button.ghost.icon {
+	flex: none;
+	width: 24px;
+	height: 24px;
+	border-radius: 6px;
+}
+
+.files-crumbs {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	height: 26px;
+	padding: 0 4px;
+	overflow-x: auto;
+	overflow-y: hidden;
+	border-radius: 6px;
+	cursor: text;
+	scrollbar-width: none;
+}
+
+.files-crumbs::-webkit-scrollbar {
+	display: none;
+}
+
+.files-crumbs:hover {
+	background: var(--bg-hover);
+}
+
+.files-crumb-part {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+}
+
+.files-crumb-sep {
+	flex: none;
+	color: var(--text-faint);
+}
+
+button.files-crumb {
+	height: 22px;
+	padding: 0 4px;
+	border: none;
+	border-radius: 5px;
+	background: transparent;
+	font-family: var(--mono);
+	font-size: 12px;
+	font-weight: 400;
+	color: var(--text-muted);
+}
+
+button.files-crumb:hover:not(:disabled) {
+	background: var(--bg-active);
+	color: var(--text);
+}
+
+button.files-crumb.workspace-root {
+	color: var(--accent-text);
+}
+
+button.files-crumb.current {
+	color: var(--text);
+	font-weight: 600;
+}
+
+input.files-path-input {
+	flex: 1;
+	min-width: 0;
+	height: 26px;
+	padding: 0 8px;
+	border-radius: 6px;
+	font-family: var(--mono);
+	font-size: 12px;
+}
+
+input.files-path-input.invalid {
+	border-color: var(--danger);
+}
+
+.files-path-error {
+	margin: 4px 4px 2px;
+	font-size: 11.5px;
+	color: var(--danger);
+}
+
+/* Actions on the selected entries, in place of the hint. */
+.files-selection {
+	display: flex;
+	align-items: center;
+	gap: 1px;
+	padding: 4px 6px 5px 14px;
+	border-top: 1px solid var(--border);
+	font-size: 11.5px;
+	color: var(--text-muted);
+}
+
+.files-selection-count {
+	flex: 1;
+	min-width: 0;
+	margin-right: 4px;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+
+.files-selection button.ghost.icon {
+	flex: none;
+	width: 24px;
+	height: 24px;
+	border-radius: 6px;
+}
+
+.files-selection button.files-selection-delete:hover:not(:disabled) {
+	background: var(--danger-soft);
+	color: var(--danger);
+}
+
 .icon-chip.active {
 	background: var(--bg-active);
 	color: var(--text);
@@ -336,30 +375,28 @@ body.resizing-panel {
 
 /* ---- file viewer ----------------------------------------------------------------- */
 
-.modal.file-viewer {
-	width: min(1100px, calc(100vw - 48px));
-	height: calc(100vh - 64px);
-}
-
-.file-viewer .modal-body {
+/* One file in the preview (FilePreview.tsx lays out its tabs and window). */
+.file-viewer {
 	display: flex;
 	flex: 1;
 	flex-direction: column;
+	min-width: 0;
 	min-height: 0;
-	padding-bottom: 18px;
+	padding: 10px 12px 12px;
 	overflow: hidden;
 }
 
 .file-viewer-toolbar {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: 12px;
+	gap: 6px 12px;
 	margin-bottom: 10px;
 }
 
 .file-viewer-meta {
 	display: flex;
-	flex: 1;
+	flex: 1 1 220px;
 	flex-direction: column;
 	gap: 2px;
 	min-width: 0;
@@ -376,11 +413,49 @@ body.resizing-panel {
 	color: var(--text-muted);
 }
 
+/* The path as VS Code's breadcrumbs: folders shrink first so the file name stays readable. */
+.file-viewer-breadcrumbs {
+	display: flex;
+	align-items: center;
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.file-viewer-crumb {
+	flex: 0 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.file-viewer-crumb:not(.current)::after {
+	content: "›";
+	margin: 0 5px;
+	color: var(--text-faint);
+}
+
+.file-viewer-crumb:not(.current) {
+	max-width: 160px;
+}
+
+.file-viewer-crumb.current {
+	flex-shrink: 0;
+	max-width: 100%;
+	color: var(--text);
+}
+
 .file-viewer-actions {
 	display: flex;
+	flex-wrap: wrap;
 	flex-shrink: 0;
+	justify-content: flex-end;
 	align-items: center;
 	gap: 4px;
+	max-width: 100%;
+	margin-left: auto;
 }
 
 .file-viewer-actions .segmented {
@@ -441,108 +516,149 @@ body.resizing-panel {
 	color: var(--danger);
 }
 
-.file-viewer-hint {
-	margin-right: 6px;
-	font-size: 11.5px;
-	color: var(--text-faint);
-}
-
-.file-viewer-editor {
+/* The source editor of a text file (CodeEditor.tsx); hidden, not unmounted, while Markdown or
+   HTML shows rendered, so unsaved edits survive. */
+.file-viewer-source {
 	display: flex;
 	flex: 1;
+	flex-direction: column;
+	min-height: 0;
+}
+
+.file-viewer-source.hidden {
+	display: none;
+}
+
+.code-editor {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
 	min-height: 0;
 	background: var(--bg-code);
 }
 
-.file-viewer-editor pre.file-viewer-gutter {
-	flex-shrink: 0;
-	margin: 0;
-	/* Extra bottom space so the gutter can follow the text area past its horizontal scrollbar. */
-	padding: 12px 12px 40px 14px;
-	border-right: 1px solid rgba(255, 255, 255, 0.05);
+/* The app styles form controls and a few generic class names (.message, .status-bar) globally;
+   keep those rules out of Monaco's widgets (find input, problem messages, hover status bar). */
+.code-editor textarea,
+.code-editor input {
+	border-radius: 0;
+	box-shadow: none;
+	transition: none;
+}
+
+.code-editor .message {
+	margin-bottom: 0;
+	animation: none;
+}
+
+.code-editor .hover-row.status-bar {
+	display: block;
+	gap: normal;
+	padding: 0;
+	color: inherit;
+	white-space: normal;
+	font-variant-numeric: normal;
+}
+
+.code-editor-host {
+	position: relative;
+	flex: 1;
+	min-height: 0;
 	overflow: hidden;
+}
+
+/* Monaco sizes itself to this box (automaticLayout), so it must not size the box in turn. */
+.code-editor-mount {
+	position: absolute;
+	inset: 0;
+}
+
+.code-editor-loading {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	font-size: 13px;
+	color: var(--code-faint);
+}
+
+.code-editor-fallback {
+	flex: 1;
+	min-height: 0;
+	margin: 0;
+	padding: 12px 14px;
+	overflow: auto;
 	font-family: var(--mono);
 	font-size: 12.5px;
 	line-height: 1.6;
-	text-align: right;
-	color: #5c606c;
+	white-space: pre;
+	color: var(--code-text);
+	background: transparent;
+}
+
+/* VS Code's status bar, for this editor: problems and read-only on the left, cursor and file
+   format on the right. */
+.code-editor-status {
+	display: flex;
+	flex-shrink: 0;
+	justify-content: space-between;
+	align-items: stretch;
+	gap: 8px;
+	height: 24px;
+	padding: 0 4px;
+	border-top: 1px solid var(--code-line);
+	background: var(--code-bar);
+	font-size: 11.5px;
+	line-height: 24px;
+	color: var(--code-muted);
 	user-select: none;
 }
 
-.file-viewer-editor textarea {
-	flex: 1;
+.code-editor-status-group {
+	display: flex;
+	align-items: stretch;
 	min-width: 0;
-	margin: 0;
-	padding: 12px 14px;
+	overflow: hidden;
+	white-space: nowrap;
+}
+
+.code-editor-status-item {
+	display: inline-flex;
+	flex-shrink: 0;
+	align-items: center;
+	gap: 4px;
+	height: auto;
+	padding: 0 7px;
 	border: none;
 	border-radius: 0;
-	outline: none;
-	resize: none;
-	overflow: auto;
 	background: transparent;
-	font-family: var(--mono);
-	font-size: 12.5px;
-	line-height: 1.6;
-	white-space: pre;
-	tab-size: 4;
-	color: #e6e8eb;
-	caret-color: #e6e8eb;
 	box-shadow: none;
+	font: inherit;
+	color: inherit;
 }
 
-.file-viewer-editor textarea:focus,
-.file-viewer-editor textarea:focus-visible {
-	outline: none;
-	border: none;
-	box-shadow: none;
+.code-editor-status-item:hover:not(:disabled) {
+	background: var(--code-hover);
+	color: var(--code-text);
 }
 
-.file-viewer-code {
-	display: flex;
-	flex: 1;
-	align-items: flex-start;
-	min-height: 0;
-	overflow: auto;
-	background: var(--bg-code);
+.code-editor-status-item:disabled {
+	opacity: 1;
+	cursor: default;
 }
 
-.file-viewer-code pre {
-	margin: 0;
-	padding: 12px 14px;
-	font-family: var(--mono);
-	font-size: 12.5px;
-	line-height: 1.6;
-	white-space: pre;
-	background: transparent;
+.code-editor-status-item .codicon {
+	font-size: 14px;
 }
 
-.file-viewer-code pre.file-viewer-gutter {
-	position: sticky;
-	left: 0;
-	flex-shrink: 0;
-	min-height: 100%;
-	padding-right: 12px;
-	border-right: 1px solid rgba(255, 255, 255, 0.05);
-	background: var(--bg-code);
-	text-align: right;
-	color: #5c606c;
-	user-select: none;
+.code-editor-status-item .codicon:not(:first-child) {
+	margin-left: 4px;
 }
 
-.file-viewer-text {
-	flex: 1;
-	color: #e6e8eb;
-}
-
-.file-viewer-text code {
-	font-size: inherit;
-	line-height: inherit;
-	tab-size: 4;
-}
-
-.file-viewer-text code.hljs {
-	background: transparent;
-	padding: 0;
+.code-editor-readonly {
+	color: var(--warning);
 }
 
 .file-viewer-markdown {
@@ -571,10 +687,10 @@ body.resizing-panel {
 	overflow: auto;
 	background-color: var(--bg-code);
 	background-image:
-		linear-gradient(45deg, rgba(255, 255, 255, 0.04) 25%, transparent 25%),
-		linear-gradient(-45deg, rgba(255, 255, 255, 0.04) 25%, transparent 25%),
-		linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.04) 75%),
-		linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.04) 75%);
+		linear-gradient(45deg, var(--code-tint) 25%, transparent 25%),
+		linear-gradient(-45deg, var(--code-tint) 25%, transparent 25%),
+		linear-gradient(45deg, transparent 75%, var(--code-tint) 75%),
+		linear-gradient(-45deg, transparent 75%, var(--code-tint) 75%);
 	background-size: 20px 20px;
 	background-position:
 		0 0,
@@ -587,6 +703,203 @@ body.resizing-panel {
 	max-width: 100%;
 	max-height: 100%;
 	object-fit: contain;
+}
+
+/* A video fills the body on black, like a player; audio shows its name above the controls. */
+.file-viewer-media {
+	display: flex;
+	flex: 1;
+	align-items: center;
+	justify-content: center;
+	min-height: 0;
+	background: #000;
+}
+
+.file-viewer-media video {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+}
+
+.file-viewer-media.audio {
+	flex-direction: column;
+	gap: 14px;
+	padding: 24px;
+	background: var(--bg-code);
+	color: var(--text-faint);
+}
+
+.file-viewer-media.audio audio {
+	width: min(480px, 100%);
+}
+
+.file-viewer-media-name {
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 13px;
+	color: var(--text);
+}
+
+.file-viewer-media-loading {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 12px;
+	padding: 24px;
+	text-align: center;
+	font-size: 13px;
+	color: var(--text-faint);
+}
+
+.file-viewer-media-loading .update-progress-track {
+	width: min(320px, 100%);
+	margin: 0;
+}
+
+.file-viewer-media-status {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	font-variant-numeric: tabular-nums;
+}
+
+/* PDF and Word documents (PdfPreview, DocxPreview): white pages on the code surface under a slim
+   bar of page and zoom controls. */
+.document-preview {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-height: 0;
+	background: var(--bg-code);
+}
+
+.document-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 4px 12px;
+	padding: 4px 6px;
+	border-bottom: 1px solid var(--border);
+	background: var(--bg);
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.document-toolbar-spacer {
+	flex: 1;
+}
+
+.document-pages,
+.document-zoom {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+}
+
+.document-page-input {
+	width: 46px;
+	margin-left: 4px;
+	padding: 2px 6px;
+	border-radius: 6px;
+	font-size: 12px;
+	text-align: center;
+	font-variant-numeric: tabular-nums;
+}
+
+.document-page-count {
+	margin-left: 4px;
+	font-variant-numeric: tabular-nums;
+}
+
+.document-zoom-value {
+	min-width: 40px;
+	text-align: center;
+	font-variant-numeric: tabular-nums;
+}
+
+.document-zoom .segmented {
+	margin-left: 6px;
+}
+
+.document-zoom .segmented button {
+	padding: 2px 10px;
+	font-size: 12px;
+}
+
+.document-stage {
+	position: relative;
+	flex: 1;
+	min-height: 0;
+}
+
+/* pdf.js requires its scrolling container to be absolutely positioned. */
+.pdf-preview-scroll,
+.docx-preview-scroll {
+	position: absolute;
+	inset: 0;
+	overflow: auto;
+	outline: none;
+}
+
+.pdf-preview .pdfViewer {
+	padding: 6px 0 12px;
+}
+
+.pdf-preview .pdfViewer .canvasWrapper {
+	box-shadow:
+		0 0 0 1px rgba(0, 0, 0, 0.06),
+		0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+/* The Word document renders into a shadow root of this element, zoomed with CSS `zoom`. Its
+   styles come from the file and may even restyle this host (`:host`), so the scrolling box keeps
+   whatever it positions, fixed or not, painted inside the preview. */
+.docx-preview-scroll {
+	contain: paint;
+}
+
+.docx-preview-pages {
+	display: block;
+}
+
+.document-overlay {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	padding: 24px;
+	background: var(--bg-code);
+	font-size: 13px;
+	color: var(--text-faint);
+	text-align: center;
+}
+
+.document-overlay:not(.document-password) {
+	flex-direction: row;
+}
+
+.document-password strong {
+	font-size: 14px;
+	color: var(--text);
+}
+
+.document-password-row {
+	display: flex;
+	gap: 8px;
+	margin-top: 6px;
+}
+
+.document-password-row input {
+	width: min(220px, 60vw);
 }
 
 .file-viewer-empty {
@@ -673,7 +986,8 @@ body.resizing-panel {
 
 .dropdown-menu.context-menu {
 	position: fixed;
-	z-index: 60;
+	/* Above the image lightbox (70), whose image has a context menu. */
+	z-index: 80;
 	min-width: 200px;
 	max-width: min(320px, calc(100vw - 12px));
 	max-height: calc(100vh - 12px);

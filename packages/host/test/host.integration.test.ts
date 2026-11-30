@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PierClient } from "@pier/client";
 import {
@@ -193,6 +193,34 @@ describe("sessions end to end", () => {
 		expect(sessions).toHaveLength(1);
 		expect(sessions[0]).toMatchObject({ id: session.id, active: true, state: "idle", messageCount: 2 });
 		expect(sessions[0]?.firstMessage).toBe("hi");
+	});
+
+	it("reports the token usage of stored sessions", async () => {
+		t.faux.setResponses([fauxAssistantMessage("Counted.")]);
+		const { session, rec } = await newSession();
+		const from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "count me" });
+		await rec.waitForType("agent_settled", from);
+
+		const stats = await client.request("usage.stats", { timeZone: "UTC" });
+		expect(stats.timeZone).toBe("UTC");
+		expect(stats.errors).toBeUndefined();
+		expect(stats.sessions).toEqual([
+			expect.objectContaining({ sessionId: session.id, workspaceId: workspace.id, runtime: "pi", title: "count me" }),
+		]);
+		const entry = stats.sessions[0]?.usage[0];
+		expect(entry).toMatchObject({
+			day: new Date().toISOString().slice(0, 10),
+			model: "faux-1",
+			provider: "faux",
+			requests: 1,
+		});
+		expect(entry?.output).toBeGreaterThan(0);
+		// The faux model has no prices.
+		expect(entry?.cost).toBeUndefined();
+
+		expect((await client.request("usage.stats", { since: "2999-01-01" })).sessions).toEqual([]);
+		await expectError(client.request("usage.stats", { timeZone: "Mars/Base" }), "BAD_REQUEST");
 	});
 
 	it.skipIf(!posixShell)("asks for approval and blocks denied tool calls with the reason", async () => {
@@ -441,6 +469,61 @@ describe("sessions end to end", () => {
 		expect((original.messages as Array<{ role: string }>).filter((m) => m.role === "user")).toHaveLength(2);
 	});
 
+	it("rewinds a session in place before a user message (1.72)", async () => {
+		t.faux.setResponses([
+			fauxAssistantMessage("answer one"),
+			fauxAssistantMessage("answer two"),
+			fauxAssistantMessage("answer edited"),
+			fauxAssistantMessage("answer restarted"),
+		]);
+		const { session, rec } = await newSession();
+		const userTexts = (messages: unknown[]) =>
+			(messages as Array<{ role: string; content: unknown }>)
+				.filter((m) => m.role === "user")
+				.map((m) => JSON.stringify(m.content));
+		await client.request("session.prompt", { sessionId: session.id, text: "first question" });
+		await rec.waitForType("agent_settled");
+		let from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "second question" });
+		await rec.waitForType("agent_settled", from);
+		const { points } = await client.request("session.forkPoints", { sessionId: session.id });
+
+		from = rec.mark();
+		const rewound = await client.request("session.rewind", {
+			sessionId: session.id,
+			entryId: points[1]?.entryId ?? "",
+		});
+		expect(rewound.session).toMatchObject({ id: session.id, messageCount: 2 });
+		// Subscribers get the shorter conversation as a snapshot with a new event log.
+		const frame = await rec.waitFor((f) => f.event.type === "session.snapshot", from);
+		const snapshot = (frame.event as unknown as { snapshot: SessionSnapshot }).snapshot;
+		expect(userTexts(snapshot.messages)).toEqual([JSON.stringify([{ type: "text", text: "first question" }])]);
+		expect(snapshot.seq).toBe(0);
+
+		from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "edited question" });
+		await rec.waitForType("agent_settled", from);
+		const after = await client.request("session.forkPoints", { sessionId: session.id });
+		// Only the current branch: the replaced message stays in the file, but not in the list.
+		expect(after.points.map((p) => p.text)).toEqual(["first question", "edited question"]);
+		expect(readFileSync(session.path ?? "", "utf8")).toContain("second question");
+		const current = await client.request("session.snapshot", { sessionId: session.id });
+		expect(rec.text()).toContain("answer edited");
+		const roles = (messages: unknown[]) =>
+			(messages as Array<{ role: string }>).map((m) => m.role).filter((role) => role !== "system");
+		expect(roles(current.messages)).toEqual(["user", "assistant", "user", "assistant"]);
+
+		// Going back to the first message empties the conversation; the next prompt starts it over.
+		await client.request("session.rewind", { sessionId: session.id, entryId: after.points[0]?.entryId ?? "" });
+		expect(roles((await client.request("session.snapshot", { sessionId: session.id })).messages)).toEqual([]);
+		from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "fresh start" });
+		await rec.waitForType("agent_settled", from);
+		const restarted = await client.request("session.forkPoints", { sessionId: session.id });
+		expect(restarted.points.map((p) => p.text)).toEqual(["fresh start"]);
+		await expectError(client.request("session.rewind", { sessionId: session.id, entryId: "missing" }), "BAD_REQUEST");
+	});
+
 	it("closes, reopens from the list, and refuses paths outside the workspace", async () => {
 		t.faux.setResponses([fauxAssistantMessage("persisted")]);
 		const { session, rec } = await newSession();
@@ -460,6 +543,39 @@ describe("sessions end to end", () => {
 		expect(snapshot.messages.length).toBeGreaterThanOrEqual(3);
 
 		await expectError(client.request("session.open", { workspaceId: workspace.id, path: "/etc/passwd" }), "NOT_FOUND");
+	});
+
+	it("opens a session it just listed without listing the workspace again", async () => {
+		t.faux.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
+		const first = await newSession();
+		await client.request("session.prompt", { sessionId: first.session.id, text: "keep me" });
+		await first.rec.waitForType("agent_settled");
+		await client.request("session.close", { sessionId: first.session.id });
+		const pi = t.host.pool.runtime("pi");
+		const listing = vi.spyOn(pi, "listSessions");
+		await client.request("session.list", { workspaceId: workspace.id });
+		expect(listing).toHaveBeenCalledTimes(1);
+
+		await client.request("session.open", { workspaceId: workspace.id, sessionId: first.session.id });
+		expect(listing).toHaveBeenCalledTimes(1);
+		expect(t.host.pool.get(first.session.id)).toBeDefined();
+
+		// A session the listing does not have yet is looked up again.
+		const second = await newSession();
+		await client.request("session.prompt", { sessionId: second.session.id, text: "me too" });
+		await second.rec.waitForType("agent_settled");
+		await client.request("session.close", { sessionId: second.session.id });
+		await client.request("session.open", { workspaceId: workspace.id, sessionId: second.session.id });
+		expect(listing).toHaveBeenCalledTimes(2);
+
+		// So is one whose file is gone since.
+		await client.request("session.close", { sessionId: first.session.id });
+		rmSync(first.session.path ?? "");
+		await expectError(
+			client.request("session.open", { workspaceId: workspace.id, sessionId: first.session.id }),
+			"NOT_FOUND",
+		);
+		expect(listing).toHaveBeenCalledTimes(3);
 	});
 
 	it("deletes sessions into the trash", async () => {

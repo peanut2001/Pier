@@ -4,7 +4,8 @@
 	position: fixed;
 	right: 20px;
 	bottom: 20px;
-	z-index: 50;
+	/* Above the image lightbox, whose copy and save actions report here. */
+	z-index: 75;
 	display: flex;
 	flex-direction: column;
 	gap: 8px;
@@ -236,7 +237,7 @@
 	border-radius: var(--radius);
 	border: 1px solid var(--border);
 	background: var(--bg-code);
-	color: #c9ced6;
+	color: var(--code-muted);
 	font-family: var(--mono);
 	font-size: 11.5px;
 	line-height: 1.6;
@@ -407,105 +408,23 @@
 	cursor: default;
 }
 
-.lightbox-close.icon {
+.lightbox-actions {
 	position: absolute;
 	top: 16px;
 	right: 16px;
+	display: flex;
+	gap: 4px;
+}
+
+.lightbox-actions .ghost.icon {
 	width: 34px;
 	height: 34px;
 	color: rgba(255, 255, 255, 0.8);
 }
 
-.lightbox-close.icon:hover:not(:disabled) {
+.lightbox-actions .ghost.icon:hover:not(:disabled) {
 	background: rgba(255, 255, 255, 0.12);
 	color: #fff;
-}
-
-.browser-form {
-	display: grid;
-	gap: 12px;
-}
-.browser-form > label,
-.browser-form > .browser-field {
-	display: grid;
-	gap: 6px;
-}
-.browser-form .select {
-	width: 100%;
-}
-.browser-form label.browser-consent {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-}
-.browser-connections {
-	margin-top: 20px;
-}
-.browser-connection {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	padding: 10px 0;
-	border-bottom: 1px solid var(--border);
-}
-.browser-connection > div {
-	flex: 1;
-	min-width: 0;
-	display: grid;
-	gap: 4px;
-}
-.browser-connection span {
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-
-.browser-viewer-modal.wide {
-	width: calc(100vw - 32px);
-	height: calc(100dvh - 32px);
-	max-height: calc(100dvh - 32px);
-}
-.browser-viewer-modal .modal-header {
-	flex: none;
-}
-.browser-viewer-modal .modal-body {
-	display: flex;
-	flex: 1;
-	min-height: 0;
-	flex-direction: column;
-	gap: 10px;
-	overflow: hidden;
-}
-.browser-viewer-modal .modal-body > :not(.browser-viewer) {
-	flex: none;
-}
-.browser-viewer-modal .browser-connections {
-	margin-top: 0;
-	max-height: 20vh;
-	overflow-y: auto;
-}
-.browser-connections summary {
-	cursor: pointer;
-}
-.browser-viewer-toolbar {
-	display: flex;
-	align-items: center;
-	flex-wrap: wrap;
-	gap: 8px;
-}
-.browser-viewer-toolbar > span {
-	flex: 1;
-	min-width: 160px;
-}
-.browser-viewer {
-	display: block;
-	flex: 1;
-	width: 100%;
-	height: 0;
-	min-height: 0;
-	border: 1px solid var(--border);
-	border-radius: 8px;
-	background: #111;
 }
 
 .browser-preparation {
@@ -513,7 +432,6 @@
 	flex-direction: column;
 	gap: 10px;
 	padding: 12px;
-	margin-bottom: 16px;
 	border: 1px solid var(--border);
 	border-radius: 8px;
 }

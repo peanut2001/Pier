@@ -1,4 +1,4 @@
-import type { BrowserCommand, BrowserPreparationProgress } from "./browser.ts";
+import type { BrowserCommand, BrowserPopup, BrowserPreparationProgress } from "./browser.ts";
 import type {
 	AgentConfigRuntime,
 	AgentConfigScope,
@@ -71,6 +71,11 @@ export type PierSessionEvent =
 	| { type: "session.closed"; reason: "idle" | "closed" | "deleted" | "host_shutdown" }
 	| { type: "session.model"; model?: ModelInfo; contextInfo?: SessionContextInfo; thinkingLevel: string }
 	| { type: "session.fast"; enabled: boolean }
+	/**
+	 * The predicted next prompt (1.76): set after a reply when prompt suggestions are on
+	 * (`suggestions.set`), absent when it was cleared (a new run started, or the setting went off).
+	 */
+	| { type: "session.suggestion"; text?: string }
 	/** A subagent started or changed (1.54); carries its whole current state. */
 	| { type: "subagent.update"; subagent: SubagentInfo }
 	| { type: "ui.request"; request: UiRequest }
@@ -100,6 +105,14 @@ export type PierHostEvent =
 			progress: BrowserPreparationProgress;
 	  }
 	| { type: "browser.remoteClosed"; browserId: string }
+	/**
+	 * A frame of the page an embedded browser shows (1.69), sent only to the connection that opened
+	 * it while `screencast` is on: a base64 JPEG of `width` × `height` CSS pixels (the image itself
+	 * is at the device pixel ratio asked for).
+	 */
+	| { type: "browser.frame"; browserId: string; tabId: string; data: string; width: number; height: number }
+	/** A select list, dialog or file chooser opened on the page on screen, or closed (no `popup`) (1.69). */
+	| { type: "browser.popup"; browserId: string; tabId: string; popup?: BrowserPopup }
 	| { type: "browser.command"; browserId: string; requestId: string; command: BrowserCommand }
 	| { type: "task.changed" }
 	| { type: "host.notice"; level: "info" | "warning" | "error"; message: string; sessionId?: string }
@@ -159,8 +172,8 @@ export type PierHostEvent =
 	 */
 	| { type: "settings.changed"; scope: "user" | "project"; workspaceId?: string }
 	/**
-	 * A Claude Code or Codex configuration file was changed through `agentConfig.update` /
-	 * `agentConfig.write` (1.23). `workspaceId` is set for a workspace's files. Sent to every connection.
+	 * A Claude Code, Codex or OpenCode configuration file was changed through `agentConfig.update` /
+	 * `agentConfig.write` (1.23; OpenCode 1.62). `workspaceId` is set for a workspace's files. Sent to every connection.
 	 */
 	| { type: "agentConfig.changed"; runtime: AgentConfigRuntime; scope: AgentConfigScope; workspaceId?: string }
 	/** A CLI was installed or updated (1.32); refresh runtime availability and models. */

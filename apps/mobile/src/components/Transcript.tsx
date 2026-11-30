@@ -5,10 +5,15 @@ import {
 	contentText,
 	editDiff,
 	editReplacements,
+	fileRefLabel,
+	formatThinking,
 	isWaitingForModel,
+	splitFileRefs,
 	summarizeToolCall,
 	type ToolBlock,
 	type TranscriptItem,
+	thinkingHeadline,
+	toolOutputImages,
 	toolOutputText,
 	waitingForModelLabel,
 } from "@pier/chat-state";
@@ -178,6 +183,7 @@ export const ToolCard = memo(function ToolCard({ block }: { block: ToolBlock }) 
 	const summary = summarizeToolCall(call.name, call.arguments);
 	const result = block.result ?? block.execution?.result;
 	const output = toolOutputText(result ?? block.execution?.partialResult);
+	const images = toolOutputImages(result ?? block.execution?.partialResult);
 	const diff = call.name === "edit" ? editDiff(result) : undefined;
 	const replacements = call.name === "edit" && !diff ? editReplacements(call.arguments) : [];
 	const writeContent =
@@ -236,15 +242,38 @@ export const ToolCard = memo(function ToolCard({ block }: { block: ToolBlock }) 
 							</Text>
 						</ScrollView>
 					) : null}
+					{images.map((image, i) => (
+						// biome-ignore lint/suspicious/noArrayIndexKey: positional result images.
+						<ToolImage key={i} uri={`data:${image.mimeType};base64,${image.data}`} />
+					))}
 				</View>
 			) : null}
 		</View>
 	);
 });
 
+/** An image a tool returned (an image file `read`, a screenshot), as wide as the card. */
+function ToolImage({ uri }: { uri: string }) {
+	const p = usePalette();
+	const [ratio, setRatio] = useState(4 / 3);
+	return (
+		<Image
+			source={{ uri }}
+			style={[styles.toolImage, { aspectRatio: ratio, backgroundColor: p.code }]}
+			resizeMode="contain"
+			accessibilityLabel="工具返回的图片"
+			onLoad={(event) => {
+				const { width, height } = event.nativeEvent.source;
+				if (width > 0 && height > 0) setRatio(width / height);
+			}}
+		/>
+	);
+}
+
 function Thinking({ text, redacted, live }: { text: string; redacted: boolean; live: boolean }) {
 	const p = usePalette();
 	const [open, setOpen] = useState(false);
+	const headline = useMemo(() => (redacted ? undefined : thinkingHeadline(text)), [text, redacted]);
 	return (
 		<Pressable onPress={() => setOpen(!open)} style={[styles.thinking, { backgroundColor: p.elevated }]}>
 			<View style={styles.thinkingHead}>
@@ -252,9 +281,16 @@ function Thinking({ text, redacted, live }: { text: string; redacted: boolean; l
 				<Text style={[styles.thinkingLabel, { color: p.muted }]}>
 					{redacted ? "思考内容已隐藏" : live ? "思考中…" : "思考过程"}
 				</Text>
+				{!open && headline ? (
+					<Text style={[styles.thinkingHeadline, { color: p.faint }]} numberOfLines={1}>
+						{headline}
+					</Text>
+				) : null}
 				{redacted ? null : <Icon name={open ? "chevron-up" : "chevron-down"} size={13} color={p.faint} />}
 			</View>
-			{open && !redacted ? <Text style={[styles.thinkingText, { color: p.muted }]}>{text}</Text> : null}
+			{open && !redacted ? (
+				<Text style={[styles.thinkingText, { color: p.muted }]}>{formatThinking(text, { plain: true })}</Text>
+			) : null}
 		</Pressable>
 	);
 }
@@ -286,6 +322,25 @@ function Divider({ icon, text }: { icon: IconName; text: string }) {
 	);
 }
 
+/** A user message's text, with the files picked into it on the desktop shown by name. */
+function UserText({ text }: { text: string }) {
+	const p = usePalette();
+	return (
+		<>
+			{splitFileRefs(text).map((part, i) =>
+				part.type === "text" ? (
+					part.text
+				) : (
+					// biome-ignore lint/suspicious/noArrayIndexKey: positional parts of one message.
+					<Text key={i} style={[styles.fileRef, { backgroundColor: p.accentSoft, color: p.accentText }]}>
+						{fileRefLabel(part.path)}
+					</Text>
+				),
+			)}
+		</>
+	);
+}
+
 const TranscriptRow = memo(function TranscriptRow({ item }: { item: TranscriptItem }) {
 	const p = usePalette();
 	switch (item.kind) {
@@ -303,7 +358,7 @@ const TranscriptRow = memo(function TranscriptRow({ item }: { item: TranscriptIt
 					))}
 					{item.text ? (
 						<Text selectable style={[styles.userText, { color: p.text }]}>
-							{item.text}
+							<UserText text={item.text} />
 						</Text>
 					) : null}
 				</View>
@@ -383,6 +438,7 @@ const styles = StyleSheet.create({
 		gap: 6,
 	},
 	userText: { fontSize: 15.5, lineHeight: 22 },
+	fileRef: { fontFamily: MONO, fontSize: 13.5 },
 	userImage: { width: 160, height: 120, borderRadius: 12 },
 	assistant: { gap: 10 },
 	tool: { borderWidth: StyleSheet.hairlineWidth, borderRadius: RADIUS.md + 2, overflow: "hidden" },
@@ -402,11 +458,13 @@ const styles = StyleSheet.create({
 	subagentText: { fontSize: 13 },
 	subagentDetail: { fontSize: 11, fontFamily: MONO },
 	output: { borderRadius: 10, padding: 10, maxHeight: 280 },
+	toolImage: { width: "100%", maxHeight: 360, borderRadius: 10 },
 	bashOutput: { marginHorizontal: 8, marginBottom: 8 },
 	mono: { fontFamily: MONO, fontSize: 12, lineHeight: 17 },
 	thinking: { alignSelf: "flex-start", maxWidth: "100%", borderRadius: 14, paddingHorizontal: 12, paddingVertical: 8 },
 	thinkingHead: { flexDirection: "row", alignItems: "center", gap: 6 },
 	thinkingLabel: { fontSize: 13, fontWeight: "600" },
+	thinkingHeadline: { flexShrink: 1, fontSize: 13 },
 	thinkingText: { fontSize: 13, lineHeight: 19, marginTop: 6 },
 	notice: { textAlign: "center", fontSize: 12 },
 	divider: { flexDirection: "row", alignItems: "center", gap: 6 },

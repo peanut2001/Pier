@@ -18,7 +18,9 @@ import {
 	type MethodResult,
 	type ModelInfo,
 	type PairingRequest,
+	parseContextLimit,
 	type RemoteAccessStatus,
+	type SessionContextInfo,
 	type SessionRunState,
 	type SessionSnapshot,
 	type SessionSummary,
@@ -28,6 +30,7 @@ import {
 	type UiRequest,
 	type UiResponse,
 	type WorkspaceInfo,
+	withoutThinkingTags,
 } from "@pier/protocol";
 import { parseNewArgs, requireAvailable, resolveRuntime, runtimeName } from "./cli-agents.ts";
 import { CLI_COMMANDS, candidateValue, completeCliLine, matchModel, oneLine } from "./cli-complete.ts";
@@ -57,6 +60,7 @@ import {
 	spinnerFrame,
 	suggestionChoice,
 	suggestionRows,
+	TaggedTextStream,
 	toolHeader,
 	toolResult,
 	toolResultText,
@@ -67,7 +71,7 @@ import { c, detectColorLevel, sanitize, setColorLevel } from "./cli-style.ts";
 import { PierClient } from "./client.ts";
 import { parseSshPairRequest, runSshPair } from "./ssh-pair.ts";
 
-export const PIER_CLI_VERSION = "0.2.65";
+export const PIER_CLI_VERSION = "0.3.18";
 
 const HELP_SECTIONS: HelpSection[] = [
 	{
@@ -80,6 +84,7 @@ const HELP_SECTIONS: HelpSection[] = [
 			["/rename <name>", "rename the attached session"],
 			["/fork [n]", "fork before message n (no argument: pick it with ↑/↓)"],
 			["/compact [instructions]", "compact the context"],
+			["/context [tokens|off] [default]", "show or set the context limit (e.g. 200k; default: also for new sessions)"],
 		],
 	},
 	{
@@ -322,9 +327,12 @@ class Cli {
 	private queued = 0;
 	private model: ModelInfo | undefined;
 	private thinkingLevel: string | undefined;
+	/** What the context is measured against (see `contextBudget`). */
 	private contextWindow: number | undefined;
 	private contextUsed: number | undefined;
 	private readonly stream: MessageStream;
+	/** The text part being streamed, which may carry thinking in `<thinking>` tags. */
+	private readonly tagged = new TaggedTextStream();
 	private readonly tools = new Map<string, RunningTool>();
 	/** Last status shown for each subagent (1.54), to report starts and ends once. */
 	private readonly subagentStatus = new Map<string, SubagentInfo["status"]>();
@@ -461,6 +469,13 @@ class Cli {
 			if (percent !== undefined) right.push(`${percent}% context`);
 		} else right.push(this.workspace ? "/new or /open to start" : "/ws add <path> to start");
 		return rule(this.width, left, c.gray(right.join(" · ")));
+	}
+
+	/** What the context is measured against: the session's limit (1.64), else the model's window. */
+	private contextBudget(info: SessionContextInfo | undefined): number | undefined {
+		const window = info?.contextWindow ?? this.model?.contextWindow;
+		const limit = info?.contextLimit;
+		return limit !== undefined && window ? Math.min(limit, window) : (limit ?? window);
 	}
 
 	private contextPercent(): number | undefined {
@@ -639,7 +654,8 @@ class Cli {
 		const hostParts = [
 			host?.hostName ?? "host",
 			host?.version ? `Pier ${host.version}` : "",
-			`pi ${host?.piVersion ?? "?"}`,
+			// "" since 1.61: pi is the user's own installation and this host has none (see /agents).
+			host?.piVersion === "" ? "no pi" : `pi ${host?.piVersion ?? "?"}`,
 		];
 		const pairs: Array<[string, string]> = [
 			[
@@ -786,6 +802,7 @@ class Cli {
 	}
 
 	private resetRun(): void {
+		this.tagged.end();
 		this.stream.finish();
 		this.tools.clear();
 		this.streaming = false;
@@ -838,7 +855,7 @@ class Cli {
 				break;
 			case "message_start": {
 				const message = event.message as TranscriptMessage | undefined;
-				if (message?.role === "assistant") this.emit(this.stream.finish());
+				if (message?.role === "assistant") this.emit([...this.endText(), ...this.stream.finish()]);
 				else if (message?.role === "user") {
 					// Prompts typed here are on screen already; show those sent from other devices.
 					const text = textOf(message.content).trim();
@@ -850,14 +867,19 @@ class Cli {
 			}
 			case "message_update": {
 				const inner = event.assistantMessageEvent as { type: string; delta?: string };
-				if (inner.type === "text_delta" && inner.delta) this.emit(this.stream.push("text", inner.delta));
-				else if (inner.type === "thinking_delta" && inner.delta) this.emit(this.stream.push("thinking", inner.delta));
+				if (inner.type === "text_delta") {
+					if (inner.delta) this.emit(this.pushText(inner.delta));
+					break;
+				}
+				// Any other part (or the end of this one) ends the text part.
+				this.emit(this.endText());
+				if (inner.type === "thinking_delta" && inner.delta) this.emit(this.stream.push("thinking", inner.delta));
 				break;
 			}
 			case "message_end": {
 				const message = event.message as TranscriptMessage | undefined;
 				if (message?.role !== "assistant") break;
-				const rows = this.stream.finish();
+				const rows = [...this.endText(), ...this.stream.finish()];
 				const used = contextTokens(message.usage);
 				if (used) this.contextUsed = used;
 				this.emit(rows);
@@ -968,7 +990,8 @@ class Cli {
 				if (model) this.model = model;
 				this.thinkingLevel = String(event.thinkingLevel);
 				const info = event.contextInfo as SessionSnapshot["contextInfo"];
-				this.contextWindow = info?.contextWindow ?? this.model?.contextWindow;
+				this.contextWindow = this.contextBudget(info);
+				if (info?.contextTokens) this.contextUsed = info.contextTokens;
 				this.emit([]);
 				break;
 			}
@@ -979,6 +1002,9 @@ class Cli {
 			case "session_info_changed":
 				if (typeof event.name === "string" && this.session) this.session = { ...this.session, name: event.name };
 				this.emit([]);
+				break;
+			case "session.suggestion":
+				if (typeof event.text === "string" && event.text) this.notice("info", `Suggested next prompt: ${event.text}`);
 				break;
 			case "session.replaced": {
 				const next = event.session as SessionSummary;
@@ -1004,7 +1030,7 @@ class Cli {
 		this.agent = runtimeName(snapshot.session.runtime, this.runtimes);
 		this.model = snapshot.model;
 		this.thinkingLevel = snapshot.thinkingLevel;
-		this.contextWindow = snapshot.contextInfo?.contextWindow ?? snapshot.model?.contextWindow;
+		this.contextWindow = this.contextBudget(snapshot.contextInfo);
 		this.pendingUi.clear();
 		this.subagentStatus.clear();
 		for (const subagent of snapshot.subagents ?? []) this.subagentStatus.set(subagent.id, subagent.status);
@@ -1018,6 +1044,8 @@ class Cli {
 				break;
 			}
 		}
+		// Codex reports the context size apart from replies (1.58), also for a reopened session.
+		if (snapshot.contextInfo?.contextTokens) this.contextUsed = snapshot.contextInfo.contextTokens;
 		// Tool calls still running stay in the live area rather than the history.
 		const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
 		for (const id of snapshot.pendingToolCalls) {
@@ -1032,10 +1060,21 @@ class Cli {
 		const live = snapshot.streamingMessage as TranscriptMessage | undefined;
 		if (live?.role === "assistant")
 			for (const part of partsOf(live.content)) {
-				if (part.type === "text" && part.text) this.emit(this.stream.push("text", part.text));
-				else if (part.type === "thinking" && part.thinking) this.emit(this.stream.push("thinking", part.thinking));
+				if (part.type === "text" && part.text) this.emit([...this.endText(), ...this.pushText(part.text)]);
+				else if (part.type === "thinking" && part.thinking)
+					this.emit([...this.endText(), ...this.stream.push("thinking", part.thinking)]);
 			}
 		for (const request of snapshot.pendingUi) this.showUiRequest(request);
+	}
+
+	/** Stream a text delta; thinking the model writes as `<thinking>` text streams as thinking. */
+	private pushText(delta: string): string[] {
+		return this.tagged.push(delta).flatMap((chunk) => this.stream.push(chunk.kind, chunk.text));
+	}
+
+	/** End the text part being streamed, passing on what it held back. */
+	private endText(): string[] {
+		return this.tagged.end().flatMap((chunk) => this.stream.push(chunk.kind, chunk.text));
 	}
 
 	/** The last messages of a transcript: prompts, replies and tool calls with their results. */
@@ -1064,7 +1103,9 @@ class Cli {
 			if (message.role === "user") rows.push(...userMessage(textOf(message.content), width, { maxRows: 6 }));
 			if (message.role !== "assistant") continue;
 			for (const part of partsOf(message.content)) {
-				if (part.type === "text" && part.text?.trim()) rows.push(...this.markdownRows(part.text, 20));
+				// Thinking is left out of the history, also when the model wrote it as `<thinking>` text.
+				const text = part.type === "text" ? withoutThinkingTags(part.text ?? "") : "";
+				if (text.trim()) rows.push(...this.markdownRows(text, 20));
 				if (part.type !== "toolCall" || (part.id && this.tools.has(part.id))) continue;
 				const result = part.id ? results.get(part.id) : undefined;
 				const name = part.name ?? "tool";
@@ -1244,6 +1285,52 @@ class Cli {
 	 * `/models <agent>`: the models of any agent, `●` marking its default for new sessions in this
 	 * workspace. Not numbered and not remembered, since `/model <n>` switches the attached session.
 	 */
+	/** `/context [tokens|off] [default]`: show or set the attached session's context limit (1.64). */
+	private async contextLimitCommand(arg: string): Promise<void> {
+		const sessionId = this.requireSession();
+		const words = arg.split(/\s+/).filter(Boolean);
+		const asDefault = words.at(-1)?.toLowerCase() === "default";
+		if (asDefault) words.pop();
+		const value = words.join(" ");
+		const tokens = (n: number) => `${n.toLocaleString("en-US")} tokens`;
+		if (!value) {
+			const snapshot = await this.client.request("session.snapshot", { sessionId });
+			const info = snapshot.contextInfo;
+			const window = info?.contextWindow ?? snapshot.model?.contextWindow;
+			const limit = info?.contextLimit;
+			const support = snapshot.capabilities?.contextLimit;
+			this.say([
+				span("Context limit: ", c.gray),
+				span(limit !== undefined ? tokens(limit) : "follows the model", c.bold),
+				span(window ? ` (model window ${tokens(window)})` : "", c.gray),
+			]);
+			if (!support) this.say("This agent (or an older host) cannot limit the context.", c.gray);
+			else
+				this.say(
+					`Set it with /context <tokens> (at least ${tokens(support.min)}), /context off to follow the model.`,
+					c.gray,
+				);
+			return;
+		}
+		const off = ["off", "none", "model", "auto"].includes(value.toLowerCase());
+		const limit = off ? null : parseContextLimit(value);
+		if (limit === undefined) throw new Error("Usage: /context [tokens|off] [default], e.g. /context 200k");
+		const result = await this.client.request("contextLimit.set", {
+			sessionId,
+			limit,
+			...(asDefault ? { asDefault } : {}),
+		});
+		this.contextWindow = this.contextBudget(result.contextInfo);
+		this.say([
+			span("Context limit: ", c.gray),
+			span(
+				result.contextInfo.contextLimit !== undefined ? tokens(result.contextInfo.contextLimit) : "follows the model",
+				c.bold,
+			),
+			span(asDefault ? `, also for new ${this.agent} sessions` : "", c.gray),
+		]);
+	}
+
 	private async listAgentModels(ref: string): Promise<void> {
 		const runtime = requireAvailable(resolveRuntime(await this.fetchRuntimes(), ref));
 		const { models, current } = await this.client.request("model.list", {
@@ -1622,12 +1709,15 @@ class Cli {
 				const s = snapshot.session;
 				this.model = snapshot.model;
 				this.thinkingLevel = snapshot.thinkingLevel;
-				this.contextWindow = snapshot.contextInfo?.contextWindow ?? snapshot.model?.contextWindow;
+				this.contextWindow = this.contextBudget(snapshot.contextInfo);
+				if (snapshot.contextInfo?.contextTokens) this.contextUsed = snapshot.contextInfo.contextTokens;
 				const percent = this.contextPercent();
+				const limit = snapshot.contextInfo?.contextLimit;
 				const context =
-					percent === undefined
+					(percent === undefined
 						? "unknown"
-						: `${this.contextUsed?.toLocaleString("en-US")} / ${this.contextWindow?.toLocaleString("en-US")} tokens (${percent}%)`;
+						: `${this.contextUsed?.toLocaleString("en-US")} / ${this.contextWindow?.toLocaleString("en-US")} tokens (${percent}%)`) +
+					(limit !== undefined ? c.gray(` · limit ${limit.toLocaleString("en-US")}`) : "");
 				const pending = snapshot.pendingUi.length;
 				this.emit(
 					keyValues(
@@ -1703,6 +1793,9 @@ class Cli {
 				this.say(`Compacted from ${result.tokensBefore.toLocaleString("en-US")} tokens`, c.gray);
 				break;
 			}
+			case "context":
+				await this.contextLimitCommand(arg);
+				break;
 			case "models":
 				if (arg) await this.listAgentModels(arg);
 				else await this.chooseModel(true);

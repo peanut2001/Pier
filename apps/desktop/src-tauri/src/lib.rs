@@ -1,5 +1,6 @@
 mod appimage_env;
 mod autostart;
+mod clipboard;
 mod host;
 mod html_preview;
 #[cfg(target_os = "linux")]
@@ -68,6 +69,7 @@ pub fn run() {
             html_preview::response(&request)
         })
         .on_permission_request(speech::permission)
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -80,6 +82,7 @@ pub fn run() {
             system_speech::system_speech_cancel,
             autostart::autostart_status,
             autostart::autostart_set_enabled,
+            clipboard::clipboard_write_image,
             host::host_status,
             host::host_logs,
             host::host_restart,

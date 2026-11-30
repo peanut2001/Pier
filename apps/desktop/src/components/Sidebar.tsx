@@ -1,13 +1,20 @@
 import { agentRuntimeLabel } from "@pier/chat-state";
 import type { ApprovalPolicy, PeerInfo, SessionSummary, WorkspaceInfo } from "@pier/protocol";
 import { DEFAULT_AGENT_RUNTIME } from "@pier/protocol";
-import { type DragEvent, useEffect, useRef, useState } from "react";
+import { type DragEvent, useEffect, useMemo, useRef, useState } from "react";
+import { sessionActivity } from "../lib/agent-activity.ts";
 import { POLICY_DESCRIPTION, POLICY_LABEL, relativeTime, sessionTitle } from "../lib/format.ts";
-import { SESSION_PAGE, SESSION_PREVIEW, sessionWindow } from "../lib/session-list.ts";
+import {
+	SESSION_PAGE,
+	SESSION_PREVIEW,
+	sessionListTime,
+	sessionWindow,
+	sortSessions,
+	sortWorkspacesByActivity,
+} from "../lib/session-list.ts";
 import {
 	type ComputerInfo,
 	LOCAL_NODE,
-	type PierStore,
 	useAppState,
 	useCanArchiveSessions,
 	useCanManageWorkspace,
@@ -186,18 +193,6 @@ function SessionBadge({ session }: { session: SessionSummary }) {
 	return null;
 }
 
-function isRunning(state: SessionSummary["state"]): boolean {
-	return state === "streaming" || state === "retrying" || state === "compacting";
-}
-
-function sessionActivity(store: PierStore, session: SessionSummary) {
-	const live = store.liveChat(session.id)?.chat;
-	const state = live?.loaded ? live.runState : session.state;
-	const pending = live?.loaded ? live.pendingUi.length : (session.pendingUi ?? 0);
-	const running = isRunning(state);
-	return { running, pending, active: running || pending > 0 };
-}
-
 interface RunningAgent {
 	session: SessionSummary;
 	workspace: WorkspaceInfo;
@@ -311,6 +306,8 @@ function SessionItem({
 	const running = sessionActivity(store, session).active;
 	const archived = !!session.archived;
 	const runtime = session.runtime ?? DEFAULT_AGENT_RUNTIME;
+	const byActivity = useAppState((s) => s.sortSessionsByActivity);
+	const time = Date.parse(sessionListTime(session, byActivity));
 	return (
 		<div className={`session-item${confirm ? " confirming" : ""}${archived ? " archived" : ""}`}>
 			<button
@@ -318,20 +315,26 @@ function SessionItem({
 				className={`session-row${selected ? " selected" : ""}`}
 				onClick={() => store.selectSession(session)}
 			>
-				{/* Only an agent other than the default one is marked: on every row the mark would say nothing. */}
-				{runtime === DEFAULT_AGENT_RUNTIME ? null : (
-					<span
-						className="session-row-agent"
-						role="img"
-						aria-label={agentRuntimeLabel(runtime)}
-						title={agentRuntimeLabel(runtime)}
-					>
-						<AgentIcon runtime={runtime} size={13} />
-					</span>
-				)}
+				<span
+					className={`session-row-agent${running ? " live" : ""}`}
+					role="img"
+					aria-label={agentRuntimeLabel(runtime)}
+					title={agentRuntimeLabel(runtime)}
+				>
+					<AgentIcon runtime={runtime} size={13} />
+				</span>
 				<span className="session-row-title">{sessionTitle(session)}</span>
 				<SessionBadge session={session} />
-				<span className="session-row-time">{relativeTime(session.modifiedAt)}</span>
+				<span
+					className="session-row-time"
+					title={
+						Number.isFinite(time)
+							? `${byActivity ? "最近活动" : "创建于"} ${new Date(time).toLocaleString()}`
+							: undefined
+					}
+				>
+					{relativeTime(time)}
+				</span>
 			</button>
 			<span className="session-actions">
 				{canArchive && !confirm ? (
@@ -415,6 +418,8 @@ function WorkspaceGroup({
 	const nodeName = store.nodeName(node);
 	const expanded = useAppState((s) => !!s.expanded[workspace.id]);
 	const sessions = useAppState((s) => s.sessions[workspace.id]);
+	const byActivity = useAppState((s) => s.sortSessionsByActivity);
+	const sorted = useMemo(() => sessions && sortSessions(sessions, byActivity), [sessions, byActivity]);
 	useAppState((s) => s.chatsVersion);
 	const runningCount = online ? (sessions?.filter((session) => sessionActivity(store, session).active).length ?? 0) : 0;
 	const selectedSessionId = useAppState((s) => s.selectedSessionId);
@@ -426,10 +431,10 @@ function WorkspaceGroup({
 	const [showArchived, setShowArchived] = useState(false);
 	const [cleanup, setCleanup] = useState(false);
 	const selected = selectedWorkspaceId === workspace.id && !selectedSessionId && !newChat;
-	const current = sessions?.filter((s) => !s.archived);
+	const current = sorted?.filter((s) => !s.archived);
 	const selectedIndex = current?.findIndex((s) => s.id === selectedSessionId) ?? -1;
 	const list = sessionWindow(current?.length ?? 0, limit, selectedIndex);
-	const archived = sessions?.filter((s) => s.archived) ?? [];
+	const archived = sorted?.filter((s) => s.archived) ?? [];
 	const archivedList = sessionWindow(archived.length, archivedLimit, -1);
 	// An archived session that is open keeps the archive expanded, so it stays visible.
 	const archivedOpen = showArchived || archived.some((s) => s.id === selectedSessionId);
@@ -455,13 +460,16 @@ function WorkspaceGroup({
 				<button
 					type="button"
 					className="workspace-name"
-					title={`${local ? workspace.path : `${nodeName}：${workspace.path}`}\n拖动调整顺序 · Alt+↑/↓`}
-					draggable
+					title={`${local ? workspace.path : `${nodeName}：${workspace.path}`}\n${
+						byActivity ? "按最近活动排序（设置 → 常规 → 侧边栏排序）" : "拖动调整顺序 · Alt+↑/↓"
+					}`}
+					// Sorted by activity, the order is not the user's to change (theirs comes back when it is off).
+					draggable={!byActivity}
 					onDragStart={(event) => drag.start(event, workspace.id)}
 					onDragEnd={drag.end}
-					aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+					aria-keyshortcuts={byActivity ? undefined : "Alt+ArrowUp Alt+ArrowDown"}
 					onKeyDown={(event) => {
-						if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+						if (byActivity || !event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
 						event.preventDefault();
 						const workspaces = store.getState().workspaces;
 						const up = event.key === "ArrowUp";
@@ -686,6 +694,12 @@ export function Sidebar({ open = true }: { open?: boolean }) {
 		}
 	}, [draggingWorkspace, workspaces]);
 	const settingsWorkspace = workspaces.find((w) => w.id === settingsFor);
+	// Sorted by activity, workspaces follow their sessions (read only then, as they change often).
+	const activitySessions = useAppState((s) => (s.sortSessionsByActivity ? s.sessions : undefined));
+	const listed = useMemo(
+		() => (activitySessions ? sortWorkspacesByActivity(workspaces, activitySessions) : workspaces),
+		[workspaces, activitySessions],
+	);
 	// Collapsing the sidebar dismisses its workspace-settings dialog instead of hiding it.
 	useEffect(() => {
 		if (!open) {
@@ -736,7 +750,7 @@ export function Sidebar({ open = true }: { open?: boolean }) {
 					if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTarget(undefined);
 				}}
 			>
-				{workspaces.map((workspace) => (
+				{listed.map((workspace) => (
 					<WorkspaceGroup
 						key={workspace.id}
 						workspace={workspace}

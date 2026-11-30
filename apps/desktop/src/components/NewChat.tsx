@@ -5,7 +5,7 @@ import { draftToPrompt } from "../lib/composer-text.ts";
 import { type Draft, LOCAL_NODE, NEW_CHAT_DRAFT, useAppState, useComputers, useStore } from "../lib/store.tsx";
 import { useVoiceInput } from "../lib/use-voice-input.ts";
 import { AgentIcon } from "./AgentIcons.tsx";
-import { readImages, useComposerInsert } from "./Composer.tsx";
+import { DraftAttachments, readImages, useComposerInsert } from "./Composer.tsx";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput.tsx";
 import { useNodeStatus } from "./HostPanels.tsx";
 import {
@@ -20,7 +20,6 @@ import {
 	IconMonitor,
 	IconSearch,
 	IconWrench,
-	IconX,
 	PierWordmark,
 } from "./Icons.tsx";
 import { NewChatModelPicker } from "./ModelPicker.tsx";
@@ -180,12 +179,17 @@ function AgentPicker({
 	const ref = useOutsideClick(open, () => setOpen(false));
 
 	const current = runtimes.find((r) => r.id === runtime);
-	// A runtime that went away (CLI uninstalled, older host) falls back to pi.
+	const pi = runtimes.find((r) => r.id === "pi");
+	// A runtime that went away (CLI uninstalled, older host) falls back to pi, or to another agent
+	// when pi is not installed either.
 	useEffect(() => {
-		if (runtime !== "pi" && runtimes.length && !current?.available) store.setNewChatRuntime(workspace.id, "pi");
-	}, [runtime, runtimes, current, store, workspace.id]);
+		if (!runtimes.length || current?.available) return;
+		const fallback = pi?.available ? "pi" : runtimes.find((r) => r.available)?.id;
+		if (fallback && fallback !== runtime) store.setNewChatRuntime(workspace.id, fallback);
+	}, [runtime, runtimes, current, pi, store, workspace.id]);
 
-	if (!runtimes.some((r) => r.id !== "pi" && r.available)) return null;
+	// Only pi: nothing to choose. Without pi the chip stays, to offer installing it.
+	if (pi?.available !== false && !runtimes.some((r) => r.id !== "pi" && r.available)) return null;
 	return (
 		<div className="dropdown" ref={ref}>
 			<button
@@ -209,12 +213,15 @@ function AgentPicker({
 								type="button"
 								key={r.id}
 								className={`dropdown-item${selected ? " selected" : ""}`}
-								disabled={!r.available && r.id !== "claude-code" && r.id !== "codex"}
+								disabled={!r.available && !installable(r.id)}
 								title={r.available ? (r.executable ?? r.name) : r.reason}
 								onClick={() => {
 									setOpen(false);
-									if (!r.available && (r.id === "claude-code" || r.id === "codex")) {
-										store.openSettings(r.id === "codex" ? "codex" : "claude", node);
+									if (!r.available && installable(r.id)) {
+										store.openSettings(
+											r.id === "codex" ? "codex" : r.id === "pi" ? "pi" : r.id === "opencode" ? "opencode" : "claude",
+											node,
+										);
 										return;
 									}
 									store.setNewChatRuntime(workspace.id, r.id);
@@ -225,9 +232,7 @@ function AgentPicker({
 										<AgentIcon runtime={r.id} size={14} />
 										{r.name}
 										{r.version ? <span className="mini-tag">{r.version}</span> : null}
-										{!r.available && (r.id === "claude-code" || r.id === "codex") ? (
-											<span className="mini-tag">安装</span>
-										) : null}
+										{!r.available && installable(r.id) ? <span className="mini-tag">安装</span> : null}
 									</span>
 									<span className="muted">{r.available ? agentDescription(r.id) : (r.reason ?? "不可用")}</span>
 								</span>
@@ -241,14 +246,23 @@ function AgentPicker({
 	);
 }
 
+/** Agents Pier can install from the settings page (OpenCode since Host 1.65; older Hosts explain how). */
+function installable(id: string): boolean {
+	return id === "claude-code" || id === "codex" || id === "pi" || id === "opencode";
+}
+
 function agentDescription(id: string): string {
 	switch (id) {
 		case "pi":
-			return "Pier 内置的 pi，使用在 Pier 中配置的模型与扩展";
+			return "这台电脑上安装的 pi，使用在 Pier 中配置的模型与扩展";
 		case "claude-code":
 			return "这台电脑上安装的 Claude Code，使用它自己的登录与配置";
 		case "codex":
 			return "这台电脑上安装的 Codex，使用它自己的登录与配置";
+		case "opencode":
+			return "这台电脑上安装的 OpenCode，使用它自己的模型与配置";
+		case "hermes":
+			return "这台电脑上安装的 Hermes Agent，使用它自己的模型、记忆与配置";
 		default:
 			return "";
 	}
@@ -284,12 +298,12 @@ export function NewChatView({ workspaceId }: { workspaceId?: string }) {
 		store.saveDraft(NEW_CHAT_DRAFT, draft);
 	}, [store, draft]);
 
-	useComposerInsert(NEW_CHAT_DRAFT, input);
+	useComposerInsert(NEW_CHAT_DRAFT, input, setDraft);
 
 	const prompt = draftToPrompt(draft.text);
 	const runtimes = useNewChatRuntimes(workspaceId);
 	const menu = useNewChatSlashMenu(workspaceId, prompt, runtimes);
-	const hasContent = prompt.trim().length > 0 || draft.images.length > 0;
+	const hasContent = prompt.trim().length > 0 || draft.images.length > 0 || (draft.contexts?.length ?? 0) > 0;
 	const canSend = !voice.busy && online && !!workspace && !sending && hasContent;
 
 	async function send(override?: string) {
@@ -372,23 +386,7 @@ export function NewChatView({ workspaceId }: { workspaceId?: string }) {
 							void addFiles(e.dataTransfer.files);
 						}}
 					>
-						{draft.images.length ? (
-							<div className="composer-images">
-								{draft.images.map((image, i) => (
-									// biome-ignore lint/suspicious/noArrayIndexKey: positional attachments.
-									<div key={i} className="composer-image">
-										<img src={`data:${image.mimeType};base64,${image.data}`} alt={image.name} />
-										<button
-											type="button"
-											title="移除"
-											onClick={() => setDraft((d) => ({ ...d, images: d.images.filter((_, j) => j !== i) }))}
-										>
-											<IconX size={11} />
-										</button>
-									</div>
-								))}
-							</div>
-						) : null}
+						<DraftAttachments draft={draft} setDraft={setDraft} />
 						<SlashMenu menu={menu} onPick={(entry) => pick(entry)} />
 						<ComposerInput
 							ref={input}

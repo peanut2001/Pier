@@ -1,8 +1,10 @@
 import type { ApprovalPolicy, WorkspaceInfo } from "@pier/protocol";
 import { type ComponentType, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { POLICY_DESCRIPTION, POLICY_LABEL } from "../lib/format.ts";
-import { pageDescribesHost, pageFollowsHost, pageIsLocalOnly } from "../lib/settings-target.ts";
+import { pageDescribesHost, pageFollowsHost, pageIsReadOnly } from "../lib/settings-target.ts";
 import {
+	type FilePreviewMode,
+	hostSpeaks,
 	LOCAL_NODE,
 	type SettingsSection,
 	useAppState,
@@ -13,8 +15,8 @@ import {
 } from "../lib/store.tsx";
 import { setThemePreference, type ThemePreference, useThemePreference } from "../lib/theme.ts";
 import { AccountSettings } from "./AccountPanel.tsx";
-import { ClaudeSettings, CodexSettings } from "./AgentConfigPanel.tsx";
-import { IconClaudeCode, IconCodex, IconPi } from "./AgentIcons.tsx";
+import { ClaudeSettings, CodexSettings, OpenCodeSettings } from "./AgentConfigPanel.tsx";
+import { IconClaudeCode, IconCodex, IconOpenCode, IconPi } from "./AgentIcons.tsx";
 import { ExtensionsSettings } from "./ExtensionsPanel.tsx";
 import { HostBanner, LogsSettings, useHostStatus } from "./HostPanels.tsx";
 import {
@@ -33,7 +35,7 @@ import {
 	IconRefresh,
 	IconSearch,
 	IconSettings,
-	IconSmartphone,
+	IconSliders,
 	IconSparkles,
 	IconUser,
 	IconX,
@@ -41,7 +43,6 @@ import {
 import { CopyButton } from "./Markdown.tsx";
 import { ModelsSettings } from "./ModelsPanel.tsx";
 import { PiSettings } from "./PiSettingsPanel.tsx";
-import { RemoteSettings } from "./RemotePanel.tsx";
 import { ResourcesSettings } from "./ResourcesPanel.tsx";
 import { Select } from "./Select.tsx";
 import { useOutsideClick } from "./SessionControls.tsx";
@@ -60,9 +61,49 @@ interface SectionDef {
 	keywords: string;
 	/** Needs a live connection to the host. */
 	online?: boolean;
-	/** Pages shown as tabs under this navigation entry (the entry's own id is the first tab). */
+	/**
+	 * Pages shown as tabs under this navigation entry, or as secondary tabs under this tab (the
+	 * entry's own id is the first tab).
+	 */
 	tabs?: SectionDef[];
 }
+
+/** The pages a navigation entry or tab stands for: itself, or the pages of its tabs. */
+function pagesOf(item: SectionDef): SectionDef[] {
+	return item.tabs ? item.tabs.flatMap(pagesOf) : [item];
+}
+
+/**
+ * pi's own pages under its “Agent 配置” tab: its settings.json, its model providers and default
+ * model (models.json and auth.json, which only pi reads), and its extension packages, which only pi
+ * loads (Skills and MCP shared by every agent stay on their own page).
+ */
+const PI_PAGES: SectionDef[] = [
+	{
+		id: "pi",
+		label: "设置",
+		icon: IconSliders,
+		keywords:
+			"pi 配置 安装 更新 版本 install update settings settings.json 配置文件 思考 压缩 重试 超时 代理 proxy shell 工具 tools 传输 缓存 主题 终端 json 编辑",
+		online: true,
+	},
+	{
+		id: "models",
+		label: "模型与服务商",
+		icon: IconSparkles,
+		keywords:
+			"pi 模型 服务商 provider models.json auth.json api key 密钥 登录 默认模型 自定义接口 中转 base url ollama lm studio vllm 云链",
+		online: true,
+	},
+	{
+		id: "extensions",
+		label: "扩展",
+		icon: IconPuzzle,
+		keywords:
+			"pi 扩展 插件 extension package 扩展包 扩展市场 npm git 安装 卸载 更新 启用 停用 技能 skill 提示词 prompt 主题",
+		online: true,
+	},
+];
 
 /**
  * Agents whose own configuration files the “Agent 配置” page edits, one tab each. A new agent
@@ -73,9 +114,9 @@ const AGENT_PAGES: SectionDef[] = [
 		id: "pi",
 		label: "pi",
 		icon: IconPi,
-		keywords:
-			"pi 配置 settings settings.json 配置文件 思考 压缩 重试 超时 代理 proxy shell 工具 tools 传输 缓存 主题 终端 json 编辑",
+		keywords: "pi",
 		online: true,
+		tabs: PI_PAGES,
 	},
 	{
 		id: "claude",
@@ -91,6 +132,14 @@ const AGENT_PAGES: SectionDef[] = [
 		icon: IconCodex,
 		keywords:
 			"codex 配置 openai config.toml toml 配置文件 服务商 model_providers 中转 base url api key 模型 思考 reasoning 审批 沙箱 sandbox 网页搜索 mcp profile 编辑",
+		online: true,
+	},
+	{
+		id: "opencode",
+		label: "OpenCode",
+		icon: IconOpenCode,
+		keywords:
+			"opencode 配置 opencode.json opencode.jsonc json 配置文件 服务商 provider 中转 base url api key 模型 small_model agent 权限 permission 指令 instructions mcp 登录 安装 编辑",
 		online: true,
 	},
 ];
@@ -116,27 +165,13 @@ const GROUPS: Array<{ title: string; items: SectionDef[] }> = [
 				label: "常规",
 				icon: IconSettings,
 				keywords:
-					"host 状态 连接 版本 配置目录 重启 退出 开机 自启 登录 启动 托盘 autostart pi 外观 主题 风格 深色 暗黑 浅色 dark light",
-			},
-			{
-				id: "models",
-				label: "模型与服务商",
-				icon: IconSparkles,
-				keywords: "模型 服务商 provider api key 登录 默认模型 自定义接口 中转 ollama",
-				online: true,
+					"host 状态 连接 版本 配置目录 重启 退出 开机 自启 登录 启动 托盘 autostart pi 外观 主题 风格 深色 暗黑 浅色 dark light 文件预览 预览 弹窗 全屏 右侧面板 标签页 会话列表 会话 工作区 侧边栏 排序 自动排序 最近活动 置顶 最前 创建时间 建议 提示词 预测 下一条 tab 补全 suggestion",
 			},
 			{
 				id: "workspaces",
 				label: "工作区",
 				icon: IconFolder,
 				keywords: "工作区 目录 审批 策略 权限 逐项审批 智能 自动放行 移除",
-				online: true,
-			},
-			{
-				id: "extensions",
-				label: "扩展",
-				icon: IconPuzzle,
-				keywords: "扩展 插件 extension package 扩展包 npm git 安装 卸载 更新 启用 停用 技能 skill 提示词 prompt 主题",
 				online: true,
 			},
 			{
@@ -157,18 +192,6 @@ const GROUPS: Array<{ title: string; items: SectionDef[] }> = [
 		],
 	},
 	{
-		title: "连接",
-		items: [
-			{
-				id: "remote",
-				label: "设备与远程",
-				icon: IconSmartphone,
-				keywords: "手机 电脑 其他电脑 节点 互联 切换 远程 配对 二维码 链接 设备 局域网 端口 指纹",
-				online: true,
-			},
-		],
-	},
-	{
 		title: "系统",
 		items: [
 			{ id: "logs", label: "日志", icon: IconLogs, keywords: "日志 log host 排查" },
@@ -180,27 +203,46 @@ const GROUPS: Array<{ title: string; items: SectionDef[] }> = [
 /** Navigation entries, each standing for itself or for the pages of its tabs. */
 const NAV_ITEMS = GROUPS.flatMap((group) => group.items);
 /** Every page, tabs included. */
-const SECTIONS = NAV_ITEMS.flatMap((item) => item.tabs ?? [item]);
+const SECTIONS = NAV_ITEMS.flatMap(pagesOf);
 
 /** The navigation entry a page belongs to. */
 function navItemOf(page: SettingsSection): SectionDef | undefined {
-	return NAV_ITEMS.find((item) => item.id === page || item.tabs?.some((tab) => tab.id === page));
+	return NAV_ITEMS.find((item) => pagesOf(item).some((p) => p.id === page));
+}
+
+/** The tab of a navigation entry (or the secondary tab of a tab) that a page belongs to. */
+function tabOf(item: SectionDef | undefined, page: SettingsSection): SectionDef | undefined {
+	return item?.tabs?.find((tab) => pagesOf(tab).some((p) => p.id === page));
 }
 
 function sectionMatches(item: SectionDef, q: string): boolean {
 	return !q || `${item.label} ${item.keywords}`.toLowerCase().includes(q);
 }
+
+/** Whether an entry, one of its tabs or one of their pages matches the search. */
+function itemMatches(item: SectionDef, q: string): boolean {
+	return sectionMatches(item, q) || (item.tabs?.some((tab) => itemMatches(tab, q)) ?? false);
+}
+
+/** The first page under an entry's tabs that matches the search, by itself or through its tab. */
+function matchingPage(item: SectionDef, q: string): SectionDef | undefined {
+	for (const tab of item.tabs ?? []) {
+		const page = sectionMatches(tab, q) ? pagesOf(tab)[0] : matchingPage(tab, q);
+		if (page) return page;
+	}
+	return undefined;
+}
 const PAGE_DESCRIPTIONS: Record<SettingsSection, string> = {
 	account: "管理云链API 账号、额度与令牌，连接你的 Agent。",
-	general: "让 Pier 更合你的习惯，调整外观、语音与启动方式。",
-	models: "连接模型服务，选择适合你的默认模型。",
+	general: "让 Pier 更合你的习惯，调整外观、文件预览、侧边栏排序、提示词建议、语音与启动方式。",
+	models: "为 pi 连接模型服务商，选择 pi 新会话的默认模型。",
 	workspaces: "管理项目目录，为每个工作区选择合适的工具审批策略。",
-	extensions: "发现与管理 pi 扩展，为工作流程添加更多能力。",
+	extensions: "发现与管理 pi 的扩展包，为 pi 的工作流程添加更多能力。",
 	resources: "统一管理 Agent 的技能与 MCP 服务器。",
-	pi: "调整 pi 的模型、工具与运行偏好。",
+	pi: "安装或更新 pi，调整它的模型、工具与运行偏好。",
 	claude: "管理 Claude Code 的模型、权限与运行偏好。",
 	codex: "管理 Codex 的服务商、审批与运行偏好。",
-	remote: "连接其他电脑与手机，随时继续你的工作。",
+	opencode: "管理 OpenCode 的模型、服务商与权限。",
 	logs: "查看 Host 的运行记录，定位连接与启动问题。",
 	about: "了解 Pier，获取最新版本与更新信息。",
 };
@@ -260,7 +302,7 @@ function RemoteGeneralSettings() {
 					)}
 				</SettingRow>
 				{versions.length ? (
-					<SettingRow title="版本" description="那台电脑上的 Pier、内置 pi 与协议版本。">
+					<SettingRow title="版本" description="那台电脑上的 Pier、pi 与协议版本。">
 						<span className="setting-value">{versions.join(" · ")}</span>
 					</SettingRow>
 				) : null}
@@ -344,11 +386,72 @@ function AppearanceSettings() {
 	);
 }
 
+const FILE_PREVIEW_OPTIONS: Array<{ value: FilePreviewMode; label: string }> = [
+	{ value: "panel", label: "右侧面板（默认）" },
+	{ value: "modal", label: "全屏弹窗" },
+];
+
+/** Where opened files show on this device, whichever computer the settings manage. */
+function FilePreviewSettings() {
+	const store = useStore();
+	const mode = useAppState((s) => s.filePreviewMode);
+	return (
+		<SettingsGroup title="文件预览" description="选择打开文件时的显示方式，仅对这台设备生效。">
+			<SettingsCard>
+				<SettingRow
+					title="显示方式"
+					description={
+						mode === "panel"
+							? "文件在右侧面板中打开，每个文件一个标签页，与「文件」「源代码管理」共用这一栏，可边看边聊；拖动面板左边缘调整宽度。"
+							: "文件在铺满整个窗口的弹窗中打开，多个文件同样以标签页切换；关闭弹窗后回到对话。"
+					}
+				>
+					<Select
+						className="setting-select compact"
+						ariaLabel="文件预览显示方式"
+						value={mode}
+						onChange={(value) => store.setFilePreviewMode(value)}
+						options={FILE_PREVIEW_OPTIONS}
+					/>
+				</SettingRow>
+			</SettingsCard>
+		</SettingsGroup>
+	);
+}
+
+function SidebarSortSettings() {
+	const store = useStore();
+	const byActivity = useAppState((s) => s.sortSessionsByActivity);
+	return (
+		<SettingsGroup title="侧边栏排序" description="选择侧边栏中工作区和会话的排列方式，仅对这台设备生效。">
+			<SettingsCard>
+				<SettingRow
+					title="按最近活动自动排序"
+					description={
+						byActivity
+							? "会话一开始运行就移到所在工作区列表的最前，所在工作区也移到最上面；会话旁显示最近活动的时间。此时不能拖动调整工作区顺序，关闭后恢复你拖好的顺序。"
+							: "默认关闭：工作区保持你拖动调整的顺序；会话按创建时间排列，新建的会话在最前，之后不会因为运行而改变位置；会话旁显示创建时间。"
+					}
+				>
+					<Switch
+						label="按最近活动自动排序"
+						checked={byActivity}
+						onChange={(value) => store.setSortSessionsByActivity(value)}
+					/>
+				</SettingRow>
+			</SettingsCard>
+		</SettingsGroup>
+	);
+}
+
 function GeneralSettings() {
 	const remote = useAppState((s) => s.settingsNode !== LOCAL_NODE);
 	return (
 		<>
 			<AppearanceSettings />
+			<FilePreviewSettings />
+			<SidebarSortSettings />
+			<PromptSuggestionSettings />
 			<SettingsGroup title="语音输入" description="在本机设置识别方式，让想法更快变成文字。">
 				<SettingsCard>
 					<SettingRow title="语音识别服务" stack>
@@ -358,6 +461,73 @@ function GeneralSettings() {
 			</SettingsGroup>
 			{remote ? <RemoteGeneralSettings /> : <LocalGeneralSettings />}
 		</>
+	);
+}
+
+/**
+ * Prompt suggestions (protocol 1.76): a setting of the computer whose Host runs the sessions, so
+ * it follows the computer the settings manage.
+ */
+function PromptSuggestionSettings() {
+	const store = useStore();
+	const target = useSettingsTarget();
+	const supported = hostSpeaks(target.hostInfo, 76);
+	const [enabled, setEnabled] = useState<boolean>();
+	const [saving, setSaving] = useState(false);
+	const [error, setError] = useState<string>();
+	// biome-ignore lint/correctness/useExhaustiveDependencies: read it again for another computer.
+	useEffect(() => {
+		setEnabled(undefined);
+		setError(undefined);
+		if (!target.online || !supported) return;
+		let current = true;
+		store.getPromptSuggestions().then(
+			(value) => {
+				if (current) setEnabled(value);
+			},
+			(e: unknown) => {
+				if (current) setError(e instanceof Error ? e.message : String(e));
+			},
+		);
+		return () => {
+			current = false;
+		};
+	}, [store, target.node, target.online, supported]);
+
+	async function change(next: boolean) {
+		setSaving(true);
+		setError(undefined);
+		try {
+			setEnabled(await store.setPromptSuggestions(next));
+		} catch (e) {
+			setError(e instanceof Error ? e.message : String(e));
+		} finally {
+			setSaving(false);
+		}
+	}
+
+	const where = target.local ? "这台电脑" : target.name;
+	return (
+		<SettingsGroup title="会话" description={`对 ${where} 上运行的 Agent 会话生效。`}>
+			<SettingsCard>
+				<SettingRow
+					title="建议下一条提示词"
+					description={
+						target.online && !supported && target.hostInfo
+							? `${where} 上的 Pier 版本过旧，更新后才能使用。`
+							: (error ??
+								"Agent 完成一轮回复后，在空输入框中预测你的下一条消息，按 Tab 填入。每次预测都会额外发起一次模型请求：Claude Code、Codex 与 pi 复用本轮的缓存（pi 取决于服务商），OpenCode 用配置的 small_model。Claude Code 会话在空闲时重启后生效；需要 Codex 0.165 或更新版本，Hermes 暂不支持。")
+					}
+				>
+					<Switch
+						checked={enabled === true}
+						disabled={!target.online || !supported || enabled === undefined || saving}
+						onChange={(next) => void change(next)}
+						label="建议下一条提示词"
+					/>
+				</SettingRow>
+			</SettingsCard>
+		</SettingsGroup>
 	);
 }
 
@@ -445,7 +615,7 @@ function LocalGeneralSettings() {
 	const versions = [
 		`Pier v${useAppState((s) => s.update.currentVersion)}`,
 		host.version ? `Host v${host.version}` : "",
-		hostInfo ? `pi ${hostInfo.piVersion}` : "",
+		hostInfo?.piVersion ? `pi ${hostInfo.piVersion}` : "",
 	].filter(Boolean);
 	return (
 		<>
@@ -467,7 +637,7 @@ function LocalGeneralSettings() {
 							</button>
 						) : null}
 					</SettingRow>
-					<SettingRow title="版本" description="桌面端、Pier Host 与内置 pi 的版本。">
+					<SettingRow title="版本" description="桌面端、Pier Host 与 pi 的版本（pi 是这台电脑上你自己安装的版本）。">
 						<span className="setting-value">{versions.join(" · ")}</span>
 					</SettingRow>
 					{hostInfo?.agentDir ? (
@@ -581,15 +751,13 @@ function WorkspaceCard({ workspace, readOnly = false }: { workspace: WorkspaceIn
 
 function WorkspacesSettings() {
 	const store = useStore();
-	const computers = useComputers();
-	const hasPeers = computers.length > 1;
+	const target = useSettingsTarget();
+	const computers = useComputers().filter((computer) => computer.id === target.node);
 	return (
 		<>
 			<p className="settings-intro">
-				{hasPeers
-					? "这里管理本机和已配对电脑上的工作区，它们都列在左侧边栏中；新建会话时选择工作区，就决定了 Agent 在哪台电脑上运行。"
-					: "这里管理本机的工作区。"}
-				每个工作区可以单独设置 Agent 调用工具时的审批策略。危险命令（rm -r、sudo、git push --force
+				这里管理 {target.name} 上的工作区。切换右上角的电脑可以管理其他主机的工作区。 每个工作区可以单独设置 Agent
+				调用工具时的审批策略。危险命令（rm -r、sudo、git push --force
 				等）在“逐项审批”和“智能”策略下总是需要批准。移除工作区不会删除任何文件。
 			</p>
 			{computers.map((computer) => {
@@ -599,11 +767,7 @@ function WorkspacesSettings() {
 				return (
 					<SettingsGroup
 						key={computer.id}
-						title={
-							hasPeers
-								? `${computer.name}${computer.local ? "（本机）" : ""} · ${workspaces.length} 个工作区`
-								: `工作区（${workspaces.length}）`
-						}
+						title={`${computer.name}${computer.local ? "（本机）" : ""} · ${workspaces.length} 个工作区`}
 						actions={
 							<button
 								type="button"
@@ -646,7 +810,7 @@ const PAGES: Record<SettingsSection, ComponentType> = {
 	pi: PiSettings,
 	claude: ClaudeSettings,
 	codex: CodexSettings,
-	remote: RemoteSettings,
+	opencode: OpenCodeSettings,
 	logs: LogsSettings,
 	about: UpdateSettings,
 };
@@ -782,7 +946,7 @@ function hostStatus(
 }
 
 /** Above the pages that manage a paired computer: which computer the changes go to. */
-function RemoteTargetBanner() {
+function RemoteTargetBanner({ readOnly = false }: { readOnly?: boolean }) {
 	const store = useStore();
 	const target = useSettingsTarget();
 	const syncing = useAppState((s) => s.settingsSyncing);
@@ -791,7 +955,8 @@ function RemoteTargetBanner() {
 		<div className="banner info inline settings-target-banner">
 			<IconMonitor size={15} />
 			<span>
-				正在设置 <strong>{target.name}</strong> 上的 Pier，修改会直接保存到那台电脑。
+				{readOnly ? "正在查看" : "正在设置"} <strong>{target.name}</strong> 上的 Pier，
+				{readOnly ? "此页只读，不会修改本机或远程主机。" : "修改会直接保存到那台电脑。"}
 				{target.online ? <span className="muted"> {syncedText(syncedAt)}</span> : null}
 			</span>
 			<span className="banner-actions">
@@ -814,7 +979,7 @@ function RemoteUnavailable({ blocker }: { blocker?: string | undefined }) {
 	if (blocker) {
 		return (
 			<SettingsCard>
-				<SettingRow title="无法远程修改" description={blocker}>
+				<SettingRow title="此主机暂不支持此页" description={blocker}>
 					<button type="button" onClick={() => store.openSettings("about")}>
 						关于与更新
 					</button>
@@ -823,7 +988,7 @@ function RemoteUnavailable({ blocker }: { blocker?: string | undefined }) {
 		);
 	}
 	const text = target.revoked
-		? `${target.name} 已移除这台电脑（或重置了 Pier），需要重新配对后才能修改它的设置。`
+		? `${target.name} 已移除这台电脑（或重置了 Pier），需要重新配对后才能查看它的设置。`
 		: target.connectError
 			? `无法连接到 ${target.name}：${target.connectError}。连接后会自动同步它的设置。`
 			: `正在连接 ${target.name}，连接后会自动同步它的设置…`;
@@ -847,28 +1012,79 @@ function RemoteUnavailable({ blocker }: { blocker?: string | undefined }) {
 	);
 }
 
-function NavBadge({ id }: { id: SettingsSection }): ReactNode {
+/** The DOM id of a tab, or of a secondary tab (pi's tab and its settings page share the id `pi`). */
+function tabElementId(tab: SectionDef, secondary = false): string {
+	return `settings-${secondary ? "subtab" : "tab"}-${tab.id}`;
+}
+
+const TAB_KEYS: Record<string, (index: number, count: number) => number> = {
+	ArrowRight: (index, count) => (index + 1) % count,
+	ArrowLeft: (index, count) => (index - 1 + count) % count,
+	Home: () => 0,
+	End: (_, count) => count - 1,
+};
+
+/**
+ * The tabs under a page title (the agents in “Agent 配置”), or the secondary tabs under one of
+ * them (pi's settings, models and extensions). Arrow keys, Home and End move between them.
+ */
+function SettingsTabs({
+	tabs,
+	active,
+	label,
+	onOpen,
+	secondary = false,
+}: {
+	tabs: SectionDef[];
+	active: SectionDef;
+	label: string;
+	onOpen: (tab: SectionDef) => void;
+	secondary?: boolean;
+}) {
+	const kind = secondary ? "settings-subtab" : "settings-tab";
+	return (
+		<div className={`${kind}s`} role="tablist" aria-label={label}>
+			{tabs.map((tab, index) => (
+				<button
+					type="button"
+					role="tab"
+					key={tab.id}
+					aria-selected={tab === active}
+					id={tabElementId(tab, secondary)}
+					aria-controls="settings-page-body"
+					tabIndex={tab === active ? 0 : -1}
+					onKeyDown={(event) => {
+						const next = tabs[TAB_KEYS[event.key]?.(index, tabs.length) ?? -1];
+						if (!next) return;
+						event.preventDefault();
+						onOpen(next);
+						document.getElementById(tabElementId(next, secondary))?.focus();
+					}}
+					className={`${kind}${tab === active ? " active" : ""}`}
+					onClick={() => onOpen(tab)}
+				>
+					<tab.icon size={secondary ? 13 : 14} />
+					{tab.label}
+					<NavBadge item={tab} />
+				</button>
+			))}
+		</div>
+	);
+}
+
+/**
+ * A dot on a navigation entry or tab whose pages need attention: pi has no usable model (on
+ * “Agent 配置”, its pi tab and the models tab), or an update is available.
+ */
+function NavBadge({ item }: { item: SectionDef }): ReactNode {
 	const noModels = useAppState((s) => s.providers?.availableCount === 0);
-	const remote = useAppState((s) => s.remote);
-	const connected = useAppState((s) => s.devices.filter((d) => d.connected).length);
 	const update = useAppState((s) => computerUpdateStatus(s.settingsNode, s));
-	const managingOther = useAppState((s) => s.settingsNode !== LOCAL_NODE);
-	if (id === "models" && noModels) return <span className="nav-dot warn" title="还没有可用模型" />;
-	if (managingOther && pageIsLocalOnly(id)) {
-		return (
-			<span className="nav-tag" title="这一页只针对本机">
-				本机
-			</span>
-		);
+	if (noModels && pagesOf(item).some((page) => page.id === "models")) {
+		return <span className="nav-dot warn" title="pi 还没有可用模型" />;
 	}
-	if (id === "remote" && (remote?.running || remote?.relay?.state === "online") && connected > 0) {
-		return (
-			<span className="nav-count" title={`${connected} 台设备在线`}>
-				{connected}
-			</span>
-		);
+	if (item.id === "about" && update && updatePending(update)) {
+		return <span className="nav-dot accent" title="有可用更新" />;
 	}
-	if (id === "about" && update && updatePending(update)) return <span className="nav-dot accent" title="有可用更新" />;
 	return null;
 }
 
@@ -903,22 +1119,29 @@ export function SettingsPage({ section, footer }: { section: SettingsSection; fo
 	const q = query.trim().toLowerCase();
 	const groups = GROUPS.map((group) => ({
 		...group,
-		items: group.items.filter((item) => sectionMatches(item, q) || item.tabs?.some((tab) => sectionMatches(tab, q))),
+		items: group.items.filter((item) => itemMatches(item, q)),
 	})).filter((group) => group.items.length);
 	const current = SECTIONS.find((item) => item.id === section) ?? GENERAL;
 	const nav = navItemOf(current.id) ?? GENERAL;
-	// The tab last shown under each entry with tabs, so coming back to it returns there.
+	const tab = tabOf(nav, current.id);
+	const subtab = tabOf(tab, current.id);
+	// The page last shown under each entry with tabs, so coming back to it returns there.
 	const lastTab = useRef<Partial<Record<SettingsSection, SettingsSection>>>({});
 	if (nav.tabs) lastTab.current[nav.id] = current.id;
+	// Likewise under each tab with secondary tabs (pi's settings, models or extensions).
+	const lastSubtab = useRef<Partial<Record<SettingsSection, SettingsSection>>>({});
+	if (tab?.tabs) lastSubtab.current[tab.id] = current.id;
 	const openNav = (item: SectionDef) => {
 		if (!item.tabs) {
 			store.openSettings(item.id);
 			return;
 		}
-		const matching = q ? item.tabs.find((tab) => sectionMatches(tab, q)) : undefined;
+		const matching = q ? matchingPage(item, q) : undefined;
 		if (!matching && item.id === nav.id) return;
 		store.openSettings(matching?.id ?? lastTab.current[item.id] ?? item.id);
 	};
+	const openTab = (item: SectionDef) =>
+		store.openSettings(item.tabs ? (lastSubtab.current[item.id] ?? item.id) : item.id);
 	const Page = PAGES[current.id];
 	const followsHost = pageFollowsHost(current.id);
 	const remoteTarget = followsHost && !target.local;
@@ -978,7 +1201,7 @@ export function SettingsPage({ section, footer }: { section: SettingsSection; fo
 								>
 									<item.icon size={15} />
 									<span className="settings-nav-label">{item.label}</span>
-									<NavBadge id={item.id} />
+									<NavBadge item={item} />
 								</button>
 							))}
 						</div>
@@ -999,22 +1222,16 @@ export function SettingsPage({ section, footer }: { section: SettingsSection; fo
 						<strong>{nav.label}</strong>
 					</div>
 					<div className="settings-topbar-actions">
-						{!followsHost || !hasPeers ? (
-							<span className="settings-scope" title={followsHost ? target.name : undefined}>
+						{!hasPeers ? (
+							<span className="settings-scope" title={target.name}>
 								<IconMonitor size={13} />
-								<span>
-									{followsHost
-										? `${target.local ? "本机" : "远程"} · ${target.name}`
-										: current.id === "workspaces"
-											? "所有电脑"
-											: "本机设置"}
-								</span>
+								<span>{`${target.local ? "本机" : "远程"} · ${target.name}`}</span>
 							</span>
 						) : null}
 						<HostSwitcher />
 					</div>
 				</div>
-				<HostBanner onShowLogs={() => store.openSettings("logs")} />
+				<HostBanner onShowLogs={() => store.openSettings("logs", LOCAL_NODE)} />
 				<div className="settings-scroll" ref={scrollRef}>
 					<div className="settings-content">
 						<header className="settings-page-heading">
@@ -1028,57 +1245,25 @@ export function SettingsPage({ section, footer }: { section: SettingsSection; fo
 								<p className="settings-subtitle">{PAGE_DESCRIPTIONS[current.id]}</p>
 							</div>
 						</header>
-						{nav.tabs ? (
-							<div className="settings-tabs" role="tablist" aria-label={nav.label}>
-								{nav.tabs.map((tab) => (
-									<button
-										type="button"
-										role="tab"
-										key={tab.id}
-										aria-selected={tab.id === current.id}
-										id={`settings-tab-${tab.id}`}
-										aria-controls="settings-page-body"
-										tabIndex={tab.id === current.id ? 0 : -1}
-										onKeyDown={(event) => {
-											const tabs = nav.tabs ?? [];
-											const index = tabs.indexOf(tab);
-											const next =
-												event.key === "ArrowRight"
-													? (index + 1) % tabs.length
-													: event.key === "ArrowLeft"
-														? (index - 1 + tabs.length) % tabs.length
-														: event.key === "Home"
-															? 0
-															: event.key === "End"
-																? tabs.length - 1
-																: -1;
-											const nextTab = tabs[next];
-											if (!nextTab) return;
-											event.preventDefault();
-											store.openSettings(nextTab.id);
-											document.getElementById(`settings-tab-${nextTab.id}`)?.focus();
-										}}
-										className={`settings-tab${tab.id === current.id ? " active" : ""}`}
-										onClick={() => store.openSettings(tab.id)}
-									>
-										<tab.icon size={14} />
-										{tab.label}
-									</button>
-								))}
-							</div>
+						{nav.tabs && tab ? <SettingsTabs tabs={nav.tabs} active={tab} label={nav.label} onOpen={openTab} /> : null}
+						{tab?.tabs && subtab ? (
+							<SettingsTabs
+								tabs={tab.tabs}
+								active={subtab}
+								label={`${tab.label} ${nav.label}`}
+								onOpen={openTab}
+								secondary
+							/>
 						) : null}
-						{remoteTarget && !pageDescribesHost(current.id) ? <RemoteTargetBanner /> : null}
-						{!target.local && pageIsLocalOnly(current.id) ? (
-							<p className="muted small settings-note">
-								这一页只针对本机（{store.nodeName(LOCAL_NODE)}），不受上方所选电脑影响。
-							</p>
+						{remoteTarget && !pageDescribesHost(current.id) ? (
+							<RemoteTargetBanner readOnly={pageIsReadOnly(current.id)} />
 						) : null}
-						{nav.tabs ? (
+						{tab ? (
 							<div
 								id="settings-page-body"
 								className="settings-page-body"
 								role="tabpanel"
-								aria-labelledby={`settings-tab-${current.id}`}
+								aria-labelledby={subtab ? `${tabElementId(tab)} ${tabElementId(subtab, true)}` : tabElementId(tab)}
 							>
 								{body}
 							</div>

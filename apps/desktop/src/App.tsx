@@ -1,10 +1,9 @@
 import type { WorkspaceInfo } from "@pier/protocol";
-import { type CSSProperties, useEffect, useState } from "react";
+import { type CSSProperties, useEffect } from "react";
+import { AgentStudioPage } from "./components/AgentStudio.tsx";
 import { DirectoryPicker } from "./components/DirectoryPicker.tsx";
-import { FilesPanel } from "./components/FilesPanel.tsx";
-import { FilePreview } from "./components/FileViewer.tsx";
-import { GitPanel } from "./components/GitPanel.tsx";
 import { Welcome, WorkspaceHome } from "./components/Home.tsx";
+import { HostHub } from "./components/HostHub.tsx";
 import { HostBanner } from "./components/HostPanels.tsx";
 import { IconAlert, IconInfo, IconMessage, IconX } from "./components/Icons.tsx";
 import { AuthDialog } from "./components/ModelsPanel.tsx";
@@ -16,13 +15,13 @@ import { SessionView } from "./components/SessionView.tsx";
 import { SettingsPage } from "./components/Settings.tsx";
 import { Sidebar, SidebarToggle } from "./components/Sidebar.tsx";
 import { SidebarResizeHandle } from "./components/SidebarResizeHandle.tsx";
+import { SidePanel } from "./components/SidePanel.tsx";
 import { StatusBar } from "./components/StatusBar.tsx";
-import { SubagentPanel } from "./components/SubagentPanel.tsx";
-import { TerminalPanel } from "./components/TerminalPanel.tsx";
 import { TitleBar } from "./components/TitleBar.tsx";
+import { UsagePage } from "./components/UsagePage.tsx";
 import { useCanOpenTerminal } from "./lib/remote-terminals.ts";
-import { NEW_CHAT_DRAFT, useAppState, useStore } from "./lib/store.tsx";
-import { terminals, useTerminals } from "./lib/terminals.ts";
+import { isRightPanelViewShown, LOCAL_NODE, NEW_CHAT_DRAFT, useAppState, useStore } from "./lib/store.tsx";
+import { terminals, useTerminals, workspaceTerminals } from "./lib/terminals.ts";
 
 function Toasts() {
 	const store = useStore();
@@ -80,83 +79,56 @@ function Main() {
 }
 
 /**
- * The workspace on screen: the open session's, else the new-chat target, else the selected
- * one (mirrors `Main`). `composerKey` is the draft key of the composer on screen, if any.
+ * The workspace on screen (`PierStore.screenWorkspaceId`, mirroring `Main`). `composerKey` is
+ * the draft key of the composer on screen, if any.
  */
 function useScreenWorkspace(): { workspace?: WorkspaceInfo; composerKey?: string } {
 	const store = useStore();
 	const selectedSessionId = useAppState((s) => s.selectedSessionId);
-	const selectedWorkspaceId = useAppState((s) => s.selectedWorkspaceId);
+	useAppState((s) => s.selectedWorkspaceId);
 	const newChat = useAppState((s) => s.newChat);
 	const workspaces = useAppState((s) => s.workspaces);
 	useAppState((s) => s.sessions);
 	const session = store.findSession(selectedSessionId);
-	const workspaceId = session ? session.workspaceId : newChat ? newChat.workspaceId : selectedWorkspaceId;
+	const workspaceId = store.screenWorkspaceId();
 	const composerKey = session ? session.id : newChat ? NEW_CHAT_DRAFT : undefined;
 	const workspace = workspaces.find((w) => w.id === workspaceId);
 	return { ...(workspace ? { workspace } : {}), ...(composerKey ? { composerKey } : {}) };
-}
-
-/** Matches `--sidebar-duration` in base.css, plus a little slack. */
-const FILES_CLOSE_MS = 320;
-
-function RightPanel({ workspace, composerKey }: { workspace?: WorkspaceInfo; composerKey?: string }) {
-	const tab = useAppState((s) => s.rightPanelTab);
-	const subagent = useAppState((s) => s.subagentView);
-	if (!workspace) return null;
-	if (tab === "subagent" && subagent && subagent.sessionId === composerKey) {
-		return <SubagentPanel key={`${subagent.sessionId}:${subagent.subagentId}`} workspace={workspace} {...subagent} />;
-	}
-	if (tab === "git") {
-		return <GitPanel key={workspace.id} workspace={workspace} {...(composerKey ? { composerKey } : {})} />;
-	}
-	return <FilesPanel key={workspace.id} workspace={workspace} {...(composerKey ? { composerKey } : {})} />;
 }
 
 export function App() {
 	const store = useStore();
 	const settings = useAppState((s) => s.settings);
 	const scheduled = useAppState((s) => s.scheduledTasksOpen);
-	const filesPanel = useAppState((s) => s.filesPanel);
-	const filesPanelWidth = useAppState((s) => s.filesPanelWidth);
-	const hasWorkspace = useAppState((s) => s.workspaces.length > 0);
+	const hosts = useAppState((s) => s.hostHubOpen);
+	const usage = useAppState((s) => s.usageOpen);
+	const studio = useAppState((s) => s.studioOpen);
 	const sidebar = useAppState((s) => s.sidebar);
 	const sidebarWidth = useAppState((s) => s.sidebarWidth);
-	// Terminals run on the computer of the workspace they were opened for; the panel shows them all.
-	const terminalOpen = useTerminals((s) => s.open);
-	const hasTerminals = useTerminals((s) => s.tabs.length > 0);
 	const screen = useScreenWorkspace();
 	const screenWorkspace = screen.workspace;
+	// Terminals run on the computer of the workspace they were opened for; the right-hand
+	// panel's terminal tab shows those of the workspace on screen.
+	const hasTerminals = useTerminals((s) => workspaceTerminals(s, screenWorkspace?.id).length > 0);
 	const canOpenTerminal = useCanOpenTerminal(screenWorkspace);
-	const showFiles = filesPanel && hasWorkspace;
 	// A subagent's conversation belongs to its session: leave it when another one is shown.
 	const subagentSession = useAppState((s) => s.subagentView?.sessionId);
 	useEffect(() => {
-		if (subagentSession && subagentSession !== screen.composerKey) store.closeSubagent(true);
+		if (subagentSession && subagentSession !== screen.composerKey) store.closeSubagent();
 	}, [store, subagentSession, screen.composerKey]);
-	// Both side panels sit in shells that animate between open and collapsed widths. The file
-	// panel stays mounted only until its closing animation ends, so a hidden panel does not keep
-	// reloading and closing still cancels its pending upload questions.
-	const [filesMounted, setFilesMounted] = useState(showFiles);
-	useEffect(() => {
-		if (showFiles) {
-			setFilesMounted(true);
-			return;
-		}
-		const timer = setTimeout(() => setFilesMounted(false), FILES_CLOSE_MS);
-		return () => clearTimeout(timer);
-	}, [showFiles]);
-	const columns = ["auto", "minmax(0, 1fr)", "auto"];
+	// The right-hand panel (SidePanel) is the window body's last column, outside this screen.
+	const columns = ["auto", "minmax(0, 1fr)"];
 
-	// Ctrl/⌘+Shift+E and Ctrl/⌘+Shift+G show (or hide) the file and source control views, as in editors; Ctrl/⌘+B the sidebar;
-	// Ctrl+` the terminal (Ctrl on macOS too, as in editors: ⌘+` cycles windows there).
+	// Ctrl/⌘+Shift+E and Ctrl/⌘+Shift+G open (or hide) the file and source control views, as in editors; Ctrl/⌘+B the sidebar;
+	// Ctrl+` the terminal tab (Ctrl on macOS too, as in editors: ⌘+` cycles windows there).
 	useEffect(() => {
-		if (settings || scheduled) return;
+		if (settings || scheduled || hosts || usage || studio) return;
 		const onKey = (e: KeyboardEvent) => {
 			if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === "`") {
-				if (!hasTerminals && !canOpenTerminal) return;
+				// The right-hand panel, and so its terminal tab, belongs to a workspace on screen.
+				if (!screenWorkspace || (!hasTerminals && !canOpenTerminal)) return;
 				e.preventDefault();
-				terminals.toggle(screenWorkspace ? { workspace: screenWorkspace } : {});
+				terminals.toggle({ workspace: screenWorkspace });
 				return;
 			}
 			if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
@@ -164,8 +136,7 @@ export function App() {
 			if (e.shiftKey && (key === "e" || key === "g")) {
 				e.preventDefault();
 				const tab = key === "g" ? "git" : "files";
-				const { filesPanel, rightPanelTab } = store.getState();
-				if (filesPanel && rightPanelTab === tab) store.toggleFilesPanel(false);
+				if (isRightPanelViewShown(store.getState(), tab)) store.toggleFilesPanel(false);
 				else store.showRightPanel(tab);
 			} else if (!e.shiftKey && key === "b") {
 				e.preventDefault();
@@ -174,20 +145,26 @@ export function App() {
 		};
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
-	}, [store, settings, scheduled, screenWorkspace, hasTerminals, canOpenTerminal]);
+	}, [store, settings, scheduled, hosts, usage, studio, screenWorkspace, hasTerminals, canOpenTerminal]);
 
 	return (
 		<div className="window">
 			<TitleBar />
 			<div className="window-body">
 				<NavigationRail />
-				{scheduled ? (
+				{hosts ? (
+					<HostHub footer={<StatusBar />} />
+				) : scheduled ? (
 					<ScheduledTasksPage footer={<StatusBar />} />
+				) : usage ? (
+					<UsagePage footer={<StatusBar />} />
+				) : studio ? (
+					<AgentStudioPage footer={<StatusBar />} />
 				) : settings ? (
 					<SettingsPage section={settings} footer={<StatusBar />} />
 				) : (
 					<div
-						className={`app with-files-shell${sidebar ? "" : " no-sidebar"}`}
+						className={`app with-side-panel${sidebar ? "" : " no-sidebar"}`}
 						style={{ gridTemplateColumns: columns.join(" "), "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
 					>
 						<div className={`sidebar-shell${sidebar ? "" : " collapsed"}`} inert={!sidebar}>
@@ -195,24 +172,16 @@ export function App() {
 							{sidebar ? <SidebarResizeHandle /> : null}
 						</div>
 						<main className="main">
-							<HostBanner scope="node" onShowLogs={() => store.openSettings("logs")} />
+							<HostBanner scope="node" onShowLogs={() => store.openSettings("logs", LOCAL_NODE)} />
 							<div className="main-body">
 								<Main />
 							</div>
-							{terminalOpen ? <TerminalPanel {...(screenWorkspace ? { workspace: screenWorkspace } : {})} /> : null}
 						</main>
-						<div
-							className={`files-shell${showFiles ? "" : " collapsed"}`}
-							style={{ "--files-width": `${filesPanelWidth}px` } as CSSProperties}
-							inert={!showFiles}
-						>
-							{showFiles || filesMounted ? <RightPanel {...screen} /> : null}
-						</div>
 						<StatusBar />
 					</div>
 				)}
+				<SidePanel hidden={!!settings || scheduled || hosts || usage || studio} {...screen} />
 			</div>
-			{settings ? null : <FilePreview />}
 			<Toasts />
 			<AuthDialog />
 			<PairingRequestDialog />

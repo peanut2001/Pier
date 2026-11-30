@@ -2,12 +2,17 @@
  * Integrated terminals: tab state plus the xterm.js instances behind them.
  *
  * The xterm instances live outside React so terminals keep their scrollback and keep
- * running while the panel is hidden, the settings page is open, or the user switches
- * sessions. React components only attach an instance's element to the visible container.
+ * running while their tab of the right-hand panel is closed, the settings page is open, or the
+ * user switches sessions. React components only attach an instance's element to the visible
+ * container. The app tells the manager how to show that tab (`setPanel`).
  *
  * A terminal runs on the computer of the workspace it was opened for: this one through the
  * desktop app's pseudo-terminals, a paired one through its Pier Host (`terminal.*`). The
  * store decides which (`setResolver`).
+ *
+ * Each workspace has its own terminals: the right-hand panel shows those of the workspace on
+ * screen (`workspaceTerminals`), and the others keep running until their workspace is back.
+ * The remote hosts page shows a computer's terminals, whatever their workspace.
  */
 
 import type { WorkspaceInfo } from "@pier/protocol";
@@ -22,6 +27,7 @@ export type TerminalStatus = "starting" | "running" | "exited" | "failed";
 
 export interface TerminalTab {
 	key: string;
+	node?: string;
 	/** Shell name once started, e.g. `zsh`. */
 	shell?: string;
 	/** Directory the shell started in. */
@@ -37,14 +43,35 @@ export interface TerminalTab {
 }
 
 export interface TerminalState {
-	/** The panel is shown. */
-	open: boolean;
-	height: number;
 	tabs: TerminalTab[];
-	active?: string;
+	/**
+	 * Terminal keys from the least to the most recently shown. A view of some of the terminals
+	 * (a workspace's, a computer's) brings the latest of its own to the front (`activeTerminal`).
+	 */
+	recent: string[];
+}
+
+/**
+ * Where the workspace terminals show: the right-hand panel's terminal tab, with those of the
+ * workspace on screen. Terminals opened on the remote hosts page (`node`) show there instead
+ * and leave the panel alone.
+ */
+export interface TerminalPanelHost {
+	/** The terminal tab is on screen. */
+	shown(): boolean;
+	/** Open the terminal tab, or bring it to the front. */
+	show(): void;
+	/** Hide the right-hand panel; the terminals keep running. */
+	hide(): void;
+	/**
+	 * The last terminal of a workspace (undefined: of none) closed: close the terminal tab if it
+	 * shows that workspace.
+	 */
+	closed(workspaceId: string | undefined): void;
 }
 
 export interface OpenTerminalOptions {
+	node?: string;
 	workspace?: WorkspaceInfo;
 	/** Start directory; defaults to the workspace root, then the home directory. */
 	cwd?: string;
@@ -53,12 +80,13 @@ export interface OpenTerminalOptions {
 /** Where a terminal runs. */
 export interface TerminalTarget {
 	backend: TerminalBridge;
+	node: string;
 	/** Set for another computer. */
 	hostName?: string;
 }
 
 /** Picks the computer for a new terminal; undefined when it cannot run terminals. */
-export type TerminalResolver = (workspace: WorkspaceInfo | undefined) => TerminalTarget | undefined;
+export type TerminalResolver = (workspace: WorkspaceInfo | undefined, node?: string) => TerminalTarget | undefined;
 
 interface Instance {
 	term: Terminal;
@@ -72,15 +100,15 @@ interface Instance {
 	pending: Array<{ data: string; binary: boolean }>;
 }
 
-const PANEL_KEY = "pier.terminal";
-export const TERMINAL_DEFAULT_HEIGHT = 280;
-export const TERMINAL_MIN_HEIGHT = 120;
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const isWindows = !isMac && typeof navigator !== "undefined" && /Win/.test(navigator.platform || navigator.userAgent);
 
-export function clampTerminalHeight(height: number, available = window.innerHeight): number {
-	const max = Math.max(TERMINAL_MIN_HEIGHT, available - 220);
-	return Math.round(Math.min(Math.max(height, TERMINAL_MIN_HEIGHT), max));
-}
+/** Copy / paste / clear shortcuts on this platform, shown in the terminal's context menu. */
+export const TERMINAL_SHORTCUTS: { copy: string; paste: string; clear?: string } = isMac
+	? { copy: "⌘C", paste: "⌘V", clear: "⌘K" }
+	: isWindows
+		? { copy: "Ctrl+C", paste: "Ctrl+V" }
+		: { copy: "Ctrl+Shift+C", paste: "Ctrl+Shift+V" };
 
 const DARK_ANSI = {
 	black: "#1c1e25",
@@ -130,9 +158,9 @@ function currentTheme(): ITheme {
 	return {
 		background: cssVar("--bg", light ? "#ffffff" : "#111217"),
 		foreground: cssVar("--text", light ? "#1c1d22" : "#ececf1"),
-		cursor: cssVar("--accent", "#2ab5aa"),
+		cursor: cssVar("--accent", light ? "#1c1b19" : "#ebe7df"),
 		cursorAccent: cssVar("--bg", light ? "#ffffff" : "#111217"),
-		selectionBackground: light ? "rgba(42, 181, 170, 0.28)" : "rgba(42, 181, 170, 0.32)",
+		selectionBackground: cssVar("--accent-ring", light ? "rgba(40, 32, 20, 0.25)" : "rgba(235, 231, 223, 0.32)"),
 		scrollbarSliderBackground: light ? "rgba(0, 0, 0, 0.14)" : "rgba(255, 255, 255, 0.12)",
 		scrollbarSliderHoverBackground: light ? "rgba(0, 0, 0, 0.24)" : "rgba(255, 255, 255, 0.2)",
 		scrollbarSliderActiveBackground: light ? "rgba(0, 0, 0, 0.3)" : "rgba(255, 255, 255, 0.26)",
@@ -151,28 +179,19 @@ export class TerminalManager {
 	private nextKey = 0;
 	/** Hangs up shells orphaned by a page reload, once, before the first spawn. */
 	private cleanup: Promise<void> | undefined;
-	private linkOpener: ((url: string, workspaceId?: string) => void) | undefined;
-	setLinkOpener(opener: (url: string, workspaceId?: string) => void): void {
+	private linkOpener: ((url: string, tab?: TerminalTab) => void) | undefined;
+	setLinkOpener(opener: (url: string, tab?: TerminalTab) => void): void {
 		this.linkOpener = opener;
 	}
-	private resolver: TerminalResolver = () => (this.backend ? { backend: this.backend } : undefined);
+	private resolver: TerminalResolver = () => (this.backend ? { backend: this.backend, node: "local" } : undefined);
+	private panel: TerminalPanelHost | undefined;
 
 	constructor(
 		private readonly backend: TerminalBridge | undefined,
 		private readonly openExternal: Bridge["openExternal"],
+		private readonly readClipboard: Bridge["readClipboardText"],
 	) {
-		const saved = (() => {
-			try {
-				return JSON.parse(localStorage.getItem(PANEL_KEY) ?? "{}") as { height?: number };
-			} catch {
-				return {};
-			}
-		})();
-		this.state = {
-			open: false,
-			height: clampTerminalHeight(saved.height ?? TERMINAL_DEFAULT_HEIGHT),
-			tabs: [],
-		};
+		this.state = { tabs: [], recent: [] };
 		onThemeChange(() => {
 			const theme = currentTheme();
 			for (const instance of this.instances.values()) instance.term.options.theme = theme;
@@ -193,6 +212,10 @@ export class TerminalManager {
 		this.resolver = resolver;
 	}
 
+	setPanel(panel: TerminalPanelHost): void {
+		this.panel = panel;
+	}
+
 	getState = (): TerminalState => this.state;
 
 	subscribe = (listener: () => void): (() => void) => {
@@ -202,7 +225,6 @@ export class TerminalManager {
 
 	private set(next: Partial<TerminalState>): void {
 		this.state = { ...this.state, ...next };
-		if ("height" in next) localStorage.setItem(PANEL_KEY, JSON.stringify({ height: this.state.height }));
 		for (const listener of this.listeners) listener();
 	}
 
@@ -211,44 +233,57 @@ export class TerminalManager {
 		this.set({ tabs: this.state.tabs.map((t) => (t.key === key ? { ...t, ...patch } : t)) });
 	}
 
-	/** Show or hide the panel; showing an empty panel opens a terminal in `workspace`. */
-	toggle(options: OpenTerminalOptions = {}, open = !this.state.open): void {
-		if (open === this.state.open) return;
-		if (open && !this.state.tabs.length) {
+	/**
+	 * Show or hide the terminal tab with the terminals of `workspace`. Showing it opens one when
+	 * the workspace has none, as does asking again while the tab shows none (the user switched
+	 * away from another workspace's terminals).
+	 */
+	toggle(options: OpenTerminalOptions = {}, open?: boolean): void {
+		const tabs = workspaceTerminals(this.state, options.workspace?.id);
+		if (!(open ?? (!this.panel?.shown() || !tabs.length))) {
+			if (this.panel?.shown()) this.panel.hide();
+			return;
+		}
+		if (!tabs.length) {
 			this.create(options);
 			return;
 		}
-		this.set({ open });
-		if (open) this.focusActive();
-	}
-
-	setHeight(height: number): void {
-		const clamped = clampTerminalHeight(height);
-		if (clamped !== this.state.height) this.set({ height: clamped });
+		this.panel?.show();
+		this.focusLater(activeTerminal(this.state, tabs));
 	}
 
 	select(key: string): void {
-		if (this.state.active !== key) this.set({ active: key });
-		this.focusActive();
+		const recent = this.state.recent;
+		if (recent.at(-1) !== key) this.set({ recent: [...recent.filter((k) => k !== key), key] });
+		this.focusLater(key);
 	}
 
-	/** Open a new terminal tab and show the panel. The shell starts once the tab is laid out. */
-	create({ workspace, cwd }: OpenTerminalOptions = {}): string {
+	/**
+	 * Open a new terminal and show it: in the terminal tab of the right-hand panel, or with `node`
+	 * on the remote hosts page. The shell starts once the terminal is laid out.
+	 */
+	create({ workspace, cwd, node }: OpenTerminalOptions = {}): string {
 		const key = `t${++this.nextKey}`;
-		const target = this.resolver(workspace);
+		const target = this.resolver(workspace, node);
 		const tab: TerminalTab = {
 			key,
+			node: target?.node ?? node,
 			status: "starting",
 			...((cwd ?? workspace?.path) ? { cwd: cwd ?? workspace?.path } : {}),
 			...(workspace ? { workspaceId: workspace.id, workspaceName: workspace.name } : {}),
 			...(target?.hostName ? { hostName: target.hostName } : {}),
 		};
 		this.instances.set(key, this.createInstance(key, target?.backend));
-		this.set({ tabs: [...this.state.tabs, tab], active: key, open: true });
+		this.set({ tabs: [...this.state.tabs, tab], recent: [...this.state.recent, key] });
+		if (!node) this.panel?.show();
 		return key;
 	}
 
-	/** Close a tab and hang up its shell. Closing the last tab hides the panel. */
+	/**
+	 * Close a terminal and hang up its shell. When it was its workspace's terminal on screen, its
+	 * neighbour takes over, as in a browser; closing a workspace's last one closes the terminal
+	 * tab when it shows that workspace.
+	 */
 	close(key: string): void {
 		const instance = this.instances.get(key);
 		if (instance) {
@@ -257,13 +292,18 @@ export class TerminalManager {
 			instance.term.dispose();
 			instance.element.remove();
 		}
-		const index = this.state.tabs.findIndex((t) => t.key === key);
-		if (index < 0) return;
-		const tabs = this.state.tabs.filter((t) => t.key !== key);
-		const active =
-			this.state.active === key ? (tabs[Math.min(index, tabs.length - 1)]?.key ?? undefined) : this.state.active;
-		this.set({ tabs, active, open: tabs.length ? this.state.open : false });
-		if (tabs.length) this.focusActive();
+		const closed = this.state.tabs.find((t) => t.key === key);
+		if (!closed) return;
+		const siblings = workspaceTerminals(this.state, closed.workspaceId);
+		const rest = siblings.filter((t) => t !== closed);
+		const neighbour = rest[Math.min(siblings.indexOf(closed), rest.length - 1)];
+		const recent =
+			neighbour && activeTerminal(this.state, siblings) === key
+				? this.state.recent.filter((k) => k !== neighbour.key).map((k) => (k === key ? neighbour.key : k))
+				: this.state.recent.filter((k) => k !== key);
+		this.set({ tabs: this.state.tabs.filter((t) => t !== closed), recent });
+		if (rest.length) this.focusLater(activeTerminal(this.state, rest));
+		else this.panel?.closed(closed.workspaceId);
 	}
 
 	/** Hang up every shell, e.g. before quitting. */
@@ -273,6 +313,39 @@ export class TerminalManager {
 
 	clear(key: string): void {
 		this.instances.get(key)?.term.clear();
+	}
+
+	hasSelection(key: string): boolean {
+		return this.instances.get(key)?.term.hasSelection() ?? false;
+	}
+
+	/** Copy the selected text to the clipboard. */
+	copySelection(key: string): void {
+		const instance = this.instances.get(key);
+		if (instance) this.copy(instance);
+	}
+
+	/** Paste the clipboard's text into the shell (bracketed when the program asked for it). */
+	paste(key: string): void {
+		const instance = this.instances.get(key);
+		if (instance) this.pasteInto(key, instance);
+	}
+
+	selectAll(key: string): void {
+		this.instances.get(key)?.term.selectAll();
+	}
+
+	private copy(instance: Instance): void {
+		const selection = instance.term.getSelection();
+		if (selection) void navigator.clipboard?.writeText(selection).catch(() => {});
+	}
+
+	private pasteInto(key: string, instance: Instance): void {
+		void this.readClipboard()
+			.then((text) => {
+				if (text && this.instances.get(key) === instance) instance.term.paste(text);
+			})
+			.catch(() => {});
 	}
 
 	/** Show a tab's terminal in `container` (the visible panel body), replacing the previous one. */
@@ -307,8 +380,7 @@ export class TerminalManager {
 		this.instances.get(key)?.term.focus();
 	}
 
-	private focusActive(): void {
-		const key = this.state.active;
+	private focusLater(key: string | undefined): void {
 		if (key) requestAnimationFrame(() => this.focus(key));
 	}
 
@@ -330,7 +402,11 @@ export class TerminalManager {
 		term.loadAddon(
 			new WebLinksAddon((event, uri) => {
 				event.preventDefault();
-				if (this.linkOpener) this.linkOpener(uri, this.state.tabs.find((tab) => tab.key === key)?.workspaceId);
+				if (this.linkOpener)
+					this.linkOpener(
+						uri,
+						this.state.tabs.find((tab) => tab.key === key),
+					);
 				else void this.openExternal(uri);
 			}),
 		);
@@ -364,21 +440,31 @@ export class TerminalManager {
 			// Other ⌘ shortcuts (copy, paste, select all) belong to the webview.
 			return !event.metaKey;
 		}
-		if (event.ctrlKey && event.shiftKey && !event.altKey) {
-			if (lower === "c") {
+		// Windows conventions (Windows Terminal, VS Code): Ctrl+C copies a selection and otherwise
+		// interrupts; Ctrl+V pastes.
+		if (isWindows && event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey) {
+			if (lower === "c" && instance.term.hasSelection()) {
 				event.preventDefault();
-				const selection = instance.term.getSelection();
-				if (selection) void navigator.clipboard?.writeText(selection).catch(() => {});
+				this.copy(instance);
+				// So that the next Ctrl+C interrupts again, as in Windows Terminal.
+				instance.term.clearSelection();
 				return false;
 			}
 			if (lower === "v") {
 				event.preventDefault();
-				void navigator.clipboard
-					?.readText()
-					.then((text) => {
-						if (text && this.instances.get(key) === instance) instance.term.paste(text);
-					})
-					.catch(() => {});
+				this.pasteInto(key, instance);
+				return false;
+			}
+		}
+		if (event.ctrlKey && event.shiftKey && !event.altKey) {
+			if (lower === "c") {
+				event.preventDefault();
+				this.copy(instance);
+				return false;
+			}
+			if (lower === "v") {
+				event.preventDefault();
+				this.pasteInto(key, instance);
 				return false;
 			}
 		}
@@ -404,7 +490,7 @@ export class TerminalManager {
 		if (!tab || !backend) {
 			instance.term.write(
 				tab?.workspaceId
-					? "\x1b[33m这个工作区所在的电脑不支持终端（它的 Pier 可能需要升级，或者暂时无法连接）。\x1b[0m\r\n"
+					? "\x1b[33m这个工作区所在的电脑不支持终端（它的 Pier 可能需要升级，Windows 上需要运行桌面版，或者暂时无法连接）。\x1b[0m\r\n"
 					: "\x1b[33m仅桌面应用支持终端。\x1b[0m\r\n",
 			);
 			instance.term.write("\x1b[2m按回车键关闭\x1b[0m");
@@ -457,10 +543,21 @@ export class TerminalManager {
 	}
 }
 
-export const terminals = new TerminalManager(bridge.terminal, bridge.openExternal);
+export const terminals = new TerminalManager(bridge.terminal, bridge.openExternal, bridge.readClipboardText);
 
 export function useTerminals<T>(selector: (state: TerminalState) => T): T {
 	return useSyncExternalStore(terminals.subscribe, () => selector(terminals.getState()));
+}
+
+/** The terminals of a workspace (undefined: those opened for none), in tab order. */
+export function workspaceTerminals(state: TerminalState, workspaceId: string | undefined): TerminalTab[] {
+	return state.tabs.filter((tab) => tab.workspaceId === workspaceId);
+}
+
+/** The terminal a view of `tabs` shows: the one of them shown last, else the last one. */
+export function activeTerminal(state: TerminalState, tabs: readonly TerminalTab[]): string | undefined {
+	const keys = new Set(tabs.map((tab) => tab.key));
+	return state.recent.findLast((key) => keys.has(key)) ?? tabs.at(-1)?.key;
 }
 
 /** Short tab label: `zsh · workspace`, with the computer for another one: `zsh · workspace（Ubuntu）`. */

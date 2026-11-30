@@ -1,6 +1,6 @@
 // A small stand-in for `codex app-server` (newline-delimited JSON-RPC over stdio) used by the
 // Codex runtime tests. State lives in memory; rollout files are created in FAKE_CODEX_DIR.
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -24,8 +24,28 @@ function ask(method, params) {
 }
 
 function threadView(thread, withTurns = false) {
-	const { turns, archived, ...rest } = thread;
+	const { turns, archived, tokenUsage, loadedConfig, ...rest } = thread;
 	return { ...rest, turns: withTurns ? turns : [] };
+}
+
+/** Threads loaded in memory. Like Codex, a thread reads `config` overrides only when it is loaded. */
+const loaded = new Set();
+function load(thread, config) {
+	if (loaded.has(thread.id)) return;
+	loaded.add(thread.id);
+	thread.loadedConfig = config ?? null;
+}
+
+/** Notifications to send right after the response to the current request. */
+let afterResponse = [];
+
+/** Like Codex, replay a thread's latest token usage right after answering resume or fork. */
+function replayTokenUsage(thread) {
+	const turnId = thread.turns.at(-1)?.id;
+	if (!thread.tokenUsage || !turnId) return;
+	afterResponse.push(() =>
+		notify("thread/tokenUsage/updated", { threadId: thread.id, turnId, tokenUsage: thread.tokenUsage }),
+	);
 }
 
 function newThread(cwd, extra = {}) {
@@ -77,6 +97,7 @@ const MODELS = [
 		id: "gpt-mini",
 		model: "gpt-mini",
 		displayName: "GPT Mini",
+		description: "Small and fast.",
 		hidden: false,
 		supportedReasoningEfforts: [{ reasoningEffort: "low" }],
 		defaultReasoningEffort: "low",
@@ -86,6 +107,17 @@ const MODELS = [
 ];
 
 const active = new Map();
+/** Ids of the prediction forks (`experimentalPredictionMode`), oldest first. */
+const predictions = [];
+
+/**
+ * The effective configuration (`config/read`): `config.json` in FAKE_CODEX_DIR when a test wrote
+ * one (`model`, `model_provider`, `model_providers`, ...), like Codex reads `config.toml` anew.
+ */
+function config() {
+	const file = join(dir, "config.json");
+	return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -269,11 +301,71 @@ async function runTurn(thread, turn, text) {
 			complete({ ...item, status: "declined" });
 		}
 	}
+	if (text.includes("usage")) {
+		// A model request in the middle of the turn: a tool call, then the request's token usage.
+		const item = {
+			type: "commandExecution",
+			id: id("cmd"),
+			command: "ls",
+			cwd: thread.cwd,
+			status: "inProgress",
+			commandActions: [],
+			aggregatedOutput: null,
+			exitCode: null,
+			durationMs: null,
+		};
+		notify("item/started", { threadId, turnId, item, startedAtMs: Date.now() });
+		notify("thread/tokenUsage/updated", {
+			threadId,
+			turnId,
+			tokenUsage: {
+				total: {
+					totalTokens: 1234,
+					inputTokens: 1200,
+					cachedInputTokens: 1000,
+					outputTokens: 34,
+					reasoningOutputTokens: 0,
+				},
+				last: {
+					totalTokens: 1234,
+					inputTokens: 1200,
+					cachedInputTokens: 1000,
+					cacheWriteInputTokens: 150,
+					outputTokens: 34,
+					reasoningOutputTokens: 0,
+				},
+				modelContextWindow: 100000,
+			},
+		});
+		await sleep(50);
+		complete({ ...item, status: "completed", exitCode: 0, aggregatedOutput: "a.txt\n" });
+	}
 	if (text.includes("progress")) {
 		const item = { type: "agentMessage", id: id("msg"), text: "", phase: "commentary" };
 		notify("item/started", { threadId, turnId, item, startedAtMs: Date.now() });
 		notify("item/agentMessage/delta", { threadId, turnId, itemId: item.id, delta: "Progress reported." });
 		complete({ ...item, text: "Progress reported." });
+	}
+	if (text.includes("reconnect")) {
+		// The response breaks off mid-item and Codex requests it again: the unfinished items are dropped.
+		const reasoning = { type: "reasoning", id: id("rs"), summary: [], content: [] };
+		notify("item/started", { threadId, turnId, item: reasoning, startedAtMs: Date.now() });
+		notify("item/reasoning/summaryTextDelta", {
+			threadId,
+			turnId,
+			itemId: reasoning.id,
+			delta: "Half a thought",
+			summaryIndex: 0,
+		});
+		const item = { type: "agentMessage", id: id("msg"), text: "", phase: null };
+		notify("item/started", { threadId, turnId, item, startedAtMs: Date.now() });
+		notify("item/agentMessage/delta", { threadId, turnId, itemId: item.id, delta: "Cut off mid" });
+		notify("error", {
+			threadId,
+			turnId,
+			willRetry: true,
+			error: { message: "Reconnecting... 1/5", codexErrorInfo: null, additionalDetails: null },
+		});
 	}
 	if (text.includes("wait")) {
 		await new Promise((resolve) => {
@@ -306,20 +398,20 @@ async function runTurn(thread, turn, text) {
 		complete({ ...reasoning, summary: ["Thinking"] });
 		const message = { type: "agentMessage", id: id("msg"), text: "", phase: null };
 		notify("item/started", { threadId, turnId, item: message, startedAtMs: Date.now() });
-		const reply = `Reply to ${text}${steered.length ? ` + ${steered.length} steer` : ""}`;
+		// A prediction fork answers with the next prompt the last real turn suggests.
+		const reply = thread.prediction
+			? `Next after ${thread.prediction}`
+			: `Reply to ${text}${steered.length ? ` + ${steered.length} steer` : ""}`;
 		for (const chunk of reply.match(/.{1,5}/g) ?? []) {
 			notify("item/agentMessage/delta", { threadId, turnId, itemId: message.id, delta: chunk });
 		}
 		complete({ ...message, text: reply });
-		notify("thread/tokenUsage/updated", {
-			threadId,
-			turnId,
-			tokenUsage: {
-				total: { totalTokens: 30, inputTokens: 20, cachedInputTokens: 5, outputTokens: 10, reasoningOutputTokens: 0 },
-				last: { totalTokens: 30, inputTokens: 20, cachedInputTokens: 5, outputTokens: 10, reasoningOutputTokens: 0 },
-				modelContextWindow: 100000,
-			},
-		});
+		thread.tokenUsage = {
+			total: { totalTokens: 30, inputTokens: 20, cachedInputTokens: 5, outputTokens: 10, reasoningOutputTokens: 0 },
+			last: { totalTokens: 30, inputTokens: 20, cachedInputTokens: 5, outputTokens: 10, reasoningOutputTokens: 0 },
+			modelContextWindow: 100000,
+		};
+		notify("thread/tokenUsage/updated", { threadId, turnId, tokenUsage: thread.tokenUsage });
 		turn.status = "completed";
 	}
 	active.delete(threadId);
@@ -333,13 +425,19 @@ const handlers = {
 		return { userAgent: "fake", codexHome: dir, platformFamily: "unix", platformOs: "linux" };
 	},
 	"model/list": () => ({ data: MODELS, nextCursor: null }),
+	"config/read": () => ({ config: { model: null, model_provider: null, model_providers: {}, ...config() } }),
 	"thread/start": (params) => {
-		const thread = newThread(params.cwd);
+		const { model, model_provider } = config();
+		const thread = newThread(params.cwd, {
+			...(model ? { model } : {}),
+			...(model_provider ? { modelProvider: model_provider } : {}),
+		});
+		load(thread, params.config);
 		notify("thread/started", { thread: threadView(thread) });
 		return {
 			thread: threadView(thread),
-			model: "gpt-test",
-			modelProvider: "openai",
+			model: thread.model,
+			modelProvider: thread.modelProvider,
 			reasoningEffort: null,
 			serviceTier: thread.serviceTier,
 		};
@@ -353,6 +451,8 @@ const handlers = {
 	"thread/resume": (params) => {
 		const thread = threads.get(params.threadId);
 		if (!thread) throw new Error("no such thread");
+		load(thread, params.config);
+		replayTokenUsage(thread);
 		return {
 			thread: threadView(thread),
 			model: thread.model,
@@ -368,14 +468,48 @@ const handlers = {
 	},
 	"thread/fork": (params) => {
 		const source = threads.get(params.threadId);
+		if (params.experimentalPredictionMode) {
+			// Like Codex: an ephemeral fork of a loaded thread with all its turns and no overrides.
+			if (!experimentalApi) throw new Error("experimentalPredictionMode requires experimentalApi capability");
+			if (params.ephemeral !== true) throw new Error("`experimentalPredictionMode` requires `ephemeral: true`");
+			if (params.excludeTurns !== true)
+				throw new Error("ephemeral paginated thread/fork requires `excludeTurns: true`");
+			if (params.config)
+				throw new Error("`experimentalPredictionMode` cannot be combined with configuration overrides");
+			if (!loaded.has(source.id)) throw new Error("`experimentalPredictionMode` requires a loaded parent");
+			const last = source.turns.at(-1)?.items.find((i) => i.type === "userMessage")?.content?.[0]?.text ?? "";
+			const thread = newThread(source.cwd, {
+				forkedFromId: source.id,
+				ephemeral: true,
+				path: null,
+				turns: structuredClone(source.turns),
+				prediction: last,
+			});
+			loaded.add(thread.id);
+			predictions.push(thread.id);
+			return { thread: threadView(thread), model: thread.model, reasoningEffort: null, serviceTier: null };
+		}
 		const end = source.turns.findIndex((t) => t.id === params.lastTurnId);
 		const thread = newThread(source.cwd, {
 			forkedFromId: source.id,
 			preview: source.preview,
 			serviceTier: source.serviceTier,
 			turns: structuredClone(source.turns.slice(0, end + 1)),
+			tokenUsage: source.tokenUsage,
 		});
+		load(thread, params.config);
+		replayTokenUsage(thread);
 		return { thread: threadView(thread), model: thread.model, reasoningEffort: null, serviceTier: thread.serviceTier };
+	},
+	"thread/revert": (params) => {
+		const thread = threads.get(params.threadId);
+		if (!thread) throw new Error(`no rollout found for thread id ${params.threadId}`);
+		if (active.has(thread.id)) throw new Error("thread has an active turn");
+		const end = thread.turns.findIndex((t) => t.id === params.beforeTurnId);
+		if (end === -1) throw new Error(`unknown turn ${params.beforeTurnId}`);
+		thread.turns = thread.turns.slice(0, end);
+		afterResponse.push(() => notify("thread/reverted", { threadId: thread.id }));
+		return { thread: threadView(thread), turnsBackwardsCursor: null, itemsBackwardsCursor: null };
 	},
 	"thread/settings/update": (params) => {
 		if (!experimentalApi) throw new Error("thread/settings/update requires experimentalApi capability");
@@ -398,13 +532,20 @@ const handlers = {
 		threads.get(params.threadId).archived = true;
 		return {};
 	},
-	"thread/unsubscribe": () => ({}),
+	"thread/unsubscribe": (params) => {
+		if (!loaded.delete(params.threadId)) return { status: "notLoaded" };
+		afterResponse.push(() =>
+			notify("thread/status/changed", { threadId: params.threadId, status: { type: "notLoaded" } }),
+		);
+		return { status: "unsubscribed" };
+	},
 	"thread/compact/start": (params) => {
 		setTimeout(() => notify("thread/compacted", { threadId: params.threadId, turnId: "compact" }), 10);
 		return {};
 	},
 	"turn/start": (params) => {
 		const thread = threads.get(params.threadId);
+		if (!loaded.has(params.threadId)) throw new Error(`thread not loaded: ${params.threadId}`);
 		const text = params.input.find((i) => i.type === "text")?.text ?? "";
 		if (!thread.preview) thread.preview = text;
 		const userItem = {
@@ -438,6 +579,18 @@ const handlers = {
 	},
 	// Test helper: the approval decision a sub-agent got.
 	"fake/childApproval": () => [...threads.values()].find((t) => t.approval !== undefined)?.approval ?? null,
+	// Test helper: the `config` overrides the thread was loaded with (null without any).
+	"fake/loadedConfig": (params) => {
+		const thread = threads.get(params.threadId);
+		return { loaded: loaded.has(params.threadId), config: thread?.loadedConfig ?? null };
+	},
+	// Test helper: the prediction forks, whether each is still loaded and what its turn asked for.
+	"fake/predictions": () =>
+		predictions.map((threadId) => ({
+			threadId,
+			loaded: loaded.has(threadId),
+			turn: threads.get(threadId)?.lastTurnParams ?? null,
+		})),
 	// Test helper: what the last turn/start asked for.
 	"fake/lastTurn": (params) => threads.get(params.threadId)?.lastTurnParams ?? null,
 	"fake/rejectSettings": (params) => {
@@ -454,6 +607,9 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
 		try {
 			if (!handler) throw new Error(`unknown method ${message.method}`);
 			send({ id: message.id, result: await handler(message.params ?? {}) });
+			const after = afterResponse;
+			afterResponse = [];
+			for (const notifyAfter of after) notifyAfter();
 		} catch (error) {
 			send({ id: message.id, error: { code: -32000, message: error.message } });
 		}

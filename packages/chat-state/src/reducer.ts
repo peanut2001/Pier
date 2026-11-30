@@ -58,6 +58,8 @@ export interface ChatState {
 	contextInfo?: SessionContextInfo;
 	thinkingLevel: string;
 	fastMode?: boolean;
+	/** The predicted next prompt (1.76), shown in an empty composer until a run starts. */
+	suggestion?: string;
 	statuses: Record<string, string>;
 	widgets: Record<string, { lines: string[]; placement?: string }>;
 	title?: string;
@@ -149,7 +151,15 @@ export function applySnapshot(state: ChatState, snapshot: SessionSnapshot): Chat
 	if (snapshot.errorMessage) next.errorMessage = snapshot.errorMessage;
 	if (snapshot.capabilities) next.capabilities = snapshot.capabilities;
 	if (snapshot.fastMode !== undefined) next.fastMode = snapshot.fastMode;
+	if (snapshot.suggestion) next.suggestion = snapshot.suggestion;
 	return next;
+}
+
+/** `state` without its prompt suggestion (the same object when it has none). */
+export function withoutSuggestion(state: ChatState): ChatState {
+	if (state.suggestion === undefined) return state;
+	const { suggestion: _suggestion, ...rest } = state;
+	return rest;
 }
 
 function cloneAssistant(message: AssistantMessage): AssistantMessage {
@@ -390,8 +400,11 @@ export function reduceChat(state: ChatState, frame: EventFrame): ChatState {
 					followUp: [...((event.followUp as string[] | undefined) ?? [])],
 				},
 			};
-		case "session.status":
-			return { ...state, runState: event.state as SessionRunState };
+		case "session.status": {
+			const next = { ...state, runState: event.state as SessionRunState };
+			// A run makes the suggestion stale; the host clears it too.
+			return next.runState === "idle" ? next : withoutSuggestion(next);
+		}
 		case "compaction_start":
 			return { ...state, compacting: { reason: String(event.reason ?? "manual") } };
 		case "compaction_end": {
@@ -400,8 +413,8 @@ export function reduceChat(state: ChatState, frame: EventFrame): ChatState {
 			if (event.errorMessage) next = addNotice(next, "error", "compaction", String(event.errorMessage));
 			return next;
 		}
-		case "auto_retry_start":
-			return {
+		case "auto_retry_start": {
+			const next: ChatState = {
 				...state,
 				retry: {
 					attempt: Number(event.attempt ?? 0),
@@ -409,6 +422,16 @@ export function reduceChat(state: ChatState, frame: EventFrame): ChatState {
 					errorMessage: String(event.errorMessage ?? ""),
 				},
 			};
+			// pi retries a reply that failed (for example, cut off by a dropped connection) and leaves the
+			// failed attempt out of the session, so the transcript drops it too. Only while it is the run's
+			// last failure: `agent_start` clears `errorMessage`, and Claude Code and Codex retry within a run.
+			const last = state.messages.at(-1) as AssistantMessage | undefined;
+			if (state.errorMessage !== undefined && last?.role === "assistant" && last.stopReason === "error") {
+				next.messages = state.messages.slice(0, -1);
+				delete next.errorMessage;
+			}
+			return next;
+		}
 		case "auto_retry_end": {
 			const { retry: _r, ...rest } = state;
 			return rest;
@@ -426,6 +449,11 @@ export function reduceChat(state: ChatState, frame: EventFrame): ChatState {
 			return typeof event.level === "string" ? { ...state, thinkingLevel: event.level } : state;
 		case "session.fast":
 			return { ...state, fastMode: event.enabled as boolean };
+		case "session.suggestion": {
+			const text = typeof event.text === "string" && event.text ? event.text : undefined;
+			if (text === state.suggestion) return state;
+			return text ? { ...state, suggestion: text } : withoutSuggestion(state);
+		}
 		case "subagent.update": {
 			const subagent = event.subagent as SubagentInfo | undefined;
 			if (!subagent?.id) return state;

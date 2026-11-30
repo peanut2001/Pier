@@ -7,12 +7,13 @@ import {
 	type SlashActions,
 } from "@pier/chat-state";
 import type { WorkspaceInfo } from "@pier/protocol";
-import { type RefObject, useEffect, useRef, useState } from "react";
-import { draftToPrompt } from "../lib/composer-text.ts";
-import { type Draft, useStore } from "../lib/store.tsx";
+import { type Dispatch, type RefObject, type SetStateAction, useEffect, useRef, useState } from "react";
+import { promptWithContexts } from "../lib/browser-context.ts";
+import { draftToMessage, draftToPrompt } from "../lib/composer-text.ts";
+import { attachToDraft, type Draft, restoreToDraft, useStore } from "../lib/store.tsx";
 import { useVoiceInput } from "../lib/use-voice-input.ts";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput.tsx";
-import { IconArrowUp, IconImage, IconStop, IconX } from "./Icons.tsx";
+import { IconArrowUp, IconImage, IconMousePointer, IconScan, IconStop, IconX } from "./Icons.tsx";
 import { SessionModelPicker } from "./ModelPicker.tsx";
 import { PolicyPicker } from "./SessionControls.tsx";
 import { SlashMenu, type SlashMenuEntry, useSlashMenu } from "./SlashMenu.tsx";
@@ -47,14 +48,68 @@ function readImage(file: File): Promise<Draft["images"][number]> {
 }
 
 /**
- * Let the file panel insert file chips at the cursor of this composer.
+ * Let the file panel insert file chips at the cursor of this composer, the workspace browser
+ * attach what was picked on a page, and an edited message that could not be sent come back here.
  * `key` is the draft key (a session id, or the new-chat draft).
  */
-export function useComposerInsert(key: string, input: RefObject<ComposerInputHandle | null>): void {
+export function useComposerInsert(
+	key: string,
+	input: RefObject<ComposerInputHandle | null>,
+	setDraft: Dispatch<SetStateAction<Draft>>,
+): void {
 	const store = useStore();
 	useEffect(
-		() => store.registerComposer(key, (path, directory) => input.current?.insertFile(path, directory)),
-		[store, key, input],
+		() =>
+			store.registerComposer(key, {
+				insertFile: (path, directory) => input.current?.insertFile(path, directory),
+				attach: (attachment) => {
+					setDraft((draft) => attachToDraft(draft, attachment));
+					input.current?.focus();
+				},
+				restore: (restored) => {
+					setDraft((draft) => restoreToDraft(draft, restored));
+					input.current?.focus();
+				},
+			}),
+		[store, key, input, setDraft],
+	);
+}
+
+/** The images and browser picks attached to a draft, each with a remove button. */
+export function DraftAttachments({ draft, setDraft }: { draft: Draft; setDraft: Dispatch<SetStateAction<Draft>> }) {
+	const contexts = draft.contexts ?? [];
+	if (!draft.images.length && !contexts.length) return null;
+	return (
+		<div className="composer-images">
+			{contexts.map((context) => (
+				<div key={context.id} className="composer-context" title={context.text}>
+					{context.kind === "element" ? <IconMousePointer size={13} /> : <IconScan size={13} />}
+					<span className="composer-context-label">{context.label}</span>
+					{context.note ? <span className="composer-context-note">{context.note}</span> : null}
+					<button
+						type="button"
+						title="移除"
+						aria-label={`移除 ${context.label}`}
+						onClick={() => setDraft((d) => ({ ...d, contexts: (d.contexts ?? []).filter((c) => c.id !== context.id) }))}
+					>
+						<IconX size={11} />
+					</button>
+				</div>
+			))}
+			{draft.images.map((image, i) => (
+				// biome-ignore lint/suspicious/noArrayIndexKey: positional attachments.
+				<div key={i} className="composer-image">
+					<img src={`data:${image.mimeType};base64,${image.data}`} alt={image.name} />
+					<button
+						type="button"
+						title="移除"
+						onClick={() => setDraft((d) => ({ ...d, images: d.images.filter((_, j) => j !== i) }))}
+					>
+						<IconX size={11} />
+					</button>
+				</div>
+			))}
+		</div>
 	);
 }
 
@@ -90,7 +145,7 @@ export function Composer({
 		store.saveDraft(sessionId, draft);
 	}, [store, sessionId, draft]);
 
-	useComposerInsert(sessionId, input);
+	useComposerInsert(sessionId, input, setDraft);
 
 	// An extension asked to prefill the editor.
 	const editorNonce = chat.editorText?.nonce;
@@ -105,9 +160,12 @@ export function Composer({
 	const running = chat.runState === "streaming" || chat.runState === "retrying" || chat.runState === "compacting";
 	const closed = !!chat.closed;
 	const prompt = draftToPrompt(draft.text);
-	const canSend =
-		!voice.busy && !closed && chat.loaded && !sending && (prompt.trim().length > 0 || draft.images.length > 0);
+	const attached = draft.images.length > 0 || (draft.contexts?.length ?? 0) > 0;
+	const canSend = !voice.busy && !closed && chat.loaded && !sending && (prompt.trim().length > 0 || attached);
 	const menu = useSlashMenu(controller, prompt);
+	// The predicted next prompt (1.76) shows in the empty composer; Tab takes it.
+	const suggestion =
+		!running && !closed && !sending && !voice.busy && draft.text === "" && !attached ? chat.suggestion : undefined;
 
 	const actions: SlashActions = {
 		newSession: () => {
@@ -121,10 +179,11 @@ export function Composer({
 
 	async function send(mode: "auto" | "steer" | "followUp", override?: string) {
 		const text = draftToPrompt(override ?? draft.text).trim();
-		if (voice.busy || closed || !chat.loaded || sending || (!text && !draft.images.length)) return;
+		const contexts = draft.contexts ?? [];
+		if (voice.busy || closed || !chat.loaded || sending || (!text && !draft.images.length && !contexts.length)) return;
 		const images = draft.images.map(({ data, mimeType }) => ({ type: "image" as const, data, mimeType }));
 		const previous = { ...draft, text: override ?? draft.text };
-		const cleared = { text: "", images: [] };
+		let cleared: Draft = { text: "", images: [] };
 
 		let resolution = resolveSlash(text, menu.list.commands, menu.list.known, controller.chat.session?.runtime);
 		if (resolution.kind === "unknown" || (resolution.kind === "host" && !menu.list.known)) {
@@ -151,11 +210,19 @@ export function Composer({
 			return;
 		}
 
+		// Browser picks go with messages; a command leaves them in the draft for the next one.
+		if (resolution.kind === "host" && contexts.length) cleared = { ...cleared, contexts };
 		setDraft(cleared);
+		// A message carries picked files as inline-code paths, which the transcript shows as chips again;
+		// a command gets plain paths.
 		const result =
 			resolution.kind === "host"
 				? await controller.sendCommand(text, images, mode)
-				: await controller.send(text, images, mode);
+				: await controller.send(
+						promptWithContexts(draftToMessage(override ?? draft.text).trim(), contexts),
+						images,
+						mode,
+					);
 		setSending(false);
 		if (result === undefined) setDraft(previous);
 		input.current?.focus();
@@ -196,34 +263,20 @@ export function Composer({
 				void addFiles(e.dataTransfer.files);
 			}}
 		>
-			{draft.images.length ? (
-				<div className="composer-images">
-					{draft.images.map((image, i) => (
-						// biome-ignore lint/suspicious/noArrayIndexKey: positional attachments.
-						<div key={i} className="composer-image">
-							<img src={`data:${image.mimeType};base64,${image.data}`} alt={image.name} />
-							<button
-								type="button"
-								title="移除"
-								onClick={() => setDraft((d) => ({ ...d, images: d.images.filter((_, j) => j !== i) }))}
-							>
-								<IconX size={11} />
-							</button>
-						</div>
-					))}
-				</div>
-			) : null}
+			<DraftAttachments draft={draft} setDraft={setDraft} />
 			<SlashMenu menu={menu} onPick={(entry) => pick(entry)} />
 			<ComposerInput
 				ref={input}
 				value={draft.text}
 				disabled={closed}
+				suggestion={suggestion}
 				placeholder={
-					closed
+					suggestion ??
+					(closed
 						? "会话已关闭"
 						: running
 							? "补充指示以引导当前任务，Esc 停止…"
-							: "描述你的任务…（Enter 发送，Shift+Enter 换行，/ 使用命令）"
+							: "描述你的任务…（Enter 发送，Shift+Enter 换行，/ 使用命令）")
 				}
 				onChange={(text) => setDraft((d) => ({ ...d, text }))}
 				onOpenFile={(path) => store.openFilePreview(controller.workspaceId, path)}
@@ -236,6 +289,16 @@ export function Composer({
 				}}
 				onKeyDown={(e) => {
 					if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+					if (suggestion && e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
+						e.preventDefault();
+						setDraft((d) => ({ ...d, text: suggestion }));
+						return;
+					}
+					if (suggestion && e.key === "Escape") {
+						e.preventDefault();
+						controller.dismissSuggestion();
+						return;
+					}
 					if (menu.open) {
 						const entry = menu.entries[menu.active];
 						if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -293,6 +356,7 @@ export function Composer({
 				</div>
 				<div className="composer-actions">
 					<SessionModelPicker chat={chat} controller={controller} />
+					{suggestion ? <span className="composer-hint">Tab 填入建议 · Esc 忽略</span> : null}
 					{running ? (
 						<>
 							<span className="composer-hint">Enter 引导 · Alt+Enter 排队</span>

@@ -77,6 +77,8 @@ export interface AppUpdateStatus {
 	currentVersion: string;
 	/** The app checks for updates on its own. */
 	autoCheck: boolean;
+	/** Saved update route (1.59). Empty for GitHub, absent when remote selection is unavailable. */
+	mirrorPrefix?: string;
 	/** The available (or still pending, after a failed install) version. */
 	version?: string;
 	/** Release notes of `version` (Markdown). */
@@ -408,7 +410,7 @@ export type SessionRunState = "inactive" | "idle" | "streaming" | "compacting" |
  * Agent runtime that runs a session (1.22). `pi` is built in; `claude-code` and `codex` drive
  * the Claude Code and Codex CLIs installed on the host. Other ids may be added later.
  */
-export type AgentRuntimeId = "pi" | "claude-code" | "codex" | (string & {});
+export type AgentRuntimeId = "pi" | "claude-code" | "codex" | "opencode" | "hermes" | (string & {});
 
 export const DEFAULT_AGENT_RUNTIME: AgentRuntimeId = "pi";
 
@@ -422,6 +424,8 @@ export interface AgentRuntimeCapabilities {
 	compact: boolean;
 	/** `session.forkPoints` / `session.fork`. */
 	fork: boolean;
+	/** `session.rewind` (1.72). Absent from older hosts: unsupported. */
+	rewind?: boolean;
 	/** `session.rename`. */
 	rename: boolean;
 	/** `model.set`. */
@@ -430,6 +434,8 @@ export interface AgentRuntimeCapabilities {
 	thinking: boolean;
 	/** `fast.set` (1.43). Absent from older hosts: unsupported. */
 	fastMode?: boolean;
+	/** `contextLimit.set` (1.64). Absent from older hosts: unsupported. */
+	contextLimit?: ContextLimitSupport;
 	/** `session.reload`. */
 	reload: boolean;
 	/** Image attachments in prompts. */
@@ -437,6 +443,24 @@ export interface AgentRuntimeCapabilities {
 	/** pi extensions, packages and `settings.json` apply to this runtime. */
 	piExtensions: boolean;
 }
+
+/**
+ * How a runtime keeps a session's context under the limit set with `contextLimit.set` (1.64).
+ * The limit never shortens the model's own window: the runtime compacts the conversation before
+ * it grows past the limit.
+ */
+export interface ContextLimitSupport {
+	/** Smallest limit the runtime accepts, in tokens. */
+	min: number;
+	/**
+	 * `request`: the runtime checks the context before each model request, also in the middle of a
+	 * turn. `turn`: only after a turn ends, so one long turn can still grow past the limit.
+	 */
+	enforcement: "request" | "turn";
+}
+
+/** Largest context limit a client may set (1.64). */
+export const MAX_CONTEXT_LIMIT = 100_000_000;
 
 /** One agent runtime the host knows (1.22). */
 export interface AgentRuntimeInfo {
@@ -452,6 +476,8 @@ export interface AgentRuntimeInfo {
 	/** Executable the host runs, for CLI runtimes. */
 	executable?: string;
 	capabilities: AgentRuntimeCapabilities;
+	/** Context limit new sessions of this runtime start with (`contextLimit.set` with `asDefault`, 1.64). */
+	contextLimitDefault?: number;
 }
 
 export interface SessionSummary {
@@ -496,8 +522,19 @@ export interface SessionCleanupResult {
 
 export interface ModelInfo {
 	provider: string;
+	/**
+	 * Display name of `provider` when it differs from the id (1.60), e.g. `云链API · claude企业级` for
+	 * `yunlian-claude-11r9sb4`. Clients fall back to the id.
+	 */
+	providerName?: string;
 	id: string;
 	name: string;
+	/**
+	 * What the runtime says about the model (1.71), e.g. Claude Code's `Use the default model
+	 * (currently Opus 5.5) · $4/$20 per Mtok` for `default`. Only runtimes that describe their
+	 * models send it (Claude Code, Codex's catalog); clients show the id without it.
+	 */
+	description?: string;
 	reasoning: boolean;
 	input: string[];
 	contextWindow?: number;
@@ -509,6 +546,13 @@ export interface ModelInfo {
 export interface SessionContextInfo {
 	/** Model context window, when the runtime knows it. */
 	contextWindow?: number;
+	/**
+	 * Tokens in the context after the latest model request, when the runtime reports them apart
+	 * from the usage of replies (1.58). Codex reports them after every request, including the ones
+	 * in the middle of a turn, and again when a session is reopened. Clients prefer this to the
+	 * usage of the last reply.
+	 */
+	contextTokens?: number;
 	/** Whether the automatic compaction policy is configured here or by the runtime. */
 	autoCompaction: "configured" | "disabled" | "runtime";
 	/** Context size at which the configured automatic compaction starts. */
@@ -517,6 +561,12 @@ export interface SessionContextInfo {
 	reserveTokens?: number;
 	/** Recent tokens retained verbatim by the configured compaction policy. */
 	keepRecentTokens?: number;
+	/**
+	 * The session's context limit (`contextLimit.set`, 1.64): the runtime compacts the conversation
+	 * before it grows past this many tokens. Clients measure the context against the smaller of it
+	 * and `contextWindow`. Absent: the model's window is the limit.
+	 */
+	contextLimit?: number;
 }
 
 /** Where a slash command offered by the host comes from (1.5). */
@@ -600,11 +650,16 @@ export interface HostInfo {
 	version: string;
 	protocolVersion: string;
 	platform: string;
+	/**
+	 * Version of the pi the host has loaded. Since 1.61 pi is the user's own installation, not
+	 * part of Pier: `""` when it is not installed (or too old to load); see `runtime.list`.
+	 */
 	piVersion: string;
 	agentDir: string;
 	/**
 	 * The host can run shells for its clients (`terminal.*`, 1.18): it runs inside a desktop app
-	 * that provides pseudo-terminals. Absent on older hosts and headless ones.
+	 * that provides pseudo-terminals, or (since Pier 0.2.66) runs without one on Linux / macOS
+	 * and starts them itself. Absent on older hosts and on headless ones on Windows.
 	 */
 	terminals?: boolean;
 }
@@ -652,6 +707,8 @@ export interface SessionSnapshot {
 	thinkingLevel: ThinkingLevel;
 	/** Whether Codex Fast mode is enabled (1.43). Absent for other runtimes/older hosts. */
 	fastMode?: boolean;
+	/** The predicted next prompt (1.76, see `session.suggestion`). Absent when there is none. */
+	suggestion?: string;
 	statuses: Record<string, string>;
 	widgets: Record<string, { lines: string[]; placement?: string }>;
 	title?: string;
@@ -1288,54 +1345,113 @@ export interface PiSettingsChangeResult {
 	reload: ExtensionReloadSummary;
 }
 
-// ---- Claude Code and Codex configuration files (1.23) -------------------------------------
+// ---- Claude Code, Codex and OpenCode configuration files (1.23) ----------------------------
 
-/** Agent runtimes whose own configuration files Pier edits (1.23). */
-export const AgentConfigRuntimeSchema = z.enum(["claude-code", "codex"]);
+/** Agent runtimes whose own configuration files Pier edits (1.23; `opencode` 1.62). */
+export const AgentConfigRuntimeSchema = z.enum(["claude-code", "codex", "opencode"]);
 export type AgentConfigRuntime = z.infer<typeof AgentConfigRuntimeSchema>;
 
+/** Agents Pier installs from their verified native releases (1.32): Claude Code and Codex. */
+export const NativeAgentRuntimeSchema = z.enum(["claude-code", "codex"]);
+export type NativeAgentRuntime = z.infer<typeof NativeAgentRuntimeSchema>;
+
 /**
- * Download routes of the native CLI installer (1.50). `official` downloads from Anthropic or GitHub;
+ * Agents Pier installs and updates on the Host computer: Claude Code and Codex (1.32) from their
+ * native releases, pi (1.61) through pi's own installer and `pi update`, OpenCode (1.65) from
+ * its native release into `~/.opencode/bin`, where OpenCode's own installer puts it.
+ */
+export const AgentInstallRuntimeSchema = z.enum(["claude-code", "codex", "pi", "opencode"]);
+export type AgentInstallRuntime = z.infer<typeof AgentInstallRuntimeSchema>;
+
+/**
+ * Download routes of the agent installer (1.50). `official` downloads from Anthropic or GitHub;
  * `npmmirror` fetches Claude Code's npm package and the others relay Codex's GitHub release. Every
- * route is verified against the official SHA-256.
+ * route is verified against the official SHA-256. For pi (1.61) `npmmirror` makes npm install pi's
+ * packages from npmmirror; pi's installer and versions still come from pi.dev. OpenCode (1.65)
+ * relays its GitHub release, or fetches its npm platform package from npmmirror (verified against
+ * the SHA-512 that registry.npmjs.org publishes).
  */
 export const AgentInstallSourceSchema = z.enum(["official", "npmmirror", "ghfast", "gh-proxy", "ghproxy"]);
 export type AgentInstallSource = z.infer<typeof AgentInstallSourceSchema>;
 
 /** Routes each runtime accepts, the default first. */
-export const AGENT_INSTALL_SOURCES: Record<AgentConfigRuntime, readonly AgentInstallSource[]> = {
+export const AGENT_INSTALL_SOURCES: Record<AgentInstallRuntime, readonly AgentInstallSource[]> = {
 	"claude-code": ["official", "npmmirror"],
 	codex: ["official", "ghfast", "gh-proxy", "ghproxy"],
+	pi: ["official", "npmmirror"],
+	opencode: ["official", "ghfast", "gh-proxy", "ghproxy", "npmmirror"],
 };
 
-/** A native CLI installation on the Host computer (1.32). Jobs survive client disconnects. */
+/**
+ * Node.js that pi's installer needs and the Host did not find on its PATH (1.66). The Host reads
+ * the user's PATH again before each pi installation, so installing Node.js and starting the
+ * installation again is enough.
+ */
+export interface NodeRequirement {
+	/** The oldest Node.js pi's installer accepts, e.g. "22.19.0". */
+	minimum: string;
+	/**
+	 * `missing`: no `node` on PATH; `outdated`: an older `node` (or one whose version could not be
+	 * read); `npm-missing`: a recent enough `node`, but no `npm`.
+	 */
+	problem: "missing" | "outdated" | "npm-missing";
+	/** The `node` found on PATH. */
+	node?: string;
+	/** Its version, without a leading "v". */
+	nodeVersion?: string;
+	/**
+	 * A command the user can run in a terminal of that computer to install Node.js with npm
+	 * (`winget install OpenJS.NodeJS.LTS`, `brew install node`); absent where no single command fits.
+	 */
+	command?: string;
+}
+
+/** An agent installation on the Host computer (1.32). Jobs survive client disconnects. */
 export interface AgentInstallationStatus {
-	runtime: AgentConfigRuntime;
+	runtime: AgentInstallRuntime;
 	state: "idle" | "checking" | "downloading" | "verifying" | "installing" | "ready" | "error";
 	/** The route of the current or last job (1.50). */
 	source?: AgentInstallSource;
 	version?: string;
 	downloadedBytes?: number;
 	totalBytes?: number;
+	/** The last line the installer printed while `installing` (pi, 1.61). */
+	detail?: string;
 	error?: string;
+	/** pi (1.66), with `state: "error"`: the installation needs Node.js or npm first. */
+	nodeRequirement?: NodeRequirement;
 }
 
 export interface AgentInstallationResult {
 	installation: AgentInstallationStatus;
 	agent: AgentRuntimeInfo;
+	/**
+	 * Host preference for background updates of this runtime (default on): Claude Code and Codex
+	 * from 1.56, pi and OpenCode from 1.73.
+	 */
+	autoUpdate?: boolean;
+	/**
+	 * pi only (1.61): the version installed on disk when it differs from the pi the Host has
+	 * loaded (`agent.version`). It takes effect when the Host restarts.
+	 */
+	installedVersion?: string;
 }
 
 /**
  * A configuration file of an agent runtime. `user`: in the runtime's configuration directory
- * (`~/.claude/settings.json`, `~/.codex/config.toml`). `project`: shared settings of a workspace
- * (`.claude/settings.json`, `.codex/config.toml`). `local`: Claude Code's personal settings of a
- * workspace (`.claude/settings.local.json`, usually not committed).
+ * (`~/.claude/settings.json`, `~/.codex/config.toml`, `~/.config/opencode/opencode.json`).
+ * `project`: shared settings of a workspace (`.claude/settings.json`, `.codex/config.toml`,
+ * `opencode.json`). `local`: Claude Code's personal settings of a workspace
+ * (`.claude/settings.local.json`, usually not committed).
  */
 export const AgentConfigScopeSchema = z.enum(["user", "project", "local"]);
 export type AgentConfigScope = z.infer<typeof AgentConfigScopeSchema>;
 
-/** `json` (Claude Code) or `toml` (Codex). */
-export type AgentConfigFormat = "json" | "toml";
+/**
+ * `json` (Claude Code), `toml` (Codex) or `jsonc` (OpenCode, 1.62: JSON with comments and
+ * trailing commas).
+ */
+export type AgentConfigFormat = "json" | "jsonc" | "toml";
 
 export interface AgentConfigFile {
 	scope: AgentConfigScope;

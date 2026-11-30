@@ -52,7 +52,7 @@ export interface ShellTerminalHandlers {
 	exit(code: number | null, error?: string): void;
 }
 
-/** A shell running in one of the desktop app's pseudo-terminals. */
+/** A shell running in a pseudo-terminal: the desktop app's, or the host's own (`pty-terminals.ts`). */
 export interface ShellTerminal {
 	readonly shell: string;
 	readonly cwd: string;
@@ -72,16 +72,20 @@ export interface AppUpdater {
 	onUpdateStatus(listener: (status: AppUpdateStatus) => void): () => void;
 	/** Check or begin installation; resolves with the current status. */
 	request(method: ShellMethod): Promise<AppUpdateStatus>;
+	setMirror?(prefix: string): Promise<AppUpdateStatus>;
 	close(): void;
 }
 
-/** The desktop app around the host, as far as the host can drive it. */
-export interface AppShell extends AppUpdater {
-	/** Whether the shell provides pseudo-terminals. */
+/** Whatever starts the shells the host runs for its clients (`terminal.*`). */
+export interface TerminalProvider {
+	/** Whether it provides pseudo-terminals. */
 	readonly terminals?: boolean;
 	/** Start the user's shell in a pseudo-terminal. Output may arrive before this resolves. */
 	openTerminal?(options: ShellTerminalOptions, handlers: ShellTerminalHandlers): Promise<ShellTerminal>;
 }
+
+/** The desktop app around the host, as far as the host can drive it. */
+export interface AppShell extends AppUpdater, TerminalProvider {}
 
 const STATES: ReadonlySet<AppUpdateState> = new Set([
 	"unsupported",
@@ -141,6 +145,7 @@ export function parseUpdateStatus(raw: unknown): AppUpdateStatus | undefined {
 	const lastChecked = count(value.lastChecked);
 	if (lastChecked !== undefined) status.lastChecked = lastChecked;
 	if (value.installNeedsAuth === true) status.installNeedsAuth = true;
+	if (typeof value.mirrorPrefix === "string") status.mirrorPrefix = value.mirrorPrefix;
 	return status;
 }
 
@@ -207,7 +212,18 @@ export class StdioShell implements AppShell {
 	}
 
 	async request(method: ShellMethod): Promise<AppUpdateStatus> {
-		const status = parseUpdateStatus(await this.call(method, undefined, this.timeoutMs));
+		return this.updateCall(method);
+	}
+
+	setMirror(prefix: string): Promise<AppUpdateStatus> {
+		return this.updateCall("update.setMirror", { prefix });
+	}
+
+	private async updateCall(
+		method: ShellMethod | "update.setMirror",
+		params?: { prefix: string },
+	): Promise<AppUpdateStatus> {
+		const status = parseUpdateStatus(await this.call(method, params, this.timeoutMs));
 		if (!status) throw new Error("The desktop app sent an invalid update status");
 		return status;
 	}

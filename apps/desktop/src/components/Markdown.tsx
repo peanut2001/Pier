@@ -1,3 +1,4 @@
+import { remarkGfmCjk } from "@pier/chat-state/markdown";
 import {
 	type ComponentProps,
 	createContext,
@@ -10,7 +11,6 @@ import {
 } from "react";
 import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
-import remarkGfm from "remark-gfm";
 import { filePreviewError, markdownFilePath, markdownUrlTransform } from "../lib/markdown-files.ts";
 import { isSensitiveFile } from "../lib/sensitive-files.ts";
 import { useStore } from "../lib/store.tsx";
@@ -32,6 +32,11 @@ export function MarkdownFiles({
 	return <FileContext.Provider value={value}>{children}</FileContext.Provider>;
 }
 
+/** The conversation whose files the surrounding `MarkdownFiles` resolves references against. */
+export function useMarkdownFiles(): { workspaceId: string; basePath?: string } | undefined {
+	return useContext(FileContext);
+}
+
 function textOf(node: ReactNode): string {
 	if (typeof node === "string" || typeof node === "number") return String(node);
 	if (Array.isArray(node)) return node.map(textOf).join("");
@@ -41,7 +46,16 @@ function textOf(node: ReactNode): string {
 	return "";
 }
 
-export function CopyButton({ text, label = "复制", iconOnly }: { text: string; label?: string; iconOnly?: boolean }) {
+export function CopyButton({
+	text,
+	label = "复制",
+	iconOnly,
+}: {
+	/** The text, or a function that reads it when clicked (e.g. from an editor). */
+	text: string | (() => string);
+	label?: string;
+	iconOnly?: boolean;
+}) {
 	const [copied, setCopied] = useState(false);
 	return (
 		<button
@@ -49,7 +63,7 @@ export function CopyButton({ text, label = "复制", iconOnly }: { text: string;
 			className={`copy-button${iconOnly ? " icon-only" : ""}${copied ? " copied" : ""}`}
 			title={iconOnly ? label : undefined}
 			onClick={() => {
-				void navigator.clipboard.writeText(text).then(() => {
+				void navigator.clipboard.writeText(typeof text === "function" ? text() : text).then(() => {
 					setCopied(true);
 					setTimeout(() => setCopied(false), 1500);
 				});
@@ -158,7 +172,7 @@ function Image({ src, alt, title }: ComponentProps<"img">) {
 }
 
 const components = { pre: Pre, a: Link, img: Image };
-const remarkPlugins = [remarkGfm];
+const remarkPlugins = [remarkGfmCjk];
 const rehypePlugins = [[rehypeHighlight, { detect: false, ignoreMissing: true }]] as ComponentProps<
 	typeof ReactMarkdown
 >["rehypePlugins"];

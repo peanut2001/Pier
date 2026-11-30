@@ -7,6 +7,7 @@ import type {
 	Query,
 	SDKMessage,
 	SDKUserMessage,
+	SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
 	type AgentRuntimeCapabilities,
@@ -63,12 +64,14 @@ export const CLAUDE_CAPABILITIES: AgentRuntimeCapabilities = {
 	followUp: true,
 	compact: true,
 	fork: true,
+	rewind: true,
 	rename: true,
 	setModel: true,
 	thinking: true,
 	reload: false,
 	images: true,
 	piExtensions: false,
+	contextLimit: { min: 100_000, enforcement: "request" },
 };
 
 /** An idle session stops its Claude Code process after this long (it resumes on the next prompt). */
@@ -92,6 +95,8 @@ export interface ClaudeSessionHost {
 	model(id: string): ModelInfo | undefined;
 	commands(): SessionCommandInfo[];
 	defaultThinkingLevel(): ThinkingLevel;
+	/** How long an idle session keeps its Claude Code process; defaults to `PROCESS_IDLE_MS`. */
+	processIdleMs?: number;
 	log(message: string): void;
 }
 
@@ -107,6 +112,8 @@ export interface ClaudeSessionStart {
 type Json = Record<string, unknown>;
 
 interface StreamState {
+	/** API message id. */
+	id?: string;
 	/** Claude content block index → pi content index. */
 	index: Map<number, number>;
 	kind: Map<number, string>;
@@ -149,6 +156,11 @@ function sdkUserMessage(text: string, images: ImageInput[] | undefined, uuid: st
 	} as unknown as SDKUserMessage;
 }
 
+function isBackgroundTasksMessage(message: SDKMessage): boolean {
+	const m = message as unknown as Json;
+	return m.type === "system" && m.subtype === "background_tasks_changed";
+}
+
 /** A Claude Code session driven through the Claude Agent SDK (which runs the `claude` CLI). */
 export class ClaudeCodeSession extends ManagedSession {
 	readonly runtimeId = "claude-code";
@@ -178,6 +190,30 @@ export class ClaudeCodeSession extends ManagedSession {
 	private runWaiters: Array<() => void> = [];
 	private lastCompactTokens = 0;
 	private idleTimer: ReturnType<typeof setTimeout> | undefined;
+	/**
+	 * A setting Claude Code reads when it starts (the context limit, prompt suggestions) changed
+	 * while it was busy: restart it once the run ends.
+	 */
+	private restartWhenIdle = false;
+	/** Whether the running Claude Code process predicts the next prompt (`promptSuggestions`). */
+	private processSuggests = false;
+	/**
+	 * Set by `rewind`: the last stored entry the conversation keeps. The next process resumes the
+	 * session at it (`resumeSessionAt`), so the next prompt continues there in the same file.
+	 */
+	private resumeAt: string | undefined;
+	/**
+	 * Claude Code's live background tasks (background shell commands, backgrounded subagents, MCP
+	 * tasks), without the ambient ones. They run inside its process and report back to the
+	 * conversation when they finish, so the process must outlive them: while any runs, the session
+	 * is busy and its process is not stopped for idleness.
+	 */
+	private readonly backgroundTasks = new Set<string>();
+	/**
+	 * Whether the process reports its background tasks as a whole set (`background_tasks_changed`);
+	 * for older ones the set follows the task start and end messages.
+	 */
+	private backgroundLevel = false;
 	/** Claude Code task id of each subagent (keyed by its `Agent` tool call id), for `stopTask`. */
 	private readonly agentTasks = new Map<string, string>();
 	/** Subagent (`Agent` tool call id) of each Claude Code task id. */
@@ -237,22 +273,39 @@ export class ClaudeCodeSession extends ManagedSession {
 		return this.transcript.isRunning;
 	}
 
+	/** Background tasks keep the session loaded too: unloading it would stop Claude Code. */
+	override get busy(): boolean {
+		return super.busy || this.backgroundTasks.size > 0;
+	}
+
 	// ---------------------------------------------------------------- Claude Code process
 
 	private async ensureQuery(): Promise<{ query: Query; input: InputQueue<SDKUserMessage> }> {
 		if (this.idleTimer) clearTimeout(this.idleTimer);
 		this.idleTimer = undefined;
+		// A context limit changed during the last run takes effect when Claude Code starts. A prompt
+		// right after that run can arrive before the restart `finishRun` schedules: restart now.
+		if (this.restartWhenIdle) this.restartIfIdle();
 		if (this.query && this.input) return { query: this.query, input: this.input };
 		const executable = this.host.executable();
 		if (!executable)
 			throw new PierProtocolError("CONFLICT", "Claude Code (`claude`) is not installed on this computer");
 		const sdk = await this.host.sdk();
 		const input = new InputQueue<SDKUserMessage>();
+		const suggests = this.suggestionsEnabled;
+		const persisted = this.persisted;
+		const resumeAt = persisted ? this.resumeAt : undefined;
+		// Every caller sends something right away, which Claude Code writes after that entry: the
+		// file's latest branch then starts there, and later processes resume it as usual.
+		this.resumeAt = undefined;
 		const options: Options = {
 			cwd: this.workspacePath,
 			pathToClaudeCodeExecutable: executable,
-			...(this.persisted ? { resume: this.sessionId } : { sessionId: this.sessionId }),
+			...(persisted ? { resume: this.sessionId } : { sessionId: this.sessionId }),
+			...(resumeAt ? { resumeSessionAt: resumeAt } : {}),
 			includePartialMessages: true,
+			// Claude Code predicts the next prompt after each turn on the turn's prompt cache (1.76).
+			...(suggests ? { promptSuggestions: true } : {}),
 			systemPrompt: { type: "preset", preset: "claude_code" },
 			settingSources: ["user", "project", "local"],
 			permissionMode: "default",
@@ -263,6 +316,9 @@ export class ClaudeCodeSession extends ManagedSession {
 				: this.thinkingChosen
 					? { effort: this.thinkingLevel as Options["effort"] }
 					: {}),
+			// Claude Code compacts before the context reaches this window (1.64; `autoCompactWindow`
+			// takes 100k and more, and at most the model's own window).
+			...(this.contextLimit !== undefined ? { settings: { autoCompactWindow: this.contextLimit } } : {}),
 			env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: "pier" },
 			stderr: (data: string) => {
 				const line = data.trim();
@@ -272,6 +328,8 @@ export class ClaudeCodeSession extends ManagedSession {
 		const query = sdk.query({ prompt: input, options });
 		this.query = query;
 		this.input = input;
+		this.processSuggests = suggests;
+		this.resetBackgroundTasks();
 		void this.consume(query);
 		return { query, input };
 	}
@@ -281,6 +339,8 @@ export class ClaudeCodeSession extends ManagedSession {
 		try {
 			for await (const message of query) {
 				if (this.disposed) break;
+				// The task set of a process stopped for a restart is not its successor's.
+				if (query !== this.query && isBackgroundTasksMessage(message)) continue;
 				this.handle(message);
 			}
 		} catch (error) {
@@ -291,12 +351,17 @@ export class ClaudeCodeSession extends ManagedSession {
 				this.input?.close();
 				this.input = undefined;
 			}
-			if (!this.disposed && this.running) {
-				this.finishRun(failure ?? "Claude Code exited before the reply finished.");
+			// A process stopped for a restart can end after its successor started: leave the new
+			// process's run, queue and subagents alone.
+			if (this.query === undefined) {
+				this.resetBackgroundTasks();
+				if (!this.disposed && this.running) {
+					this.finishRun(failure ?? "Claude Code exited before the reply finished.");
+				}
+				this.stopAllSubagents();
+				for (const prompt of this.queued) this.host.log(`dropped queued prompt ${prompt.uuid} (Claude Code exited)`);
+				this.queued = [];
 			}
-			this.stopAllSubagents();
-			for (const prompt of this.queued) this.host.log(`dropped queued prompt ${prompt.uuid} (Claude Code exited)`);
-			this.queued = [];
 		}
 	}
 
@@ -334,6 +399,12 @@ export class ClaudeCodeSession extends ManagedSession {
 				return;
 			case "command_lifecycle":
 				if (m.state === "started" && typeof m.command_uuid === "string") this.startQueued(m.command_uuid);
+				return;
+			case "prompt_suggestion":
+				// Sent after the turn's `result`; a prompt sent since then makes it stale.
+				if (!this.running && this.queued.length === 0 && typeof m.suggestion === "string") {
+					this.offerSuggestion(m.suggestion);
+				}
 				return;
 			default:
 				return;
@@ -380,10 +451,13 @@ export class ClaudeCodeSession extends ManagedSession {
 		switch (event.type) {
 			case "message_start": {
 				this.endFallback();
+				// A response that broke off before `message_stop` is requested again.
+				this.discardStream();
 				const message = (event.message ?? {}) as Json;
 				if (typeof message.id === "string") this.streamed.add(message.id);
 				const usage = anthropicUsage(message.usage);
 				this.stream = {
+					...(typeof message.id === "string" ? { id: message.id } : {}),
 					index: new Map(),
 					kind: new Map(),
 					json: new Map(),
@@ -492,6 +566,9 @@ export class ClaudeCodeSession extends ManagedSession {
 		const message = (m.message ?? {}) as Json;
 		const id = typeof message.id === "string" ? message.id : undefined;
 		if (id && this.streamed.has(id)) return;
+		// A whole message while a streamed one has not ended: Claude Code fell back to a request without
+		// streaming after the stream broke off, and this message replaces the streamed one.
+		if (id && this.stream?.id) this.discardStream();
 		const t = this.transcript;
 		if (this.fallbackId !== id) {
 			this.endFallback();
@@ -507,6 +584,14 @@ export class ClaudeCodeSession extends ManagedSession {
 		const usage = anthropicUsage(message.usage);
 		if (usage && t.streaming) t.setUsage(usage);
 		if (message.stop_reason) this.endFallback(stopReason(message.stop_reason));
+	}
+
+	/** Drop what a stream that never reached `message_stop` added to the reply. */
+	private discardStream(): void {
+		const stream = this.stream;
+		if (!stream) return;
+		this.stream = undefined;
+		this.transcript.discard(stream.index.values());
 	}
 
 	private endFallback(reason?: string): void {
@@ -595,18 +680,106 @@ export class ClaudeCodeSession extends ManagedSession {
 		const waiters = this.runWaiters;
 		this.runWaiters = [];
 		for (const resolve of waiters) resolve();
-		this.scheduleProcessStop();
+		if (this.restartWhenIdle) setTimeout(() => this.restartIfIdle(), 0);
+		else this.scheduleProcessStop();
 	}
 
-	/** Stop the idle Claude Code process to free memory; the next prompt resumes the session. */
+	/** Nothing to do and nothing running in the background: the process may stop. */
+	private get idle(): boolean {
+		return (
+			!this.running &&
+			this.queued.length === 0 &&
+			this.bridge.pendingRequests.length === 0 &&
+			this.backgroundTasks.size === 0
+		);
+	}
+
+	/**
+	 * Claude Code reads the context limit (`autoCompactWindow`) and whether to suggest prompts when
+	 * it starts, so stop it once it has nothing to do; the next prompt resumes the session with the
+	 * new settings.
+	 */
+	private restartIfIdle(): void {
+		if (!this.query) {
+			this.restartWhenIdle = false;
+			return;
+		}
+		if (!this.idle) {
+			this.restartWhenIdle = true;
+			return;
+		}
+		this.restartWhenIdle = false;
+		if (this.idleTimer) clearTimeout(this.idleTimer);
+		this.idleTimer = undefined;
+		this.stopProcess();
+	}
+
+	protected override applyContextLimit(): void {
+		this.restartIfIdle();
+	}
+
+	override promptSuggestionsChanged(enabled: boolean): void {
+		super.promptSuggestionsChanged(enabled);
+		if (this.query && this.processSuggests !== enabled) this.restartIfIdle();
+	}
+
+	/**
+	 * Stop the idle Claude Code process to free memory; the next prompt resumes the session. Not
+	 * while a background task runs: it would die with the process. The countdown starts again when
+	 * the last one ends.
+	 */
 	private scheduleProcessStop(): void {
 		if (this.idleTimer) clearTimeout(this.idleTimer);
 		this.idleTimer = setTimeout(() => {
 			this.idleTimer = undefined;
-			if (this.running || this.queued.length > 0 || this.bridge.pendingRequests.length > 0) return;
-			this.stopProcess();
-		}, PROCESS_IDLE_MS);
+			if (this.idle) this.stopProcess();
+		}, this.host.processIdleMs ?? PROCESS_IDLE_MS);
 		this.idleTimer.unref?.();
+	}
+
+	// ---------------------------------------------------------------- background tasks
+
+	/** A new or exited process has no background tasks yet. */
+	private resetBackgroundTasks(): void {
+		this.backgroundTasks.clear();
+		this.backgroundLevel = false;
+	}
+
+	/** `background_tasks_changed`: the whole set of live tasks, which replaces ours. */
+	private onBackgroundTasks(m: Json): void {
+		const had = this.backgroundTasks.size > 0;
+		this.backgroundLevel = true;
+		this.backgroundTasks.clear();
+		for (const task of Array.isArray(m.tasks) ? (m.tasks as Json[]) : []) {
+			// Ambient tasks (watchers, tasks kept out of the transcript) are not work to wait for.
+			if (typeof task.task_id === "string" && task.ambient !== true) this.backgroundTasks.add(task.task_id);
+		}
+		if (had) this.backgroundTasksEnded();
+	}
+
+	/**
+	 * Claude Code without `background_tasks_changed`: a task counts from its start to its end
+	 * (`task_notification`, or `task_updated` to a final status).
+	 */
+	private trackTask(m: Json): void {
+		if (this.backgroundLevel || typeof m.task_id !== "string") return;
+		if (m.subtype === "task_started") {
+			if (m.skip_transcript !== true) this.backgroundTasks.add(m.task_id);
+			return;
+		}
+		const status = ((m.patch ?? {}) as Json).status;
+		const ended =
+			m.subtype === "task_notification" || status === "completed" || status === "failed" || status === "killed";
+		if (ended && this.backgroundTasks.delete(m.task_id)) this.backgroundTasksEnded();
+	}
+
+	/**
+	 * A task ended. With the last one gone the idle countdown starts over. A context limit restart
+	 * waits for the next prompt or the end of the run that reports the tasks' results, so the
+	 * results are not lost with the process.
+	 */
+	private backgroundTasksEnded(): void {
+		if (this.backgroundTasks.size === 0 && this.query && this.idle) this.scheduleProcessStop();
 	}
 
 	private stopProcess(): void {
@@ -657,16 +830,22 @@ export class ClaudeCodeSession extends ManagedSession {
 				this.endCompaction();
 				return;
 			}
+			case "background_tasks_changed":
+				this.onBackgroundTasks(m);
+				return;
 			case "task_started":
+				this.trackTask(m);
 				this.onTaskStarted(m);
 				return;
 			case "task_progress":
 				this.onTaskProgress(m);
 				return;
 			case "task_updated":
+				this.trackTask(m);
 				this.onTaskUpdated(m);
 				return;
 			case "task_notification":
+				this.trackTask(m);
 				this.onTaskNotification(m);
 				return;
 			case "api_retry": {
@@ -1077,10 +1256,10 @@ export class ClaudeCodeSession extends ManagedSession {
 
 	private contextInfo(model = this.modelInfo()): SessionContextInfo {
 		const contextWindow = this.reportedWindow ?? model.contextWindow;
-		return {
+		return this.withContextLimit({
 			autoCompaction: "runtime",
 			...(contextWindow ? { contextWindow } : {}),
-		};
+		});
 	}
 
 	protected content(): SessionContent {
@@ -1249,13 +1428,59 @@ export class ClaudeCodeSession extends ManagedSession {
 		return this.host.commands();
 	}
 
-	override async forkPoints(): Promise<Array<{ entryId: string; text: string }>> {
+	/**
+	 * The stored conversation as the session continues it: up to the entry `rewind` went back to
+	 * while no prompt has been sent since. Empty while nothing is stored.
+	 */
+	async storedEntries(): Promise<SessionMessage[]> {
 		if (!this.persisted) return [];
 		const sdk = await this.host.sdk();
 		const entries = await sdk.getSessionMessages(this.sessionId, { dir: this.workspacePath });
-		return convertTranscript(entries)
+		if (!this.resumeAt) return entries;
+		const end = entries.findIndex((e) => e.uuid === this.resumeAt);
+		return end === -1 ? entries : entries.slice(0, end + 1);
+	}
+
+	override async forkPoints(): Promise<Array<{ entryId: string; text: string }>> {
+		return convertTranscript(await this.storedEntries())
 			.filter((m): m is UserMessage => m.role === "user" && m.entryId !== undefined)
 			.map((m) => ({ entryId: m.entryId as string, text: userContentText(m.content) }));
+	}
+
+	/**
+	 * Keep the stored entries before the message: the next process resumes the session at the
+	 * last of them (`resumeSessionAt`) and Claude Code writes the next prompt after it, in the same
+	 * file, where the dropped entries stay. Claude Code cannot resume a session at its start, so
+	 * going back to the first message moves the file to Pier's trash, and the session starts over
+	 * under the same id.
+	 */
+	protected override async rewindTo(entryId: string): Promise<void> {
+		const entries = await this.storedEntries();
+		const index = entries.findIndex((e) => e.uuid === entryId);
+		if (entries[index]?.type !== "user") throw new PierProtocolError("BAD_REQUEST", "Invalid entry ID for rewinding");
+		if (this.idleTimer) clearTimeout(this.idleTimer);
+		this.idleTimer = undefined;
+		this.stopProcess();
+		const kept = entries.slice(0, index);
+		const last = kept.at(-1);
+		if (last) this.resumeAt = last.uuid;
+		else {
+			const file = this.sessionFile;
+			if (file) this.options.trashFile?.(file);
+			if (this.sessionFile) throw new PierProtocolError("CONFLICT", "Could not move the session file to the trash");
+			this.resumeAt = undefined;
+			// The title was stored in the file: write it again once the new one exists.
+			if (this.name) this.pendingName = this.name;
+		}
+		const messages = convertTranscript(kept);
+		this.transcript.load(messages);
+		const agents = storedSubagents(messages, true);
+		this.subagents.load(agents.map((a) => a.info));
+		this.agentIds.clear();
+		this.agentTasks.clear();
+		this.taskAgents.clear();
+		this.childMessages.clear();
+		for (const agent of agents) if (agent.agentId) this.agentIds.set(agent.info.id, agent.agentId);
 	}
 
 	protected async disposeRuntime(): Promise<void> {

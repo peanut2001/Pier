@@ -16,19 +16,23 @@ import {
 	errorMessage,
 	ManagedSession,
 	type ManagedSessionOptions,
+	MIN_CONTEXT_LIMIT,
 	type SessionContent,
 	type SessionDescription,
 } from "../managed-session.ts";
+import { compareVersions } from "../peers/ssh/remote.ts";
 import {
 	firstPromptOf,
 	type ImagePart,
 	LiveTranscript,
 	type TextPart,
 	type TranscriptMessage,
+	type Usage,
 	type UserMessage,
 	usageFrom,
 	userContentText,
 } from "../runtimes/live-transcript.ts";
+import { SUGGESTION_INSTRUCTION } from "../runtimes/prompt-suggestion.ts";
 import { clip, type SubagentPatch, type SubagentRuntimeHooks } from "../runtimes/subagents.ts";
 import type { CodexAppServer } from "./app-server.ts";
 import {
@@ -40,6 +44,7 @@ import {
 	effortToLevel,
 	levelToEffort,
 	reasoningText,
+	storedSubagents,
 	toolCallFor,
 	toolResultFor,
 	userInputContent,
@@ -50,6 +55,7 @@ export const CODEX_CAPABILITIES: AgentRuntimeCapabilities = {
 	followUp: true,
 	compact: true,
 	fork: true,
+	rewind: true,
 	rename: true,
 	setModel: true,
 	thinking: true,
@@ -57,9 +63,29 @@ export const CODEX_CAPABILITIES: AgentRuntimeCapabilities = {
 	reload: false,
 	images: true,
 	piExtensions: false,
+	contextLimit: { min: MIN_CONTEXT_LIMIT, enforcement: "request" },
 };
 
 type Json = Record<string, unknown>;
+
+/** How long a thread may take to unload before it is resumed with a new context limit. */
+const UNLOAD_TIMEOUT_MS = 5000;
+
+/** Oldest Codex whose `thread/fork` has prediction mode (`experimentalPredictionMode`). */
+export const MIN_PREDICTION_VERSION = "0.165.0";
+/** Longest a prompt prediction may take before it is given up. */
+const PREDICTION_TIMEOUT_MS = 60_000;
+/** Items a prediction may produce; any other (a tool call) stops it. */
+const PREDICTION_ITEMS = new Set(["userMessage", "agentMessage", "reasoning", "hookPrompt", "plan"]);
+
+/**
+ * Configuration overrides for `thread/start`, `thread/resume` and `thread/fork` that make Codex
+ * compact before the context reaches `limit` (1.64). Codex reads them only when it loads the
+ * thread: before a request it compacts once the context reaches the limit.
+ */
+export function codexLimitConfig(limit: number | undefined): { config?: Json } {
+	return limit === undefined ? {} : { config: { model_auto_compact_token_limit: limit } };
+}
 
 /** What a Codex session needs from its runtime. */
 export interface CodexSessionHost {
@@ -72,6 +98,8 @@ export interface CodexSessionHost {
 	adopt(threadId: string, session: CodexSession): () => void;
 	/** Every turn of a thread with full items, oldest first. */
 	turns(threadId: string): Promise<Json[]>;
+	/** Version of the Codex CLI, when known. */
+	version(): Promise<string | undefined>;
 	log(message: string): void;
 }
 
@@ -84,6 +112,8 @@ export interface CodexThreadStart {
 	messages?: TranscriptMessage[];
 	/** Sub-agents of a stored thread. */
 	subagents?: SubagentInfo[];
+	/** Token usage Codex replayed for a resumed or forked thread (`ThreadTokenUsage`). */
+	tokenUsage?: Json;
 }
 
 /** A sub-agent thread the session's agent started. */
@@ -122,6 +152,29 @@ function userContent(text: string, images: ImageInput[] | undefined): UserMessag
 	return parts;
 }
 
+/** A token count Codex reported, or 0. */
+function tokenCount(value: unknown): number {
+	const count = Number(value ?? 0);
+	return Number.isFinite(count) && count > 0 ? count : 0;
+}
+
+/** A Codex `TokenUsageBreakdown` as Pier usage: cache reads and writes are part of its `inputTokens`. */
+function codexUsage(breakdown: Json): Usage {
+	const cacheRead = tokenCount(breakdown.cachedInputTokens);
+	const cacheWrite = tokenCount(breakdown.cacheWriteInputTokens);
+	return usageFrom({
+		input: Math.max(0, tokenCount(breakdown.inputTokens) - cacheRead - cacheWrite),
+		output: tokenCount(breakdown.outputTokens),
+		cacheRead,
+		cacheWrite,
+	});
+}
+
+/** Tokens in the context after the request a `TokenUsageBreakdown` describes, as pi counts them. */
+function contextTokensOf(breakdown: Json): number {
+	return codexUsage(breakdown).totalTokens || tokenCount(breakdown.totalTokens);
+}
+
 /** A Codex thread driven through `codex app-server`. */
 export class CodexSession extends ManagedSession {
 	readonly runtimeId = "codex";
@@ -135,7 +188,10 @@ export class CodexSession extends ManagedSession {
 	private modelId: string | undefined;
 	private thinkingLevel: ThinkingLevel;
 	private serviceTier: string | null | undefined;
+	/** Changes of thread settings (Fast mode, reloading for a context limit), one after another. */
 	private fastChange: Promise<unknown> = Promise.resolve();
+	/** The context limit changed while the thread was busy: reload it once it is idle. */
+	private reloadForLimit = false;
 	private turnId: string | undefined;
 	/** Content index of streamed text and reasoning items. */
 	private readonly itemIndex = new Map<string, number>();
@@ -147,10 +203,15 @@ export class CodexSession extends ManagedSession {
 	private pendingError: string | undefined;
 	private retrying = false;
 	private compacting = false;
+	/** Why the running compaction started, for its `compaction_end`. */
+	private compactionReason: "manual" | "threshold" = "manual";
 	private compactWaiters: Array<() => void> = [];
+	/** Usage of the latest model request of the running turn, for the reply that ends it. */
 	private lastUsage: Json | undefined;
 	/** Reported by Codex after the first turn; model/list does not always include it. */
 	private contextWindow: number | undefined;
+	/** Tokens in the context after the latest model request, as Codex reported them. */
+	private contextTokens: number | undefined;
 	private offNotifications: (() => void) | undefined;
 	private offExit: (() => void) | undefined;
 	private unregister: (() => void) | undefined;
@@ -185,6 +246,7 @@ export class CodexSession extends ManagedSession {
 		if (start.messages) this.transcript.load(start.messages);
 		this.subagents.provider = CODEX_PROVIDER;
 		if (start.subagents) this.subagents.load(start.subagents);
+		if (start.tokenUsage) this.recordTokenUsage(start.tokenUsage);
 	}
 
 	static start(options: ManagedSessionOptions, host: CodexSessionHost, start: CodexThreadStart): CodexSession {
@@ -224,10 +286,45 @@ export class CodexSession extends ManagedSession {
 
 	private contextInfo(model = this.currentModel()): SessionContextInfo {
 		const contextWindow = model?.contextWindow ?? this.contextWindow;
-		return {
-			autoCompaction: "runtime",
+		const limit = this.contextLimit;
+		return this.withContextLimit({
+			// With a limit Codex compacts once the context reaches it (`model_auto_compact_token_limit`).
+			autoCompaction: limit === undefined ? "runtime" : "configured",
 			...(contextWindow ? { contextWindow } : {}),
-		};
+			...(this.contextTokens ? { contextTokens: this.contextTokens } : {}),
+			...(limit !== undefined ? { compactionThreshold: contextWindow ? Math.min(limit, contextWindow) : limit } : {}),
+		});
+	}
+
+	/**
+	 * Record a `ThreadTokenUsage` report; returns whether the context window or size changed. Codex
+	 * sends one after every model request (also in the middle of a turn, between tool calls) and
+	 * replays the latest one when a thread is resumed or forked, so the context size is known right
+	 * away instead of only with the reply that ends a turn.
+	 */
+	private recordTokenUsage(usage: Json): boolean {
+		const last = (usage.last ?? usage.total) as Json | undefined;
+		// A replay while idle belongs to an earlier turn, not to the reply of the next one.
+		if (this.running) this.lastUsage = last;
+		const reported = Number(usage.modelContextWindow);
+		const contextWindow = Number.isSafeInteger(reported) && reported > 0 ? reported : this.contextWindow;
+		const contextTokens = (last && contextTokensOf(last)) || this.contextTokens;
+		if (contextWindow === this.contextWindow && contextTokens === this.contextTokens) return false;
+		this.contextWindow = contextWindow;
+		this.contextTokens = contextTokens;
+		return true;
+	}
+
+	/** A token usage report from the app server: clients learn the new context size at once. */
+	private applyTokenUsage(usage: Json): void {
+		if (!this.recordTokenUsage(usage)) return;
+		const model = this.currentModel();
+		this.emit({
+			type: "session.model",
+			...(model ? { model } : {}),
+			contextInfo: this.contextInfo(model),
+			thinkingLevel: this.thinkingLevel,
+		});
 	}
 
 	// ---------------------------------------------------------------- app-server events
@@ -376,25 +473,17 @@ export class CodexSession extends ManagedSession {
 				const turn = (params.turn ?? {}) as Json;
 				const error = (turn.error as Json | null | undefined)?.message;
 				const failure = turn.status === "failed" ? String(error ?? this.pendingError ?? "The turn failed") : undefined;
+				// Not after a compaction, nor when a queued prompt starts the next turn right away.
+				const followed = this.queued.length > 0 || this.compacting;
 				this.finishTurn(failure);
-				return;
-			}
-			case "thread/tokenUsage/updated": {
-				const usage = (params.tokenUsage ?? {}) as Json;
-				this.lastUsage = (usage.last ?? usage.total) as Json | undefined;
-				const contextWindow = Number(usage.modelContextWindow);
-				if (Number.isSafeInteger(contextWindow) && contextWindow > 0 && contextWindow !== this.contextWindow) {
-					this.contextWindow = contextWindow;
-					const model = this.currentModel();
-					this.emit({
-						type: "session.model",
-						...(model ? { model } : {}),
-						contextInfo: this.contextInfo(model),
-						thinkingLevel: this.thinkingLevel,
-					});
+				if (turn.status === "completed" && !followed && !this.reloadForLimit) {
+					this.suggestNext((signal) => this.predictNextPrompt(signal));
 				}
 				return;
 			}
+			case "thread/tokenUsage/updated":
+				this.applyTokenUsage((params.tokenUsage ?? {}) as Json);
+				return;
 			case "thread/name/updated": {
 				const name = typeof params.threadName === "string" ? params.threadName : undefined;
 				if (name && name !== this.name) {
@@ -410,6 +499,10 @@ export class CodexSession extends ManagedSession {
 				const error = (params.error ?? {}) as Json;
 				const message = String(error.message ?? "Codex reported an error");
 				if (params.willRetry === true) {
+					// The response broke off and Codex requests it again. Codex drops the items it had not
+					// finished (the retry starts over), so the reply drops what they streamed too.
+					t.discard(this.itemIndex.values());
+					this.itemIndex.clear();
 					this.retrying = true;
 					this.emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 0, delayMs: 0, errorMessage: message });
 					this.setRunState("retrying");
@@ -420,6 +513,76 @@ export class CodexSession extends ManagedSession {
 			}
 			default:
 				return;
+		}
+	}
+
+	/**
+	 * Predict the user's next prompt (1.76) the way Codex's own clients do: on an ephemeral fork of
+	 * the thread in prediction mode, which starts from the loaded thread's config, tools and history
+	 * to reuse its prompt cache. The fork's turn runs read-only without approvals and stops at its
+	 * first tool call; the fork is dropped afterwards and never shows in the thread list.
+	 */
+	private async predictNextPrompt(signal: AbortSignal): Promise<string | undefined> {
+		const version = await this.host.version();
+		if (version && compareVersions(version, MIN_PREDICTION_VERSION) < 0) return undefined;
+		if (signal.aborted) return undefined;
+		const server = this.host.server();
+		let forkId: string | undefined;
+		let off: (() => void) | undefined;
+		try {
+			const fork = await server.request<{ thread?: Json }>("thread/fork", {
+				threadId: this.threadId,
+				experimentalPredictionMode: true,
+				ephemeral: true,
+				excludeTurns: true,
+			});
+			forkId = typeof fork.thread?.id === "string" ? fork.thread.id : undefined;
+			if (!forkId || signal.aborted) return undefined;
+			const threadId = forkId;
+			let turnId: string | undefined;
+			let text: string | undefined;
+			const finished = new Promise<boolean>((resolve) => {
+				const timer = setTimeout(() => resolve(false), PREDICTION_TIMEOUT_MS);
+				timer.unref?.();
+				const end = (completed: boolean) => {
+					clearTimeout(timer);
+					resolve(completed);
+				};
+				signal.addEventListener("abort", () => end(false), { once: true });
+				off = server.onNotification((method, params) => {
+					if (params.threadId !== threadId) return;
+					if (method === "turn/started") {
+						const id = ((params.turn ?? {}) as Json).id;
+						if (typeof id === "string") turnId = id;
+					} else if (method === "item/started" || method === "item/completed") {
+						const item = (params.item ?? {}) as Json;
+						if (!PREDICTION_ITEMS.has(String(item.type))) end(false);
+						else if (method === "item/completed" && item.type === "agentMessage") text = String(item.text ?? "");
+					} else if (method === "turn/completed") {
+						end(((params.turn ?? {}) as Json).status === "completed");
+					}
+				});
+			});
+			const low = this.currentModel()?.thinkingLevels?.includes("low");
+			const started = await server.request<{ turn?: Json }>("turn/start", {
+				threadId,
+				input: toInput(SUGGESTION_INSTRUCTION, undefined),
+				// Prediction mode lets the fork think less than the thread.
+				...(low ? { effort: "low" } : {}),
+				approvalPolicy: "never",
+				sandboxPolicy: { type: "readOnly", networkAccess: false },
+			});
+			if (typeof started.turn?.id === "string") turnId ??= started.turn.id;
+			if (await finished) return text;
+			if (turnId) await server.request("turn/interrupt", { threadId, turnId }).catch(() => undefined);
+			return undefined;
+		} catch (error) {
+			if (!signal.aborted)
+				this.host.log(`codex ${this.threadId.slice(0, 8)}: prompt suggestion failed: ${errorMessage(error)}`);
+			return undefined;
+		} finally {
+			off?.();
+			if (forkId) void server.request("thread/unsubscribe", { threadId: forkId }).catch(() => undefined);
 		}
 	}
 
@@ -463,6 +626,7 @@ export class CodexSession extends ManagedSession {
 			case "contextCompaction":
 				if (!this.compacting) {
 					this.compacting = true;
+					this.compactionReason = "threshold";
 					this.emit({ type: "compaction_start", reason: "threshold" });
 					this.setRunState("compacting");
 				}
@@ -814,17 +978,7 @@ export class CodexSession extends ManagedSession {
 	private finishTurn(failure?: string): void {
 		const t = this.transcript;
 		const usage = this.lastUsage;
-		if (usage && t.streaming) {
-			const input = Number(usage.inputTokens ?? 0);
-			const cached = Number(usage.cachedInputTokens ?? 0);
-			t.setUsage(
-				usageFrom({
-					input: Math.max(0, input - cached),
-					output: Number(usage.outputTokens ?? 0),
-					cacheRead: cached,
-				}),
-			);
-		}
+		if (usage && t.streaming) t.setUsage(codexUsage(usage));
 		this.lastUsage = undefined;
 		this.pendingError = undefined;
 		if (this.retrying) {
@@ -840,6 +994,8 @@ export class CodexSession extends ManagedSession {
 		for (const q of this.queued) q.steer = false;
 		t.endRun(failure);
 		this.setRunState("idle");
+		// Before the next queued turn, which waits for the thread settings to change.
+		if (this.reloadForLimit && !this.compacting) this.reloadLater();
 		const next = this.queued.shift();
 		if (next) {
 			this.emitQueue();
@@ -854,7 +1010,7 @@ export class CodexSession extends ManagedSession {
 		this.compacting = false;
 		this.emit({
 			type: "compaction_end",
-			reason: "manual",
+			reason: this.compactionReason,
 			...(failure ? {} : { result: { summary: "", tokensBefore: 0 } }),
 			aborted: false,
 			willRetry: false,
@@ -864,6 +1020,7 @@ export class CodexSession extends ManagedSession {
 		const waiters = this.compactWaiters;
 		this.compactWaiters = [];
 		for (const resolve of waiters) resolve();
+		if (this.reloadForLimit && !this.running) this.reloadLater();
 	}
 
 	// ---------------------------------------------------------------- ManagedSession
@@ -928,6 +1085,7 @@ export class CodexSession extends ManagedSession {
 		this.setRunState("streaming");
 		const user = this.transcript.addUser(content);
 		try {
+			// Also waits for the thread to be reloaded with a new context limit.
 			await this.fastChange;
 			const response = await this.host.server().request<{ turn?: Json }>("turn/start", {
 				threadId: this.threadId,
@@ -1041,8 +1199,10 @@ export class CodexSession extends ManagedSession {
 
 	override async compact(_instructions?: string): Promise<{ summary: string; tokensBefore: number }> {
 		if (this.running) throw new PierProtocolError("CONFLICT", "Wait for the agent to finish before compacting");
+		await this.fastChange;
 		const done = new Promise<void>((resolve) => this.compactWaiters.push(resolve));
 		this.compacting = true;
+		this.compactionReason = "manual";
 		this.emit({ type: "compaction_start", reason: "manual" });
 		this.setRunState("compacting");
 		try {
@@ -1122,6 +1282,80 @@ export class CodexSession extends ManagedSession {
 		return change;
 	}
 
+	/**
+	 * Codex takes the context limit only when it loads a thread (`thread/resume` with `config`), so a
+	 * new limit reloads the thread: right away when it is idle, otherwise after the running turn.
+	 * Prompts sent meanwhile wait for the reload.
+	 */
+	protected override async applyContextLimit(): Promise<void> {
+		if (this.running || this.compacting) {
+			this.reloadForLimit = true;
+			return;
+		}
+		await this.reloadThread();
+	}
+
+	/** Reload the thread for a context limit set during the turn that just ended. */
+	private reloadLater(): void {
+		void this.reloadThread().catch((error: unknown) => {
+			this.emit({ type: "ui.notify", level: "error", message: errorMessage(error) });
+		});
+	}
+
+	/** Unload the thread and resume it with the current context limit (after other settings changes). */
+	private reloadThread(): Promise<void> {
+		this.reloadForLimit = false;
+		const change = this.fastChange.then(() => this.resumeWithLimit());
+		this.fastChange = change.catch(() => {});
+		return change;
+	}
+
+	private async resumeWithLimit(): Promise<void> {
+		const server = this.host.server();
+		const threadId = this.threadId;
+		let finish: () => void = () => {};
+		const unloaded = new Promise<void>((resolve) => {
+			const timer = setTimeout(() => finish(), UNLOAD_TIMEOUT_MS);
+			timer.unref?.();
+			const off = server.onNotification((method, params) => {
+				if (params.threadId !== threadId) return;
+				const status = (params.status ?? {}) as Json;
+				if (method === "thread/closed" || (method === "thread/status/changed" && status.type === "notLoaded")) {
+					finish();
+				}
+			});
+			finish = () => {
+				clearTimeout(timer);
+				off();
+				resolve();
+			};
+		});
+		try {
+			// The app server unloads a thread when its last subscriber leaves; resuming a loaded
+			// thread would keep the limit it was loaded with.
+			const left = await server.request<Json>("thread/unsubscribe", { threadId });
+			if (left?.status === "unsubscribed") await unloaded;
+		} finally {
+			finish();
+		}
+		const policy = codexPolicy(this.options.workspace().policy);
+		const params = {
+			threadId,
+			cwd: this.workspacePath,
+			approvalPolicy: policy.approvalPolicy,
+			sandbox: policy.sandbox,
+			excludeTurns: true,
+		};
+		try {
+			await server.request("thread/resume", { ...params, ...codexLimitConfig(this.contextLimit) });
+		} catch (error) {
+			// Keep the thread usable without the limit rather than leave it unloaded.
+			this.host.log(`resuming Codex thread ${threadId} with a context limit failed: ${errorMessage(error)}`);
+			await server.request("thread/resume", params);
+			throw new PierProtocolError("CONFLICT", `Codex did not accept the context limit: ${errorMessage(error)}`);
+		}
+	}
+
 	override forkPoints(): Array<{ entryId: string; text: string }> {
 		return this.transcript.messages
 			.filter((m): m is UserMessage => m.role === "user" && typeof m.entryId === "string" && m.entryId !== "")
@@ -1131,6 +1365,33 @@ export class CodexSession extends ManagedSession {
 	/** Turn ids in order, for forking. */
 	turnIds(): string[] {
 		return this.forkPoints().map((p) => p.entryId);
+	}
+
+	/**
+	 * Codex replaces the thread's stored history with the turns before the message's turn
+	 * (`thread/revert`, which needs a thread with paginated history) and continues from there.
+	 * Files the dropped turns changed stay as they are.
+	 */
+	protected override async rewindTo(entryId: string): Promise<void> {
+		if (!this.turnIds().includes(entryId)) {
+			throw new PierProtocolError("BAD_REQUEST", "Invalid entry ID for rewinding");
+		}
+		try {
+			await this.host.server().request("thread/revert", { threadId: this.threadId, beforeTurnId: entryId });
+		} catch (error) {
+			throw new PierProtocolError("CONFLICT", `Codex could not go back in this thread: ${errorMessage(error)}`);
+		}
+		const turns = await this.host.turns(this.threadId);
+		this.transcript.load(convertTurns(turns));
+		// Forget the sub-agents the dropped turns started.
+		const stored = storedSubagents(turns);
+		const kept = new Set(stored.map((subagent) => subagent.id));
+		for (const [threadId, child] of this.children) {
+			if (kept.has(threadId)) continue;
+			child.unadopt?.();
+			this.children.delete(threadId);
+		}
+		this.subagents.load(stored.map((subagent) => this.subagents.get(subagent.id) ?? subagent));
 	}
 
 	protected async disposeRuntime(): Promise<void> {

@@ -24,6 +24,12 @@
 	line-height: 1.5;
 }
 
+/* Replies carry no speaker label, as in Codex: the user's bubble marks each turn, and a turn's
+   consecutive replies sit closer together so they read as one flow (margins collapse to 14px). */
+.message.assistant + .message.assistant {
+	margin-top: -16px;
+}
+
 .message.user {
 	width: fit-content;
 	max-width: min(78%, 640px);
@@ -40,6 +46,43 @@
 .user-text {
 	white-space: pre-wrap;
 	word-break: break-word;
+}
+
+/* A file picked into a sent message (FileRefText.tsx), drawn like the composer's chip. */
+.file-ref-chip,
+button.file-ref-chip,
+button.file-ref-chip:hover:not(:disabled) {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	max-width: 260px;
+	margin: 0 1px;
+	padding: 0 6px;
+	border: 1px solid var(--border-strong);
+	border-radius: 6px;
+	background: var(--bg-active);
+	color: var(--text);
+	font-size: 13px;
+	font-weight: 400;
+	line-height: 20px;
+	vertical-align: 1px;
+	white-space: nowrap;
+}
+
+button.file-ref-chip:hover:not(:disabled) {
+	border-color: var(--accent-ring);
+	background: var(--accent-soft);
+}
+
+.file-ref-chip > .icon-svg {
+	flex-shrink: 0;
+	color: var(--accent-text);
+}
+
+.file-ref-chip-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	font-family: var(--mono);
 }
 
 /* Copy and edit under the bubble's right edge while the pointer is on it, as ChatGPT places them.
@@ -86,6 +129,17 @@
 	box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
+.message.user-edit.dragging {
+	border-style: dashed;
+	border-color: var(--accent);
+	background: var(--accent-soft);
+}
+
+/* The message's images (Composer's DraftAttachments), each with a remove button. */
+.user-edit .composer-images {
+	padding: 4px 0 0;
+}
+
 .user-edit textarea,
 .user-edit textarea:focus {
 	width: 100%;
@@ -111,6 +165,13 @@
 	padding: 0 16px;
 	border-radius: 999px;
 	font-size: 13.5px;
+}
+
+/* Adding an image sits on the left, away from cancel and send. */
+.user-edit-actions button.user-edit-attach {
+	width: 34px;
+	margin-right: auto;
+	padding: 0;
 }
 
 /* Send in the theme's inverse, like ChatGPT's black button: black on light, near white on dark. */
@@ -288,6 +349,7 @@ button.user-edit-cancel {
 }
 
 .thinking-toggle {
+	max-width: 100%;
 	gap: 7px;
 	padding: 3px 10px 3px 8px;
 	border: none;
@@ -307,6 +369,19 @@ button.user-edit-cancel {
 	color: var(--accent-text);
 }
 
+/* The latest reasoning-summary title, next to a collapsed thinking block. */
+.thinking-headline {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	color: var(--text-faint);
+}
+
+.thinking-headline::before {
+	content: "·";
+	margin-right: 7px;
+}
+
 .thinking-text {
 	max-height: 360px;
 	overflow-y: auto;
@@ -316,7 +391,6 @@ button.user-edit-cancel {
 	color: var(--text-muted);
 	font-size: 13px;
 	line-height: 1.65;
-	white-space: pre-wrap;
 	animation: fade-in 0.2s var(--ease);
 }
 
@@ -487,6 +561,16 @@ button.markdown-image {
 	padding: 10px 14px;
 }
 
+/* Thinking is compact: reasoning-summary titles stand out from the muted text. */
+.thinking-text .markdown p {
+	margin: 0.35em 0;
+}
+
+.thinking-text .markdown strong {
+	color: var(--text);
+	font-weight: 600;
+}
+
 /* ---- copy button & code blocks --------------------------------------------------- */
 
 .copy-button {
@@ -528,24 +612,24 @@ button.markdown-image {
 	align-items: center;
 	justify-content: space-between;
 	padding: 4px 6px 4px 14px;
-	background: rgba(255, 255, 255, 0.03);
-	border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+	background: var(--code-tint);
+	border-bottom: 1px solid var(--code-line);
 }
 
 .code-lang {
 	font-family: var(--mono);
 	font-size: 11.5px;
-	color: #8a8f9c;
+	color: var(--code-faint);
 	text-transform: lowercase;
 }
 
 .code-block .copy-button {
-	color: #8a8f9c;
+	color: var(--code-faint);
 }
 
 .code-block .copy-button:hover:not(:disabled) {
-	background: rgba(255, 255, 255, 0.07);
-	color: #e6e8eb;
+	background: var(--code-hover);
+	color: var(--code-text);
 }
 
 .code-block pre {
@@ -555,7 +639,7 @@ button.markdown-image {
 	font-family: var(--mono);
 	font-size: 12.5px;
 	line-height: 1.6;
-	color: #e6e8eb;
+	color: var(--code-text);
 	background: transparent;
 }
 
@@ -563,6 +647,84 @@ button.markdown-image {
 .tool-preview code.hljs {
 	background: transparent;
 	padding: 0;
+}
+
+/* main.tsx loads highlight.js's GitHub Dark colours; on the light theme's paper code surfaces the
+   tokens take GitHub's light palette (highlight.js styles/github.css) instead. */
+:root[data-theme="light"] .hljs,
+:root[data-theme="light"] .hljs-subst,
+:root[data-theme="light"] .hljs-emphasis,
+:root[data-theme="light"] .hljs-strong {
+	color: #24292e;
+}
+
+:root[data-theme="light"] .hljs-doctag,
+:root[data-theme="light"] .hljs-keyword,
+:root[data-theme="light"] .hljs-meta .hljs-keyword,
+:root[data-theme="light"] .hljs-template-tag,
+:root[data-theme="light"] .hljs-template-variable,
+:root[data-theme="light"] .hljs-type,
+:root[data-theme="light"] .hljs-variable.language_ {
+	color: #d73a49;
+}
+
+:root[data-theme="light"] .hljs-title,
+:root[data-theme="light"] .hljs-title.class_,
+:root[data-theme="light"] .hljs-title.class_.inherited__,
+:root[data-theme="light"] .hljs-title.function_ {
+	color: #6f42c1;
+}
+
+:root[data-theme="light"] .hljs-attr,
+:root[data-theme="light"] .hljs-attribute,
+:root[data-theme="light"] .hljs-literal,
+:root[data-theme="light"] .hljs-meta,
+:root[data-theme="light"] .hljs-number,
+:root[data-theme="light"] .hljs-operator,
+:root[data-theme="light"] .hljs-variable,
+:root[data-theme="light"] .hljs-selector-attr,
+:root[data-theme="light"] .hljs-selector-class,
+:root[data-theme="light"] .hljs-selector-id,
+:root[data-theme="light"] .hljs-section {
+	color: #005cc5;
+}
+
+:root[data-theme="light"] .hljs-regexp,
+:root[data-theme="light"] .hljs-string,
+:root[data-theme="light"] .hljs-meta .hljs-string {
+	color: #032f62;
+}
+
+:root[data-theme="light"] .hljs-built_in,
+:root[data-theme="light"] .hljs-symbol {
+	color: #e36209;
+}
+
+:root[data-theme="light"] .hljs-comment,
+:root[data-theme="light"] .hljs-code,
+:root[data-theme="light"] .hljs-formula {
+	color: #6a737d;
+}
+
+:root[data-theme="light"] .hljs-name,
+:root[data-theme="light"] .hljs-quote,
+:root[data-theme="light"] .hljs-selector-tag,
+:root[data-theme="light"] .hljs-selector-pseudo {
+	color: #22863a;
+}
+
+:root[data-theme="light"] .hljs-bullet {
+	color: #735c0f;
+}
+
+:root[data-theme="light"] .hljs-addition {
+	color: #22863a;
+	background-color: #f0fff4;
+}
+
+:root[data-theme="light"] .hljs-deletion {
+	color: #b31d28;
+	background-color: #ffeef0;
 }
 
 /* ---- empty session --------------------------------------------------------------- */
@@ -591,20 +753,4 @@ button.markdown-image {
 	max-width: 420px;
 	margin: 0;
 	line-height: 1.7;
-}
-
-.assistant-label {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	margin-bottom: 14px;
-	font-size: 11px;
-	font-weight: 600;
-	letter-spacing: 0.02em;
-	color: var(--text-muted);
-}
-
-.assistant-label > span {
-	display: flex;
-	color: var(--accent-text);
 }

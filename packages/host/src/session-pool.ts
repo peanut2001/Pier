@@ -8,10 +8,12 @@ import {
 	PierProtocolError,
 	type SessionCleanupResult,
 	type SessionCleanupScope,
+	type SessionContextInfo,
 	type SessionSummary,
 	type WorkspaceInfo,
 } from "@pier/protocol";
 import type { ConfigStore } from "./config.ts";
+import type { ContextLimitStore } from "./context-limits.ts";
 import type { ManagedSession, ManagedSessionOptions } from "./managed-session.ts";
 import type { AgentRuntime, StoredSession } from "./runtimes/types.ts";
 import type { SessionArchiveStore } from "./session-archive.ts";
@@ -38,6 +40,8 @@ export interface SessionPoolOptions {
 	trashDir: string;
 	/** Archived session ids. */
 	archive: SessionArchiveStore;
+	/** Context limits of sessions and the defaults of each runtime (1.64). */
+	contextLimits?: ContextLimitStore;
 	uiTimeoutMs?: number;
 	idleTimeoutMs?: number;
 	eventLogCapacity?: number;
@@ -49,9 +53,25 @@ export interface SessionPoolOptions {
 	log?: (message: string) => void;
 }
 
-interface StoredEntry {
+export interface StoredEntry {
 	runtime: AgentRuntime;
 	stored: StoredSession;
+}
+
+type OpenTarget = { sessionId: string } | { path: string };
+
+/**
+ * How long `open` trusts the last listing of a workspace's sessions to find a session's file.
+ * Listing reads every session of every runtime (hundreds of milliseconds on a busy computer),
+ * and clients open sessions they just listed. A session missing from it, or whose file is
+ * gone, is looked up again.
+ */
+const STORED_LIST_TTL_MS = 5 * 60 * 1000;
+
+function findEntry(entries: StoredEntry[], target: OpenTarget): StoredEntry | undefined {
+	return "sessionId" in target
+		? entries.find((e) => e.stored.id === target.sessionId)
+		: entries.find((e) => e.stored.path && resolve(e.stored.path) === resolve(target.path));
 }
 
 /** Active session pool keyed by session id, loaded on demand and evicted when idle. */
@@ -60,6 +80,8 @@ export class SessionPool {
 	private readonly opening = new Map<string, Promise<ManagedSession>>();
 	/** Resolved paths of session files being deleted; they cannot be opened meanwhile. */
 	private readonly deleting = new Set<string>();
+	/** The last listing of each workspace's stored sessions (see {@link STORED_LIST_TTL_MS}). */
+	private readonly storedLists = new Map<string, { at: number; entries: StoredEntry[] }>();
 	private sweeper: ReturnType<typeof setInterval> | undefined;
 
 	constructor(private readonly options: SessionPoolOptions) {
@@ -77,7 +99,14 @@ export class SessionPool {
 	}
 
 	async runtimeInfos(): Promise<AgentRuntimeInfo[]> {
-		return Promise.all(this.options.runtimes.map((r) => r.info()));
+		const limits = this.options.contextLimits;
+		return Promise.all(
+			this.options.runtimes.map(async (r) => {
+				const info = await r.info();
+				const limit = info.capabilities.contextLimit ? limits?.defaultFor(r.id) : undefined;
+				return limit === undefined ? info : { ...info, contextLimitDefault: limit };
+			}),
+		);
 	}
 
 	/** Sessions every runtime stored for the workspace. A failing runtime is skipped (and logged). */
@@ -95,7 +124,26 @@ export class SessionPool {
 				}
 			}),
 		);
-		return lists.flat();
+		const entries = lists.flat();
+		this.storedLists.set(workspace.id, { at: Date.now(), entries });
+		return entries;
+	}
+
+	isArchived(sessionId: string): boolean {
+		return this.options.archive.has(sessionId);
+	}
+
+	/** Every session the runtimes stored for the workspace, with the runtime of each (`usage.stats`, 1.68). */
+	storedSessions(workspace: WorkspaceInfo): Promise<StoredEntry[]> {
+		return this.listStored(workspace);
+	}
+
+	/** The session `target` from the workspace's recent listing, when it is there and its file still exists. */
+	private recentStored(workspace: WorkspaceInfo, target: OpenTarget): StoredEntry | undefined {
+		const recent = this.storedLists.get(workspace.id);
+		if (!recent || Date.now() - recent.at > STORED_LIST_TTL_MS) return undefined;
+		const entry = findEntry(recent.entries, target);
+		return entry && (!entry.stored.path || existsSync(entry.stored.path)) ? entry : undefined;
 	}
 
 	get size(): number {
@@ -125,25 +173,65 @@ export class SessionPool {
 		};
 	}
 
-	private sessionOptions(workspace: WorkspaceInfo): ManagedSessionOptions {
+	private sessionOptions(workspace: WorkspaceInfo, contextLimit?: number): ManagedSessionOptions {
 		return {
 			workspace: this.workspaceAccessor(workspace),
 			locksDir: this.options.locksDir,
 			...(this.options.uiTimeoutMs === undefined ? {} : { uiTimeoutMs: this.options.uiTimeoutMs }),
 			...(this.options.eventLogCapacity === undefined ? {} : { eventLogCapacity: this.options.eventLogCapacity }),
+			...(contextLimit === undefined ? {} : { contextLimit }),
 			onReplaced: (session, previousId) => {
 				this.sessions.delete(previousId);
 				this.sessions.set(session.id, session);
+				// The new session (pi's `/new`, `/fork`, ...) keeps the limit the old one had.
+				this.rememberLimit(session);
 				this.options.onSessionReplaced?.(session, previousId);
 			},
 			onActivity: (session) => this.options.onSessionActivity?.(session),
 			isArchived: (sessionId) => this.options.archive.has(sessionId),
+			trashFile: (file) => moveToTrash(file, this.options.trashDir),
+			promptSuggestions: () => this.options.config.promptSuggestions,
 		};
+	}
+
+	/** Turn prompt suggestions on or off (`suggestions.set`, 1.76); open sessions follow at once. */
+	setPromptSuggestions(enabled: boolean): void {
+		this.options.config.setPromptSuggestions(enabled);
+		for (const session of this.sessions.values()) session.promptSuggestionsChanged(enabled);
 	}
 
 	private add(session: ManagedSession): ManagedSession {
 		this.sessions.set(session.id, session);
 		return session;
+	}
+
+	/** Store the session's context limit under its (possibly new) id. */
+	private rememberLimit(session: ManagedSession): void {
+		if (session.limit !== undefined) this.options.contextLimits?.set(session.runtimeId, session.id, session.limit);
+	}
+
+	/** The context limit a stored session of `runtime` has (1.64). */
+	private storedLimit(runtime: AgentRuntime, sessionId: string): number | undefined {
+		return runtime.capabilities.contextLimit ? this.options.contextLimits?.get(runtime.id, sessionId) : undefined;
+	}
+
+	/**
+	 * Set an open session's context limit (`contextLimit.set`, 1.64); `asDefault` also makes it the
+	 * limit new sessions of its runtime start with. Returns the session's context state and the
+	 * runtime's default.
+	 */
+	async setContextLimit(
+		sessionId: string,
+		limit: number | undefined,
+		asDefault = false,
+	): Promise<{ contextInfo: SessionContextInfo; defaultLimit?: number }> {
+		const session = this.require(sessionId);
+		const contextInfo = await session.setContextLimit(limit);
+		const store = this.options.contextLimits;
+		store?.set(session.runtimeId, session.id, session.limit);
+		if (asDefault) store?.setDefault(session.runtimeId, limit);
+		const defaultLimit = store?.defaultFor(session.runtimeId);
+		return defaultLimit === undefined ? { contextInfo } : { contextInfo, defaultLimit };
 	}
 
 	async create(workspace: WorkspaceInfo, name?: string, runtimeId?: AgentRuntimeId): Promise<ManagedSession> {
@@ -152,7 +240,9 @@ export class SessionPool {
 		if (!info.available) {
 			throw new PierProtocolError("CONFLICT", info.reason ?? `${runtime.name} is not available on this computer`);
 		}
-		const session = this.add(await runtime.create(this.sessionOptions(workspace)));
+		const limit = runtime.capabilities.contextLimit ? this.options.contextLimits?.defaultFor(runtime.id) : undefined;
+		const session = this.add(await runtime.create(this.sessionOptions(workspace, limit)));
+		this.rememberLimit(session);
 		if (name) {
 			try {
 				await session.rename(name);
@@ -171,7 +261,7 @@ export class SessionPool {
 	 * Open a session that belongs to `workspace`. Paths must come from the workspace's
 	 * session list, so clients cannot make the host parse arbitrary files.
 	 */
-	async open(workspace: WorkspaceInfo, target: { sessionId: string } | { path: string }): Promise<ManagedSession> {
+	async open(workspace: WorkspaceInfo, target: OpenTarget): Promise<ManagedSession> {
 		if ("sessionId" in target) {
 			const active = this.sessions.get(target.sessionId);
 			if (active) {
@@ -179,14 +269,27 @@ export class SessionPool {
 				return active;
 			}
 		}
-		const entries = await this.listStored(workspace);
-		const entry =
-			"sessionId" in target
-				? entries.find((e) => e.stored.id === target.sessionId)
-				: entries.find((e) => e.stored.path && resolve(e.stored.path) === resolve(target.path));
+		const recent = this.recentStored(workspace, target);
+		if (recent) {
+			try {
+				return await this.openStored(workspace, recent);
+			} catch (error) {
+				// Listed a while ago: when it is gone since, say so instead of how opening it failed.
+				this.storedLists.delete(workspace.id);
+				const entries = await this.listStored(workspace).catch(() => undefined);
+				if (entries && !findEntry(entries, target)) {
+					throw new PierProtocolError("NOT_FOUND", "Session not found in this workspace");
+				}
+				throw error;
+			}
+		}
+		const entry = findEntry(await this.listStored(workspace), target);
 		if (!entry) throw new PierProtocolError("NOT_FOUND", "Session not found in this workspace");
-		const { runtime, stored } = entry;
+		return this.openStored(workspace, entry);
+	}
 
+	private async openStored(workspace: WorkspaceInfo, entry: StoredEntry): Promise<ManagedSession> {
+		const { runtime, stored } = entry;
 		const active = (stored.path ? this.findActiveByPath(stored.path) : undefined) ?? this.sessions.get(stored.id);
 		if (active) return active;
 
@@ -194,7 +297,8 @@ export class SessionPool {
 		if (this.deleting.has(key)) throw new PierProtocolError("NOT_FOUND", "Session is being deleted");
 		const pending = this.opening.get(key);
 		if (pending) return pending;
-		const promise = (async () => this.add(await runtime.open(this.sessionOptions(workspace), stored)))();
+		const limit = this.storedLimit(runtime, stored.id);
+		const promise = (async () => this.add(await runtime.open(this.sessionOptions(workspace, limit), stored)))();
 		this.opening.set(key, promise);
 		try {
 			return await promise;
@@ -212,8 +316,10 @@ export class SessionPool {
 		if (!workspace) throw new PierProtocolError("NOT_FOUND", "Workspace no longer exists");
 		if (!source.capabilities.fork) throw new PierProtocolError("UNSUPPORTED", "This session cannot be forked");
 		const runtime = this.runtime(source.runtimeId);
-		const forked = await runtime.fork(source, entryId, position, this.sessionOptions(workspace));
+		// A fork continues the same conversation, so it keeps the limit.
+		const forked = await runtime.fork(source, entryId, position, this.sessionOptions(workspace, source.limit));
 		this.add(forked.session);
+		this.rememberLimit(forked.session);
 		return forked;
 	}
 
@@ -264,20 +370,26 @@ export class SessionPool {
 			if (!active && !entry) return false;
 			file ??= entry?.stored.path;
 		}
-		const key = file ? resolve(file) : undefined;
+		const key = file ? resolve(file) : entry ? `${entry.runtime.id}:${sessionId}` : undefined;
 		if (key && this.deleting.has(key)) throw new PierProtocolError("CONFLICT", "Session is already being deleted");
+		const runtimeId = active?.runtimeId ?? entry?.runtime.id ?? DEFAULT_AGENT_RUNTIME;
+		const forget = () => {
+			this.options.archive.set([sessionId], false);
+			this.options.contextLimits?.set(runtimeId, sessionId, undefined);
+		};
 		if (key) this.deleting.add(key);
+		this.storedLists.delete(workspace.id);
 		try {
 			const opening = key ? this.opening.get(key) : undefined;
 			if (opening) await opening.catch(() => undefined);
 			active = this.sessions.get(sessionId) ?? (file ? this.findActiveByPath(file) : undefined);
 			if (active) await this.close(active.id, force, "deleted");
 			if (entry?.runtime.deleteStored && (await entry.runtime.deleteStored(workspace, entry.stored))) {
-				this.options.archive.set([sessionId], false);
+				forget();
 				return true;
 			}
 			if (!file || !existsSync(file)) {
-				this.options.archive.set([sessionId], false);
+				forget();
 				return active !== undefined;
 			}
 			// Refuses when another Pier host has the session open.
@@ -287,7 +399,7 @@ export class SessionPool {
 			} finally {
 				lock.release();
 			}
-			this.options.archive.set([sessionId], false);
+			forget();
 			return true;
 		} finally {
 			if (key) this.deleting.delete(key);

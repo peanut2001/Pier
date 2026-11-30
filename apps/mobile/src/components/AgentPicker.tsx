@@ -11,7 +11,10 @@ function agentIcon(id: AgentRuntimeId): IconName {
 		case "claude-code":
 			return "code-slash";
 		case "codex":
+		case "opencode":
 			return "terminal";
+		case "hermes":
+			return "planet-outline";
 		default:
 			return "hardware-chip-outline";
 	}
@@ -20,11 +23,15 @@ function agentIcon(id: AgentRuntimeId): IconName {
 function agentDescription(id: AgentRuntimeId): string {
 	switch (id) {
 		case "pi":
-			return "Pier 内置，使用在 Pier 中配置的模型与扩展";
+			return "电脑上安装的 pi，使用在 Pier 中配置的模型与扩展";
 		case "claude-code":
 			return "电脑上的 Claude Code，使用它自己的登录与配置";
 		case "codex":
 			return "电脑上的 Codex，使用它自己的登录与配置";
+		case "opencode":
+			return "电脑上的 OpenCode，使用它自己的模型与配置";
+		case "hermes":
+			return "电脑上的 Hermes Agent，使用它自己的模型、记忆与配置";
 		default:
 			return "";
 	}

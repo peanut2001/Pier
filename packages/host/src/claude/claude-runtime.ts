@@ -17,7 +17,8 @@ import { InputQueue } from "../runtimes/input-queue.ts";
 import { AgentInstaller } from "../runtimes/installation.ts";
 import type { UserMessage } from "../runtimes/live-transcript.ts";
 import { userContentText } from "../runtimes/live-transcript.ts";
-import type { AgentRuntime, ForkResult, StoredSession } from "../runtimes/types.ts";
+import type { AgentRuntime, ForkResult, StoredSession, UsageRecord } from "../runtimes/types.ts";
+import { FileUsageCache } from "../runtimes/usage-files.ts";
 import {
 	CLAUDE_CAPABILITIES,
 	CLAUDE_THINKING_LEVELS,
@@ -26,6 +27,7 @@ import {
 	type ClaudeSessionHost,
 } from "./claude-session.ts";
 import { CLAUDE_PROVIDER, convertTranscript } from "./convert.ts";
+import { claudeSessionUsage } from "./usage.ts";
 
 export interface ClaudeCodeRuntimeOptions {
 	installationHome?: string;
@@ -38,6 +40,8 @@ export interface ClaudeCodeRuntimeOptions {
 	sdk?: ClaudeSdk;
 	/** Models and slash commands, instead of asking the CLI (tests). */
 	catalog?: { models: ModelInfo[]; commands: SessionCommandInfo[] };
+	/** How long an idle session keeps its Claude Code process (tests). Defaults to 10 minutes. */
+	processIdleMs?: number;
 	log?: (message: string) => void;
 }
 
@@ -81,13 +85,16 @@ export function claudeProjectKey(cwd: string): string {
 	return cwd.replace(/[^a-zA-Z0-9]/g, "-");
 }
 
-function toModelInfo(model: SDKControlInitializeResponse["models"][number]): ModelInfo {
+/** A model of Claude Code's catalog, with the description its `/model` picker shows. */
+export function claudeModelInfo(model: SDKControlInitializeResponse["models"][number]): ModelInfo {
 	const efforts = (model.supportedEffortLevels ?? []) as ThinkingLevel[];
 	const levels: ThinkingLevel[] = efforts.length ? ["off", ...efforts] : ["off"];
+	const description = typeof model.description === "string" ? model.description.trim() : "";
 	return {
 		provider: CLAUDE_PROVIDER,
 		id: model.value,
 		name: model.displayName || model.value,
+		...(description ? { description } : {}),
 		reasoning: model.supportsEffort === true || model.supportsAdaptiveThinking === true,
 		input: ["text", "image"],
 		...(/\[1m\]/i.test(model.value) || /\[1m\]/i.test(model.resolvedModel ?? "") ? { contextWindow: 1_000_000 } : {}),
@@ -112,6 +119,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 	private catalog: { models: ModelInfo[]; commands: SessionCommandInfo[]; at: number } | undefined;
 	private catalogPromise: Promise<void> | undefined;
 	private readonly counts = new Map<string, CountCacheEntry>();
+	private readonly usageFiles = new FileUsageCache();
 	private readonly log: (message: string) => void;
 
 	constructor(private readonly options: ClaudeCodeRuntimeOptions = {}) {
@@ -206,6 +214,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 			model: (id) => this.catalog?.models.find((m) => m.id === id),
 			commands: () => this.catalog?.commands ?? [],
 			defaultThinkingLevel: () => this.defaultThinkingLevel(),
+			...(this.options.processIdleMs !== undefined ? { processIdleMs: this.options.processIdleMs } : {}),
 			log: this.log,
 		};
 	}
@@ -274,6 +283,11 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 		return sessions;
 	}
 
+	/** The session's replies and its subagents' (1.68), from Claude Code's transcripts. */
+	usage(_workspace: WorkspaceInfo, stored: StoredSession): Promise<UsageRecord[]> {
+		return stored.path ? claudeSessionUsage(stored.path, this.usageFiles) : Promise.resolve([]);
+	}
+
 	async create(options: ManagedSessionOptions): Promise<ManagedSession> {
 		await this.ensureCatalog();
 		return ClaudeCodeSession.start(options, this.sessionHost(), { sessionId: randomUUID(), existing: false });
@@ -303,7 +317,11 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 		if (source.busy) throw new PierProtocolError("CONFLICT", "Wait for the agent to finish before forking");
 		const cwd = options.workspace().path;
 		const sdk = await this.sdk();
-		const entries = await sdk.getSessionMessages(source.id, { dir: cwd });
+		// After `session.rewind` the session continues an earlier part of its file.
+		const entries =
+			source instanceof ClaudeCodeSession
+				? await source.storedEntries()
+				: await sdk.getSessionMessages(source.id, { dir: cwd });
 		const index = entries.findIndex((e) => e.uuid === entryId);
 		const entry = entries[index];
 		if (entry?.type !== "user") throw new PierProtocolError("BAD_REQUEST", "Invalid entry ID for forking");
@@ -355,7 +373,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 				}),
 			]);
 			this.catalog = {
-				models: init.models.map(toModelInfo),
+				models: init.models.map(claudeModelInfo),
 				commands: init.commands
 					.filter((c) => !TERMINAL_COMMANDS.has(c.name))
 					.map((c) => ({

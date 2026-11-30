@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import type { AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
-import { getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import {
 	type AuthMethod,
 	type AuthNotice,
@@ -17,6 +16,7 @@ import {
 } from "@pier/protocol";
 import type { PiEnvironment } from "./environment.ts";
 import { fillModelsJsonProviders, ModelCapabilityIndex } from "./model-capabilities.ts";
+import { ModelPriceIndex } from "./model-prices.ts";
 import {
 	loadModelsJson,
 	mergeCustomProvider,
@@ -173,7 +173,7 @@ export interface ProviderManagerOptions {
  */
 export class ProviderManager {
 	private readonly flows = new Map<string, AuthFlow>();
-	private readonly builtinIds: ReadonlySet<string> = new Set(getBuiltinProviders());
+	private builtinCache: { sdk: object; ids: ReadonlySet<string> } | undefined;
 	private chain: Promise<unknown> = Promise.resolve();
 
 	constructor(
@@ -183,6 +183,13 @@ export class ProviderManager {
 
 	private get runtime() {
 		return this.env.modelRuntime;
+	}
+
+	/** Providers of pi's built-in catalog (needs a loaded pi). */
+	private get builtinIds(): ReadonlySet<string> {
+		const sdk = this.env.sdk();
+		if (this.builtinCache?.sdk !== sdk) this.builtinCache = { sdk, ids: new Set(sdk.builtinProviders()) };
+		return this.builtinCache.ids;
 	}
 
 	/** Run config edits one at a time. */
@@ -204,6 +211,16 @@ export class ProviderManager {
 	private capabilityIndex(): ModelCapabilityIndex {
 		const runtime = this.runtime;
 		return new ModelCapabilityIndex([...this.builtinIds].flatMap((id) => runtime.getModels(id)));
+	}
+
+	/**
+	 * Official prices in the installed pi's model catalog (for `usage.stats`, 1.70), for the
+	 * models Pier's price file lacks; undefined while pi is not installed or not loaded.
+	 */
+	catalogPriceIndex(): ModelPriceIndex | undefined {
+		if (!this.env.loaded) return undefined;
+		const runtime = this.runtime;
+		return new ModelPriceIndex([...this.builtinIds].flatMap((id) => runtime.getModels(id)));
 	}
 
 	/**

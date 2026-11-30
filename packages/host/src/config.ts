@@ -2,8 +2,20 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
-import { type ApprovalPolicy, ApprovalPolicySchema, type WorkspaceInfo } from "@pier/protocol";
+import {
+	type AgentInstallRuntime,
+	AgentInstallSourceSchema,
+	type ApprovalPolicy,
+	ApprovalPolicySchema,
+	type NativeAgentRuntime,
+	NativeAgentRuntimeSchema,
+	type WorkspaceInfo,
+} from "@pier/protocol";
 import { z } from "zod";
+
+function isNativeRuntime(runtime: AgentInstallRuntime): runtime is NativeAgentRuntime {
+	return NativeAgentRuntimeSchema.safeParse(runtime).success;
+}
 
 const WorkspaceSchema = z.object({
 	id: z.string().min(1),
@@ -35,6 +47,10 @@ const RemoteConfigSchema = z.object({
 });
 export type RemoteConfig = z.infer<typeof RemoteConfigSchema>;
 
+/** Background updates of one agent: on or off, and the route of its last manual installation. */
+const AgentUpdateSchema = z.object({ enabled: z.boolean(), source: AgentInstallSourceSchema });
+export type AgentUpdateSettings = z.infer<typeof AgentUpdateSchema>;
+
 export const PierConfigSchema = z.object({
 	version: z.literal(1),
 	hostId: z.string().min(1),
@@ -43,6 +59,14 @@ export const PierConfigSchema = z.object({
 	workspaces: z.array(WorkspaceSchema),
 	/** Added in 0.2; absent in older files means remote access off. */
 	remote: RemoteConfigSchema.optional(),
+	agentUpdates: z.partialRecord(NativeAgentRuntimeSchema, AgentUpdateSchema).optional(),
+	/**
+	 * pi and OpenCode (0.3.13). Hosts before it reject other keys in `agentUpdates` and would not
+	 * start after a downgrade, so these live apart, under keys any later agent can join.
+	 */
+	otherAgentUpdates: z.record(z.string(), AgentUpdateSchema).optional(),
+	/** Predict the user's next prompt after each reply (0.3.16, `suggestions.set`); absent means off. */
+	promptSuggestions: z.boolean().optional(),
 });
 
 export type PierConfig = z.infer<typeof PierConfigSchema>;
@@ -92,8 +116,9 @@ export class ConfigStore {
 		return parsed.data;
 	}
 
-	private save(): void {
-		writePrivateFile(this.path, `${JSON.stringify(this.config, null, 2)}\n`);
+	private save(config = this.config): void {
+		writePrivateFile(this.path, `${JSON.stringify(config, null, 2)}\n`);
+		this.config = config;
 	}
 
 	get hostId(): string {
@@ -106,6 +131,35 @@ export class ConfigStore {
 
 	get defaultPolicy(): ApprovalPolicy {
 		return this.config.defaultPolicy;
+	}
+
+	/** On by default, from the official route until a manual installation picks another. */
+	agentUpdate(runtime: AgentInstallRuntime): AgentUpdateSettings {
+		const stored = isNativeRuntime(runtime)
+			? this.config.agentUpdates?.[runtime]
+			: this.config.otherAgentUpdates?.[runtime];
+		return stored ?? { enabled: true, source: "official" };
+	}
+
+	setAgentUpdate(runtime: AgentInstallRuntime, patch: Partial<AgentUpdateSettings>): void {
+		const previous = this.agentUpdate(runtime);
+		const next = { ...previous, ...patch };
+		if (next.enabled === previous.enabled && next.source === previous.source) return;
+		this.save(
+			isNativeRuntime(runtime)
+				? { ...this.config, agentUpdates: { ...this.config.agentUpdates, [runtime]: next } }
+				: { ...this.config, otherAgentUpdates: { ...this.config.otherAgentUpdates, [runtime]: next } },
+		);
+	}
+
+	/** Whether sessions predict the user's next prompt (`suggestions.set`); off by default. */
+	get promptSuggestions(): boolean {
+		return this.config.promptSuggestions === true;
+	}
+
+	setPromptSuggestions(enabled: boolean): void {
+		if (enabled === this.promptSuggestions) return;
+		this.save({ ...this.config, promptSuggestions: enabled });
 	}
 
 	get remote(): RemoteConfig {

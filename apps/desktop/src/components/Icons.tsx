@@ -133,6 +133,18 @@ export const IconFile = make(
 		<path d="M14 2v5a1 1 0 0 0 1 1h5" />
 	</>,
 );
+// play
+export const IconPlay = make(
+	<path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" />,
+);
+// music
+export const IconMusic = make(
+	<>
+		<path d="M9 18V5l12-2v13" />
+		<circle cx="6" cy="18" r="3" />
+		<circle cx="18" cy="16" r="3" />
+	</>,
+);
 // file-pen
 export const IconFilePen = make(
 	<>
@@ -247,6 +259,26 @@ export const IconPaste = make(
 		<rect x="8" y="2" width="8" height="4" rx="1" />
 	</>,
 );
+// text-select
+export const IconSelectAll = make(
+	<>
+		<path d="M14 21h1" />
+		<path d="M14 3h1" />
+		<path d="M19 3a2 2 0 0 1 2 2" />
+		<path d="M21 14v1" />
+		<path d="M21 19a2 2 0 0 1-2 2" />
+		<path d="M21 9v1" />
+		<path d="M3 14v1" />
+		<path d="M3 9v1" />
+		<path d="M5 21a2 2 0 0 1-2-2" />
+		<path d="M5 3a2 2 0 0 0-2 2" />
+		<path d="M7 12h10" />
+		<path d="M7 16h6" />
+		<path d="M7 8h8" />
+		<path d="M9 21h1" />
+		<path d="M9 3h1" />
+	</>,
+);
 export const IconStop = make(<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" />);
 /** The GitHub mark, filled. */
 export const IconGithub = make(
@@ -317,6 +349,15 @@ export const IconMinimize = make(
 		<path d="M16 21v-3a2 2 0 0 1 2-2h3" />
 	</>,
 );
+// maximize
+export const IconMaximize = make(
+	<>
+		<path d="M8 3H5a2 2 0 0 0-2 2v3" />
+		<path d="M21 8V5a2 2 0 0 0-2-2h-3" />
+		<path d="M3 16v3a2 2 0 0 0 2 2h3" />
+		<path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+	</>,
+);
 // layers
 export const IconLayers = make(
 	<>
@@ -368,6 +409,21 @@ export const IconSquarePen = make(
 );
 // loader-circle
 export const IconLoader = make(<path d="M21 12a9 9 0 1 1-6.219-8.56" />);
+// lock
+export const IconLock = make(
+	<>
+		<rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+		<path d="M7 11V7a5 5 0 0 1 10 0v4" />
+	</>,
+);
+// save
+export const IconSave = make(
+	<>
+		<path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" />
+		<path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" />
+		<path d="M7 3v4a1 1 0 0 0 1 1h7" />
+	</>,
+);
 // key-round
 export const IconKey = make(
 	<>
@@ -454,6 +510,14 @@ export const IconPanelLeft = make(
 export const IconFolderOpen = make(
 	<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />,
 );
+// folder-input
+export const IconFolderInput = make(
+	<>
+		<path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1" />
+		<path d="M2 13h10" />
+		<path d="m9 16 3-3-3-3" />
+	</>,
+);
 // house
 export const IconHome = make(
 	<>
@@ -522,6 +586,15 @@ export const IconWallet = make(
 	<>
 		<path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1" />
 		<path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4" />
+	</>,
+);
+// chart-column
+export const IconChartColumn = make(
+	<>
+		<path d="M3 3v16a2 2 0 0 0 2 2h16" />
+		<path d="M18 17V9" />
+		<path d="M13 17V5" />
+		<path d="M8 17v-3" />
 	</>,
 );
 // server
@@ -626,6 +699,15 @@ export const IconBot = make(
 		<path d="M9 13v2" />
 	</>,
 );
+// cat
+export const IconCat = make(
+	<>
+		<path d="M12 5c.67 0 1.35.09 2 .26 1.78-2 5.03-2.84 6.42-2.26 1.4.58-.42 7-.42 7 .57 1.07 1 2.24 1 3.44C21 17.9 16.97 21 12 21s-9-3-9-7.56c0-1.25.5-2.4 1-3.44 0 0-1.89-6.42-.5-7 1.39-.58 4.72.23 6.5 2.23A9.04 9.04 0 0 1 12 5Z" />
+		<path d="M8 14v.5" />
+		<path d="M16 14v.5" />
+		<path d="M11.25 16.25h1.5L12 17l-.75-.75Z" />
+	</>,
+);
 // eye
 export const IconEye = make(
 	<>
@@ -676,6 +758,89 @@ export const IconTarget = make(
 		<circle cx="12" cy="12" r="10" />
 		<circle cx="12" cy="12" r="6" />
 		<circle cx="12" cy="12" r="2" />
+	</>,
+);
+
+// arrow-right
+export const IconArrowRight = make(
+	<>
+		<path d="M5 12h14" />
+		<path d="m12 5 7 7-7 7" />
+	</>,
+);
+// mouse-pointer-2
+export const IconMousePointer = make(
+	<path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z" />,
+);
+// square-dashed-mouse-pointer
+export const IconPickElement = make(
+	<>
+		<path d="M12.034 12.681a.498.498 0 0 1 .647-.647l9 3.5a.5.5 0 0 1-.033.943l-3.444 1.068a1 1 0 0 0-.66.66l-1.067 3.443a.5.5 0 0 1-.943.033z" />
+		<path d="M5 3a2 2 0 0 0-2 2" />
+		<path d="M19 3a2 2 0 0 1 2 2" />
+		<path d="M5 21a2 2 0 0 1-2-2" />
+		<path d="M9 3h1" />
+		<path d="M9 21h2" />
+		<path d="M14 3h1" />
+		<path d="M3 9v1" />
+		<path d="M21 9v2" />
+		<path d="M3 14v1" />
+	</>,
+);
+// square-dashed
+export const IconRegion = make(
+	<>
+		<path d="M5 3a2 2 0 0 0-2 2" />
+		<path d="M19 3a2 2 0 0 1 2 2" />
+		<path d="M21 19a2 2 0 0 1-2 2" />
+		<path d="M5 21a2 2 0 0 1-2-2" />
+		<path d="M9 3h1" />
+		<path d="M9 21h1" />
+		<path d="M14 3h1" />
+		<path d="M14 21h1" />
+		<path d="M3 9v1" />
+		<path d="M21 9v1" />
+		<path d="M3 14v1" />
+		<path d="M21 14v1" />
+	</>,
+);
+// scan
+export const IconScan = make(
+	<>
+		<path d="M3 7V5a2 2 0 0 1 2-2h2" />
+		<path d="M17 3h2a2 2 0 0 1 2 2v2" />
+		<path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+		<path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+	</>,
+);
+// eraser
+export const IconEraser = make(
+	<>
+		<path d="M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21" />
+		<path d="m5.082 11.09 8.828 8.828" />
+	</>,
+);
+// camera
+export const IconCamera = make(
+	<>
+		<path d="M13.997 4a2 2 0 0 1 1.76 1.05l.486.9A2 2 0 0 0 18.003 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1.997a2 2 0 0 0 1.759-1.048l.489-.904A2 2 0 0 1 10.004 4z" />
+		<circle cx="12" cy="13" r="3" />
+	</>,
+);
+// globe
+export const IconGlobe = make(
+	<>
+		<circle cx="12" cy="12" r="10" />
+		<path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
+		<path d="M2 12h20" />
+	</>,
+);
+// ellipsis-vertical
+export const IconMoreVertical = make(
+	<>
+		<circle cx="12" cy="12" r="1" />
+		<circle cx="12" cy="5" r="1" />
+		<circle cx="12" cy="19" r="1" />
 	</>,
 );
 

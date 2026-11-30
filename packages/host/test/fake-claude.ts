@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeProjectKey } from "../src/claude/claude-runtime.ts";
 import type { ClaudeSdk } from "../src/claude/claude-session.ts";
@@ -49,13 +49,22 @@ export class FakeClaude {
 	readonly stoppedTasks: string[] = [];
 	/** `modelUsage` of each successful result. */
 	modelUsage: Record<string, Json> = {};
+	/** How many times the runtime stopped a Claude Code process (`close()`). */
+	closes = 0;
+	/** Messages of the latest process, pushed outside a turn by `emit`. */
+	private live: { id: string; output: InputQueue<Json> } | undefined;
+	/**
+	 * When set, a closed `query()` ends its messages only once this settles, like the real SDK
+	 * whose iteration ends after the Claude Code process exits.
+	 */
+	closeDelay: Promise<void> | undefined;
 	responder: FakeResponder = async function* () {
 		yield { type: "assistant", message: { id: "msg_default", content: [{ type: "text", text: "ok" }] } };
 	};
 
 	constructor(private readonly configDir: string) {}
 
-	private file(session: FakeSession): string {
+	private file(session: Pick<FakeSession, "id" | "cwd">): string {
 		const dir = join(this.configDir, "projects", claudeProjectKey(session.cwd));
 		mkdirSync(dir, { recursive: true });
 		return join(dir, `${session.id}.jsonl`);
@@ -120,10 +129,32 @@ export class FakeClaude {
 		const output = new InputQueue<Json>();
 		const cwd = String(options.cwd);
 		const id = String(options.resume ?? options.sessionId ?? crypto.randomUUID());
+		this.live = { id, output };
 		const canUseTool = options.canUseTool as (n: string, i: Json, o: Json) => Promise<{ behavior: string }>;
 		let abort = new AbortController();
+		// Like Claude Code: a new session cannot take the id of a stored one, and starts empty.
+		const fresh = options.resume === undefined;
+		const inUse = fresh && existsSync(this.file({ id, cwd }));
+		if (fresh && !inUse) this.sessions.delete(id);
+		// `resumeSessionAt`: the prompt continues after that entry, the ones after it leave the chain.
+		let resumeAt = typeof options.resumeSessionAt === "string" ? options.resumeSessionAt : undefined;
 		const run = async () => {
+			if (inUse) {
+				output.push({
+					type: "result",
+					subtype: "error_during_execution",
+					errors: [`Session ID ${id} is already in use.`],
+				});
+				output.close();
+				return;
+			}
 			for await (const input of params.prompt) {
+				const resumed = this.sessions.get(id);
+				if (resumed && resumeAt !== undefined) {
+					const end = resumed.entries.findIndex((e) => e.uuid === resumeAt);
+					if (end !== -1) resumed.entries = resumed.entries.slice(0, end + 1);
+					resumeAt = undefined;
+				}
 				let session = this.sessions.get(id);
 				if (!session) {
 					session = {
@@ -186,6 +217,8 @@ export class FakeClaude {
 						: { type: "result", subtype: "success", is_error: false, result: "", modelUsage: this.modelUsage },
 				);
 			}
+			// The input closed (the runtime stops the process): its messages end once it exits.
+			if (this.closeDelay) await this.closeDelay;
 			output.close();
 		};
 		void run();
@@ -216,8 +249,23 @@ export class FakeClaude {
 			},
 			supportedCommands: async () => [{ name: "review", description: "Review code", argumentHint: "" }],
 			initializationResult: async () => ({ commands: [], models: [], agents: [] }),
-			close: () => output.close(),
+			close: () => {
+				this.closes++;
+				if (this.closeDelay) void this.closeDelay.then(() => output.close());
+				else output.close();
+			},
 		};
+	}
+	/**
+	 * Send messages from the running process between turns, as Claude Code does when a background
+	 * task changes or reports back in a turn of its own.
+	 */
+	emit(...messages: Json[]): void {
+		const live = this.live;
+		if (!live) throw new Error("Claude Code is not running");
+		for (const message of messages) {
+			live.output.push({ parent_tool_use_id: null, ...message, session_id: live.id, uuid: crypto.randomUUID() });
+		}
 	}
 }
 

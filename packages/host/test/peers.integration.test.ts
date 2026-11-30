@@ -1,10 +1,20 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { CLOSE_DEVICE_REVOKED, PierClient } from "@pier/client";
+import { CLOSE_DEVICE_REVOKED, PierClient, type WebSocketLike } from "@pier/client";
 import { formatPairingUri, keyFingerprint } from "@pier/crypto";
-import type { EventFrame, PairingRequest, PeerInfo, WorkspaceInfo } from "@pier/protocol";
+import type { EventFrame, PairingRequest, PeerInfo, SessionSnapshot, WorkspaceInfo } from "@pier/protocol";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
 import { CLOSE_PEER_UNKNOWN, CLOSE_PEER_UNREACHABLE } from "../src/peers/peers.ts";
 import { fauxAssistantMessage, Recorder, startTestHost, type TestHost, TOKEN } from "./helpers.ts";
 
@@ -31,10 +41,22 @@ describe("computer-to-computer (peers)", () => {
 	let bEvents: Recorder;
 	let bWorkspace: WorkspaceInfo;
 	const extra: PierClient[] = [];
+	/** Sizes of the frames A received from other computers (the encrypted channel). */
+	let aReceived: number[] = [];
 
 	beforeEach(async () => {
+		aReceived = [];
 		[a, b] = await Promise.all([
-			startTestHost({ peers: { openTimeoutMs: 1000 } }),
+			startTestHost({
+				peers: {
+					openTimeoutMs: 1000,
+					createWebSocket: (url) => {
+						const socket = new WebSocket(url, { perMessageDeflate: false });
+						socket.on("message", (data: Buffer) => aReceived.push(data.length));
+						return socket as unknown as WebSocketLike;
+					},
+				},
+			}),
 			startTestHost({ remote: { ...REMOTE, approvalTimeoutMs: 2000 } }),
 		]);
 		aDesktop = await a.connect();
@@ -76,6 +98,111 @@ describe("computer-to-computer (peers)", () => {
 		return client;
 	}
 
+	it("transfers a file in an unregistered directory of the paired host", async () => {
+		const peer = await pair();
+		const client = viaA(peer.id);
+		await client.connect();
+		const directory = join(b.root, "incoming");
+		mkdirSync(directory);
+		const path = "payload.bin";
+		const bytes = Buffer.from([0, 255, 128, 42]);
+		const started = await client.request("host.uploadStart", { directory, path, size: bytes.length });
+		await client.request("workspace.uploadChunk", {
+			uploadId: started.uploadId,
+			offset: 0,
+			data: bytes.toString("base64"),
+		});
+		await client.request("workspace.uploadFinish", { uploadId: started.uploadId });
+		expect(await client.request("host.files", { directory })).toMatchObject({
+			directory,
+			parent: b.root,
+			entries: [{ name: path, kind: "file", size: 4 }],
+		});
+		expect(await client.request("host.readBytes", { directory, path, offset: 1, length: 3 })).toMatchObject({
+			eof: true,
+			data: bytes.subarray(1).toString("base64"),
+		});
+		await expectCode(client.request("host.uploadStart", { directory, path, size: 1 }), "CONFLICT");
+		await expectCode(client.request("host.files", { directory: "relative" }), "BAD_REQUEST");
+		await expectCode(
+			client.request("host.readBytes", { directory, path: "../payload.bin", offset: 0, length: 1 }),
+			"BAD_REQUEST",
+		);
+		expect((await client.request("workspace.list")).workspaces).toEqual([bWorkspace]);
+	});
+
+	it("manages files in unregistered directories of the paired host", async () => {
+		const peer = await pair();
+		const client = viaA(peer.id);
+		await client.connect();
+		const directory = join(b.root, "manage");
+		const other = join(b.root, "other");
+		mkdirSync(directory);
+		mkdirSync(other);
+		expect(await client.request("host.createDirectory", { directory, path: "docs/notes" })).toEqual({
+			path: "docs/notes",
+		});
+		const created = await client.request("host.createFile", { directory, path: "docs/notes/todo.md" });
+		expect(created).toMatchObject({ path: "docs/notes/todo.md", size: 0 });
+		await expectCode(client.request("host.createFile", { directory, path: "docs/notes/todo.md" }), "CONFLICT");
+		const written = await client.request("host.writeFile", {
+			directory,
+			path: "docs/notes/todo.md",
+			text: "# todo\n",
+			expectedModifiedAt: created.modifiedAt,
+		});
+		expect(written.size).toBe(7);
+		expect(
+			await client.request("host.readFile", { directory: join(directory, "docs"), path: "notes/todo.md" }),
+		).toMatchObject({ kind: "text", text: "# todo\n" });
+		expect(
+			await client.request("host.transferPath", {
+				directory: join(directory, "docs", "notes"),
+				path: "todo.md",
+				destinationDirectory: other,
+				destinationPath: "copy.md",
+				mode: "copy",
+			}),
+		).toEqual({ sourcePath: "todo.md", path: "copy.md", kind: "file" });
+		await client.request("host.transferPath", {
+			directory,
+			path: "docs",
+			destinationDirectory: directory,
+			destinationPath: "renamed",
+			mode: "move",
+		});
+		expect(readFileSync(join(directory, "renamed", "notes", "todo.md"), "utf8")).toBe("# todo\n");
+		expect(readFileSync(join(other, "copy.md"), "utf8")).toBe("# todo\n");
+		expect(await client.request("host.deletePath", { directory, path: "renamed" })).toEqual({
+			path: "renamed",
+			kind: "directory",
+		});
+		expect(existsSync(join(directory, "renamed"))).toBe(false);
+		await expectCode(client.request("host.deletePath", { directory, path: "../other" }), "BAD_REQUEST");
+		await expectCode(client.request("host.deletePath", { directory, path: "." }), "BAD_REQUEST");
+		await expectCode(client.request("host.createFile", { directory: "relative", path: "a" }), "BAD_REQUEST");
+		expect(existsSync(other)).toBe(true);
+		// A host directory is no boundary: links to other directories open like any other entry.
+		symlinkSync(other, join(directory, "linked"));
+		symlinkSync(join(other, "copy.md"), join(directory, "linked.md"));
+		expect((await client.request("host.files", { directory })).entries).toEqual([
+			expect.objectContaining({ name: "linked", path: "linked", kind: "directory", symlink: true }),
+			expect.objectContaining({ name: "linked.md", path: "linked.md", kind: "file", symlink: true }),
+		]);
+		expect(await client.request("host.readFile", { directory, path: "linked.md" })).toMatchObject({
+			path: "linked.md",
+			text: "# todo\n",
+		});
+		expect(
+			await client.request("host.readBytes", { directory, path: "linked/copy.md", offset: 0, length: 2 }),
+		).toMatchObject({ path: "linked/copy.md", data: Buffer.from("# ").toString("base64") });
+		expect(await client.request("host.deletePath", { directory, path: "linked" })).toEqual({
+			path: "linked",
+			kind: "other",
+		});
+		expect(existsSync(join(other, "copy.md"))).toBe(true);
+	});
+
 	it("pairs with the host key, then drives the other computer through the local gateway", async () => {
 		const from = aEvents.mark();
 		let request: PairingRequest | undefined;
@@ -116,7 +243,16 @@ describe("computer-to-computer (peers)", () => {
 		// Other computers can see B's resource usage (the status bar's host status).
 		expect((await remote.request("host.stats")).memory.total).toBeGreaterThan(0);
 		await expectCode(remote.request("pairing.start"), "FORBIDDEN");
-		await expectCode(remote.request("peer.list"), "FORBIDDEN");
+		await expectCode(remote.request("peer.remove", { peerId: "unrelated" }), "FORBIDDEN");
+		// Remote settings inspect B (not the proxying local host A); access controls stay local.
+		expect(await remote.request("peer.list")).toEqual({ peers: [] });
+		expect(await remote.request("remote.status")).toEqual(await bDesktop.request("remote.status"));
+		expect(await remote.request("device.list")).toEqual(await bDesktop.request("device.list"));
+		a.host.recordLog("only-on-local-computer-A");
+		b.host.recordLog("only-on-selected-computer-B");
+		const logs = (await remote.request("host.logs")).lines;
+		expect(logs).toContain("only-on-selected-computer-B");
+		expect(logs).not.toContain("only-on-local-computer-A");
 
 		b.faux.setResponses([fauxAssistantMessage("answered by computer B")]);
 		const { session } = await remote.request("session.create", { workspaceId: bWorkspace.id });
@@ -140,6 +276,29 @@ describe("computer-to-computer (peers)", () => {
 		remote.close();
 		await aEvents.waitFor((f) => f.event.type === "peer.changed", aEvents.mark());
 		expect((await aDesktop.request("peer.list")).peers[0]?.connected).toBe(false);
+	});
+
+	it("receives large frames from the other computer compressed", async () => {
+		const answer = Array.from({ length: 400 }, (_, i) => `Line ${i}: the session transcript repeats itself.`).join(
+			"\n",
+		);
+		b.faux.setResponses([fauxAssistantMessage(answer)]);
+		const { session } = await bDesktop.request("session.create", { workspaceId: bWorkspace.id });
+		const run = new Recorder();
+		await bDesktop.subscribe(session.id, run.handler);
+		await bDesktop.request("session.prompt", { sessionId: session.id, text: "long answer" });
+		await run.waitForType("agent_settled");
+
+		const remote = viaA((await pair()).id);
+		await remote.connect();
+		const rec = new Recorder();
+		await remote.subscribe(session.id, rec.handler);
+		const snapshot = (await rec.waitForType("session.snapshot")).event.snapshot as SessionSnapshot;
+		expect(snapshot.messages).toEqual((await bDesktop.request("session.snapshot", { sessionId: session.id })).messages);
+		const size = JSON.stringify(snapshot).length;
+		expect(size).toBeGreaterThan(answer.length);
+		// Uncompressed, the snapshot alone would take more than `size` (base64 adds a third).
+		expect(Math.max(...aReceived)).toBeLessThan(size / 3);
 	});
 
 	it("creates files and empty folders on the peer through the local desktop gateway", async () => {

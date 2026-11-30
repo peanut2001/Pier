@@ -12,7 +12,7 @@ import { encode } from "uqr";
 import { relativeTime } from "../lib/format.ts";
 
 import { useAppState, useStore } from "../lib/store.tsx";
-import { IconLoader, IconMonitor, IconPencil, IconPlus, IconSmartphone } from "./Icons.tsx";
+import { IconLoader, IconMonitor, IconPencil, IconSmartphone } from "./Icons.tsx";
 import { CopyButton } from "./Markdown.tsx";
 import { Modal } from "./Modal.tsx";
 import { SettingRow, SettingsCard, SettingsGroup, Switch } from "./SettingsUi.tsx";
@@ -151,7 +151,7 @@ function PairingSection() {
 	);
 }
 
-function DeviceRow({ device }: { device: DeviceInfo }) {
+export function DeviceRow({ device, readOnly = false }: { device: DeviceInfo; readOnly?: boolean }) {
 	const store = useStore();
 	const [confirm, setConfirm] = useState(false);
 	const [editing, setEditing] = useState(false);
@@ -182,17 +182,19 @@ function DeviceRow({ device }: { device: DeviceInfo }) {
 				) : (
 					<div className="device-name">
 						{device.name}
-						<button
-							type="button"
-							className="ghost icon small-icon"
-							title="重命名"
-							onClick={() => {
-								setName(device.name);
-								setEditing(true);
-							}}
-						>
-							<IconPencil size={13} />
-						</button>
+						{!readOnly ? (
+							<button
+								type="button"
+								className="ghost icon small-icon"
+								title="重命名"
+								onClick={() => {
+									setName(device.name);
+									setEditing(true);
+								}}
+							>
+								<IconPencil size={13} />
+							</button>
+						) : null}
 					</div>
 				)}
 				<div className="muted small">
@@ -207,27 +209,29 @@ function DeviceRow({ device }: { device: DeviceInfo }) {
 					{device.fingerprint}
 				</div>
 			</div>
-			<button
-				type="button"
-				className={confirm ? "danger" : "ghost"}
-				onClick={() => {
-					if (!confirm) {
-						setConfirm(true);
-						return;
-					}
-					void store.revokeDevice(device.id);
-				}}
-				onBlur={() => setConfirm(false)}
-			>
-				{confirm ? "确认移除" : "移除"}
-			</button>
+			{!readOnly ? (
+				<button
+					type="button"
+					className={confirm ? "danger" : "ghost"}
+					onClick={() => {
+						if (!confirm) {
+							setConfirm(true);
+							return;
+						}
+						void store.revokeDevice(device.id);
+					}}
+					onBlur={() => setConfirm(false)}
+				>
+					{confirm ? "确认移除" : "移除"}
+				</button>
+			) : null}
 		</div>
 	);
 }
 
-function PeerRow({ peer }: { peer: PeerInfo }) {
+export function PeerRow({ peer, readOnly = false }: { peer: PeerInfo; readOnly?: boolean }) {
 	const store = useStore();
-	const workspaces = useAppState((s) => s.nodes[peer.id]?.workspaces.length ?? 0);
+	const workspaces = useAppState((s) => (readOnly ? 0 : (s.nodes[peer.id]?.workspaces.length ?? 0)));
 	const [confirm, setConfirm] = useState(false);
 	const [editing, setEditing] = useState(false);
 	const details = [
@@ -247,30 +251,34 @@ function PeerRow({ peer }: { peer: PeerInfo }) {
 					{peer.fingerprint} · {[...peer.addresses, ...(peer.relays ?? []).map((r) => `中继 ${r}`)].join("、")}
 				</div>
 			</div>
-			<button
-				type="button"
-				className="ghost"
-				title="修改连接地址（那台电脑的 IP 变了时）"
-				onClick={() => setEditing(true)}
-			>
-				编辑
-			</button>
-			<button
-				type="button"
-				className={confirm ? "danger" : "ghost"}
-				onClick={() => {
-					if (!confirm) {
-						setConfirm(true);
-						return;
-					}
-					void store.removePeer(peer.id);
-				}}
-				onBlur={() => setConfirm(false)}
-				title="只从这台电脑的列表中移除；要撤销它的访问权限，请在那台电脑的设备列表中移除本机"
-			>
-				{confirm ? "确认移除" : "移除"}
-			</button>
-			{editing ? <PeerAddressDialog peer={peer} onClose={() => setEditing(false)} /> : null}
+			{!readOnly ? (
+				<>
+					<button
+						type="button"
+						className="ghost"
+						title="修改连接地址（那台电脑的 IP 变了时）"
+						onClick={() => setEditing(true)}
+					>
+						编辑
+					</button>
+					<button
+						type="button"
+						className={confirm ? "danger" : "ghost"}
+						onClick={() => {
+							if (!confirm) {
+								setConfirm(true);
+								return;
+							}
+							void store.removePeer(peer.id);
+						}}
+						onBlur={() => setConfirm(false)}
+						title="只从这台电脑的列表中移除；要撤销它的访问权限，请在那台电脑的设备列表中移除本机"
+					>
+						{confirm ? "确认移除" : "移除"}
+					</button>
+					{editing ? <PeerAddressDialog peer={peer} onClose={() => setEditing(false)} /> : null}
+				</>
+			) : null}
 		</div>
 	);
 }
@@ -373,38 +381,6 @@ function PeerAddressDialog({ peer, onClose }: { peer: PeerInfo; onClose: () => v
 		</Modal>
 	);
 }
-function PeersSection() {
-	const store = useStore();
-	const peers = useAppState((s) => s.peers);
-	return (
-		<SettingsGroup
-			title={`可连接的其他电脑（${peers.length}）`}
-			actions={
-				<button type="button" onClick={() => store.openAddPeer()}>
-					<IconPlus size={14} />
-					添加电脑
-				</button>
-			}
-		>
-			{peers.length ? (
-				<div className="device-list">
-					{peers.map((peer) => (
-						<PeerRow key={peer.id} peer={peer} />
-					))}
-				</div>
-			) : (
-				<SettingsCard>
-					<div className="settings-empty">
-						还没有添加其他电脑。添加后，那台电脑的工作区和会话会和本机的一起出现在左侧列表中，可以直接查看和驱动。
-					</div>
-				</SettingsCard>
-			)}
-			<p className="muted small settings-note">
-				连接其他电脑不需要开启本机的局域网访问，但那台电脑需要开启局域网访问或中继。在这里移除只会忘记那台电脑；要撤销本机对它的访问，请在那台电脑的设备列表中移除本机。
-			</p>
-		</SettingsGroup>
-	);
-}
 
 /** Add another computer: over SSH (installing Pier there when needed), or with its pairing link. */
 export function AddPeerDialog() {
@@ -489,7 +465,7 @@ function PairingLinkForm({ onClose, onBusyChange }: { onClose: () => void; onBus
 					仍在那台电脑上运行）；两台电脑想互相连接时，在两边各添加一次。
 				</p>
 				<ol className="add-peer-steps">
-					<li>在那台电脑的 Pier 中打开「设置 → 设备与远程」，开启局域网访问（不在同一网络时开启中继）。</li>
+					<li>在那台电脑的 Pier 中打开「远程主机 → 本机 → 连接管理」，开启局域网访问（不在同一网络时开启中继）。</li>
 					<li>点「显示配对二维码」，再点「复制配对链接」，把链接发到这台电脑。</li>
 					<li>粘贴到下面并点「配对」，然后在那台电脑上确认。</li>
 				</ol>
@@ -529,8 +505,8 @@ function PairingLinkForm({ onClose, onBusyChange }: { onClose: () => void; onBus
 	);
 }
 
-/** The “devices and remote access” settings page. */
-export function RemoteSettings() {
+/** Local access controls. Remote inspection lives in RemoteOverview. */
+export function LocalRemoteSettings() {
 	const store = useStore();
 	const remote = useAppState((s) => s.remote);
 	const devices = useAppState((s) => s.devices);
@@ -634,13 +610,11 @@ export function RemoteSettings() {
 				)}
 				<p className="muted small settings-note">移除设备会立即断开它的连接；它需要重新配对才能再次连接。</p>
 			</SettingsGroup>
-
-			<PeersSection />
 		</>
 	);
 }
 
-const RELAY_STATE_TEXT = {
+export const RELAY_STATE_TEXT = {
 	off: "未开启",
 	connecting: "正在连接…",
 	online: "在线",

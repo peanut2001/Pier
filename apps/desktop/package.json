@@ -1,6 +1,6 @@
 {
 	"name": "@pier/desktop",
-	"version": "0.2.65",
+	"version": "0.3.18",
 	"private": true,
 	"type": "module",
 	"scripts": {
@@ -18,17 +18,21 @@
 		"@pier/client": "workspace:*",
 		"@pier/protocol": "workspace:*",
 		"@tauri-apps/api": "^2.12.0",
+		"@tauri-apps/plugin-clipboard-manager": "^2.5.0",
 		"@tauri-apps/plugin-dialog": "^2.8.0",
 		"@tauri-apps/plugin-opener": "^2.6.0",
 		"@xterm/addon-fit": "^0.11.0",
 		"@xterm/addon-web-links": "^0.12.0",
 		"@xterm/xterm": "^6.0.0",
+		"docx-preview": "0.4.1",
 		"highlight.js": "^11.12.0",
+		"jsonc-parser": "3.3.1",
+		"monaco-editor": "0.57.0",
+		"pdfjs-dist": "6.5.438",
 		"react": "19.2.3",
 		"react-dom": "19.2.3",
 		"react-markdown": "^10.1.0",
 		"rehype-highlight": "^7.0.2",
-		"remark-gfm": "^4.0.1",
 		"uqr": "^0.1.3"
 	},
 	"devDependencies": {

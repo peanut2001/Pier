@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +14,7 @@ import {
 import type { PierClient } from "@pier/client";
 import type { SessionSummary, WorkspaceInfo } from "@pier/protocol";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { claudeProjectKey } from "../src/claude/claude-runtime.ts";
 import { FakeClaude, streamText } from "./fake-claude.ts";
 import { Recorder, startTestHost, type TestHost } from "./helpers.ts";
 
@@ -255,6 +256,77 @@ describe("Claude Code runtime", () => {
 		expect(fake.options[1]).toMatchObject({ resume: session.id });
 	});
 
+	it("drops a streamed reply that broke off when Claude Code requests it again", async () => {
+		function* brokenStream(id: string): Generator<Record<string, unknown>> {
+			yield {
+				type: "stream_event",
+				event: { type: "message_start", message: { id, model: "claude-test", usage: {} } },
+			};
+			yield {
+				type: "stream_event",
+				event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+			};
+			yield {
+				type: "stream_event",
+				event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Half a thought" } },
+			};
+			yield { type: "stream_event", event: { type: "content_block_stop", index: 0 } };
+			yield {
+				type: "stream_event",
+				event: { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+			};
+			yield {
+				type: "stream_event",
+				event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Cut off mid" } },
+			};
+		}
+		fake.responder = async function* (ctx) {
+			yield* brokenStream("msg_broken");
+			if (ctx.text === "stream again") {
+				yield {
+					type: "system",
+					subtype: "api_retry",
+					attempt: 1,
+					max_retries: 10,
+					retry_delay_ms: 0,
+					error_status: null,
+					error: { message: "Connection error." },
+				};
+				yield* streamText("msg_whole", "Whole answer.");
+			} else {
+				// Claude Code falls back to a request without streaming.
+				yield {
+					type: "assistant",
+					message: {
+						id: "msg_fallback",
+						model: "claude-test",
+						content: [{ type: "text", text: "Fallback answer." }],
+						stop_reason: "end_turn",
+					},
+				};
+			}
+		};
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "claude-code" });
+		const { rec, state } = await open(session);
+		for (const [text, answer] of [
+			["stream again", "Whole answer."],
+			["fall back", "Fallback answer."],
+		] as const) {
+			const mark = rec.mark();
+			await client.request("session.prompt", { sessionId: session.id, text });
+			await rec.waitForType("agent_settled", mark);
+			await rec.waitFor((f) => f.event.type === "session.status" && f.event.state === "idle", mark);
+			expect(state().messages.at(-1)).toMatchObject({
+				role: "assistant",
+				content: [{ type: "text", text: answer }],
+			});
+		}
+		expect(JSON.stringify(state().messages)).not.toMatch(/Cut off mid|Half a thought/);
+		const snapshot = await client.request("session.snapshot", { sessionId: session.id });
+		expect(state().messages).toEqual(snapshot.messages);
+		expect(state().streaming).toBeUndefined();
+	});
+
 	it("takes the context window from the result's model usage", async () => {
 		fake.responder = async function* () {
 			yield* streamText("msg_c", "hi");
@@ -319,6 +391,194 @@ describe("Claude Code runtime", () => {
 		expect(snapshot.messages.map((m) => (m as { role: string }).role)).toEqual(["user", "assistant"]);
 
 		await expect(client.request("session.reload", { sessionId: session.id })).rejects.toThrow(/do not support/);
+	});
+
+	it("rewinds in place: resumes at the kept entry, or starts over from the first message (1.72)", async () => {
+		fake.responder = async function* (ctx) {
+			yield* streamText(`msg_${ctx.text}`, `reply to ${ctx.text}`);
+		};
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "claude-code" });
+		const { rec, state } = await open(session);
+		const users = () =>
+			buildTranscript(state())
+				.filter((i) => i.kind === "user")
+				.map((i) => (i.kind === "user" ? i.text : ""));
+		const texts = async () =>
+			(await client.request("session.forkPoints", { sessionId: session.id })).points.map((p) => p.text);
+		const send = async (text: string) => {
+			const mark = rec.mark();
+			await client.request("session.prompt", { sessionId: session.id, text });
+			await rec.waitForType("agent_settled", mark);
+		};
+		await send("one");
+		await send("two");
+		await client.request("session.rename", { sessionId: session.id, name: "Kept title" });
+		const entries = fake.sessions.get(session.id)?.entries ?? [];
+		const second = entries.findIndex((e) => e.type === "user" && (e.message as { content: unknown }).content === "two");
+		const keptEntry = entries[second - 1]?.uuid;
+		const { points } = await client.request("session.forkPoints", { sessionId: session.id });
+
+		const closes = fake.closes;
+		await client.request("session.rewind", { sessionId: session.id, entryId: points[1]?.entryId ?? "" });
+		expect(fake.closes).toBe(closes + 1);
+		await expect.poll(users).toEqual(["one"]);
+		// Until the next prompt the stored chain is longer; the session already continues the shorter one.
+		expect(await texts()).toEqual(["one"]);
+		await send("two again");
+		expect(fake.options.at(-1)).toMatchObject({ resume: session.id, resumeSessionAt: keptEntry });
+		expect(await texts()).toEqual(["one", "two again"]);
+		expect(users()).toEqual(["one", "two again"]);
+		// A later process (here restarted for a context limit) resumes the new branch as usual.
+		const started = fake.options.length;
+		await client.request("contextLimit.set", { sessionId: session.id, limit: 150_000 });
+		await send("three");
+		expect(fake.options).toHaveLength(started + 1);
+		expect(fake.options.at(-1)).toMatchObject({ resume: session.id });
+		expect(fake.options.at(-1)).not.toHaveProperty("resumeSessionAt");
+		expect(await texts()).toEqual(["one", "two again", "three"]);
+
+		// Claude Code cannot resume a session at its start: the file goes to Pier's trash and the
+		// session starts over under the same id, with its title written again.
+		const file = join(configDir, "projects", claudeProjectKey(t.workspaceDir), `${session.id}.jsonl`);
+		const restart = await client.request("session.forkPoints", { sessionId: session.id });
+		await client.request("session.rewind", { sessionId: session.id, entryId: restart.points[0]?.entryId ?? "" });
+		expect(existsSync(file)).toBe(false);
+		expect(readdirSync(join(t.root, "pier", "trash", "sessions"))).toEqual([expect.stringContaining(session.id)]);
+		await expect.poll(users).toEqual([]);
+		expect(await texts()).toEqual([]);
+		await send("fresh");
+		expect(fake.options.at(-1)).toMatchObject({ sessionId: session.id });
+		expect(fake.options.at(-1)).not.toHaveProperty("resume");
+		expect(rec.text()).toContain("reply to fresh");
+		expect(await texts()).toEqual(["fresh"]);
+		expect(fake.sessions.get(session.id)?.title).toBe("Kept title");
+		expect((await client.request("session.snapshot", { sessionId: session.id })).session.name).toBe("Kept title");
+	});
+
+	it("limits the context through Claude Code's autoCompactWindow, restarting it once idle (1.64)", async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		fake.responder = async function* (ctx) {
+			if (ctx.text === "slow") await gate;
+			yield* streamText(`msg_${ctx.text}`, `reply to ${ctx.text}`);
+		};
+		const { runtimes } = await client.request("runtime.list", {});
+		expect(runtimes[1]?.capabilities.contextLimit).toEqual({ min: 100_000, enforcement: "request" });
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "claude-code" });
+		const { rec, state } = await open(session);
+		await expect(client.request("contextLimit.set", { sessionId: session.id, limit: 64_000 })).rejects.toMatchObject({
+			code: "BAD_REQUEST",
+		});
+
+		// Before Claude Code runs, the limit goes into the options it starts with.
+		const set = await client.request("contextLimit.set", { sessionId: session.id, limit: 150_000 });
+		expect(set.contextInfo).toEqual({ autoCompaction: "runtime", contextLimit: 150_000 });
+		await expect.poll(() => state().contextInfo?.contextLimit).toBe(150_000);
+		await client.request("session.prompt", { sessionId: session.id, text: "one" });
+		await rec.waitForType("agent_settled");
+		expect(fake.options).toHaveLength(1);
+		expect(fake.options[0]?.settings).toEqual({ autoCompactWindow: 150_000 });
+
+		// Idle: Claude Code stops, and the next prompt resumes it with the new limit.
+		await client.request("contextLimit.set", { sessionId: session.id, limit: 300_000 });
+		let from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "slow" });
+		await expect.poll(() => fake.options.length).toBe(2);
+		expect(fake.options[1]).toMatchObject({ resume: session.id, settings: { autoCompactWindow: 300_000 } });
+
+		// Running: the process stays until the turn ends; then the limit applies to the next start.
+		await client.request("contextLimit.set", { sessionId: session.id, limit: null });
+		release();
+		await rec.waitForType("agent_settled", from);
+		from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "three" });
+		await rec.waitForType("agent_settled", from);
+		expect(fake.options).toHaveLength(3);
+		expect(fake.options[2]).not.toHaveProperty("settings");
+		expect(state().contextInfo).not.toHaveProperty("contextLimit");
+	});
+
+	it("lets Claude Code predict the next prompt and restarts it when the setting changes (1.76)", async () => {
+		fake.responder = async function* (ctx) {
+			yield* streamText(`msg_${ctx.text}`, `reply to ${ctx.text}`);
+		};
+		await client.request("suggestions.set", { enabled: true });
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "claude-code" });
+		const { rec, state } = await open(session);
+		await client.request("session.prompt", { sessionId: session.id, text: "one" });
+		await rec.waitForType("agent_settled");
+		expect(fake.options[0]?.promptSuggestions).toBe(true);
+
+		// Claude Code sends its prediction after the turn's result.
+		fake.emit({ type: "prompt_suggestion", suggestion: "Now add a test" });
+		await expect.poll(() => state().suggestion).toBe("Now add a test");
+		expect((await client.request("session.snapshot", { sessionId: session.id })).suggestion).toBe("Now add a test");
+
+		// Off: the suggestion goes, and the idle process stops so the next one starts without it.
+		const closes = fake.closes;
+		await client.request("suggestions.set", { enabled: false });
+		await expect.poll(() => state().suggestion).toBeUndefined();
+		expect(fake.closes).toBe(closes + 1);
+		const from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "two" });
+		await rec.waitForType("agent_settled", from);
+		expect(fake.options).toHaveLength(2);
+		expect(fake.options[1]).not.toHaveProperty("promptSuggestions");
+		// A late prediction is not shown while suggestions are off.
+		fake.emit({ type: "prompt_suggestion", suggestion: "Ignored" });
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(state().suggestion).toBeUndefined();
+	});
+
+	it("answers a prompt sent right after the run that changed the limit, while the old process exits", async () => {
+		let releaseSlow!: () => void;
+		const slow = new Promise<void>((resolve) => {
+			releaseSlow = resolve;
+		});
+		let releaseNext!: () => void;
+		const next = new Promise<void>((resolve) => {
+			releaseNext = resolve;
+		});
+		fake.responder = async function* (ctx) {
+			if (ctx.text === "slow") await slow;
+			if (ctx.text === "next") await next;
+			yield* streamText(`msg_${ctx.text}`, `reply to ${ctx.text}`);
+		};
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "claude-code" });
+		const { rec, state } = await open(session);
+		let from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "slow" });
+		await expect.poll(() => fake.options.length).toBe(1);
+		// Changed while Claude Code works: it restarts with the new limit after this turn.
+		await client.request("contextLimit.set", { sessionId: session.id, limit: 200_000 });
+		// The stopped process exits only when the test says so, as a real one may take a while.
+		let exit!: () => void;
+		fake.closeDelay = new Promise<void>((resolve) => {
+			exit = resolve;
+		});
+		releaseSlow();
+		await rec.waitForType("agent_settled", from);
+
+		// Sent at once: it must not reach the old process, which still has the old limit.
+		from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "next" });
+		await expect.poll(() => fake.options.length).toBe(2);
+		expect(fake.options[1]).toMatchObject({ resume: session.id, settings: { autoCompactWindow: 200_000 } });
+		expect(fake.calls).toEqual(["slow", "next"]);
+
+		// The old process ending while the new one answers leaves the new turn running.
+		exit();
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(rec.types(from)).not.toContain("agent_settled");
+		releaseNext();
+		await rec.waitForType("agent_settled", from);
+		expect(rec.types(from).filter((type) => type === "agent_settled")).toHaveLength(1);
+		expect(state().errorMessage).toBeUndefined();
+		const last = state().messages.at(-1);
+		expect(last).toMatchObject({ role: "assistant", content: [{ type: "text", text: "reply to next" }] });
+		expect(last).not.toHaveProperty("errorMessage");
 	});
 
 	it("queues follow-ups while the agent works", async () => {
@@ -526,5 +786,139 @@ describe("Claude Code runtime", () => {
 			subagentId: "toolu_agent",
 		});
 		expect(stored.messages).toMatchObject(conversation);
+	});
+});
+
+describe("Claude Code background tasks", () => {
+	/** How long an idle session keeps Claude Code here (10 minutes in Pier). */
+	const IDLE_MS = 80;
+	const BASH = { task_id: "bash_1", task_type: "local_bash", description: "wait for CI" };
+	const RESULT = { type: "result", subtype: "success", is_error: false, result: "", modelUsage: {} };
+	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+	let t: TestHost;
+	let client: PierClient;
+	let workspace: WorkspaceInfo;
+	let fake: FakeClaude;
+	let configDir: string;
+
+	beforeEach(async () => {
+		configDir = mkdtempSync(join(tmpdir(), "pier-claude-"));
+		fake = new FakeClaude(configDir);
+		t = await startTestHost({
+			agents: {
+				codex: false,
+				claudeCode: {
+					executable: "/usr/bin/false",
+					configDir,
+					sdk: fake.sdk,
+					catalog: { models: MODELS, commands: [] },
+					processIdleMs: IDLE_MS,
+				},
+			},
+		});
+		client = await t.connect();
+		workspace = (await client.request("workspace.add", { path: t.workspaceDir })).workspace;
+	});
+	afterEach(async () => {
+		await t.close();
+		rmSync(configDir, { recursive: true, force: true });
+	});
+
+	async function start(text: string) {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "claude-code" });
+		const rec = new Recorder();
+		await client.subscribe(session.id, rec.handler, { workspaceId: workspace.id });
+		await rec.waitForType("session.snapshot");
+		await client.request("session.prompt", { sessionId: session.id, text });
+		await rec.waitForType("agent_settled");
+		return { session, rec };
+	}
+
+	async function transcript(sessionId: string): Promise<string> {
+		return JSON.stringify((await client.request("session.snapshot", { sessionId })).messages);
+	}
+
+	it("keeps Claude Code and the session while a background task runs, until it reports back", async () => {
+		fake.responder = async function* (ctx) {
+			yield* streamText(`msg_${ctx.text}`, `waiting on ${ctx.text}`);
+			yield { type: "system", subtype: "task_started", task_id: "bash_1", task_type: "local_bash", tool_use_id: "t1" };
+			// Watchers are ambient: they do not hold the process.
+			yield {
+				type: "system",
+				subtype: "background_tasks_changed",
+				tasks: [BASH, { task_id: "watch_1", task_type: "monitor", description: "watch", ambient: true }],
+			};
+		};
+		const { session } = await start("CI");
+
+		// Long past the idle timeout the process stays, and the pool keeps the session.
+		await sleep(IDLE_MS * 4);
+		expect(fake.closes).toBe(0);
+		await client.request("session.unsubscribe", { sessionId: session.id });
+		expect(await t.host.pool.sweep(Date.now() + 60 * 60 * 1000)).toEqual([]);
+
+		// The task ends and Claude Code reports it in a turn of its own.
+		fake.emit(
+			{ type: "system", subtype: "background_tasks_changed", tasks: [] },
+			{ type: "system", subtype: "task_notification", task_id: "bash_1", tool_use_id: "t1", status: "completed" },
+			...streamText("msg_report", "CI passed"),
+			RESULT,
+		);
+		await expect.poll(() => transcript(session.id)).toContain("CI passed");
+		// Now idle: the process stops, and the session can be unloaded.
+		await expect.poll(() => fake.closes).toBe(1);
+		expect(await t.host.pool.sweep(Date.now() + 60 * 60 * 1000)).toEqual([session.id]);
+	});
+
+	it("applies a context limit set during a background task only after the task reported back", async () => {
+		fake.responder = async function* (ctx) {
+			yield* streamText(`msg_${ctx.text}`, `reply to ${ctx.text}`);
+			if (ctx.text === "watch CI") yield { type: "system", subtype: "background_tasks_changed", tasks: [BASH] };
+		};
+		const { session, rec } = await start("watch CI");
+		await client.request("contextLimit.set", { sessionId: session.id, limit: 200_000 });
+		await sleep(IDLE_MS * 4);
+		expect(fake.closes).toBe(0);
+
+		let from = rec.mark();
+		fake.emit(
+			{ type: "system", subtype: "background_tasks_changed", tasks: [] },
+			...streamText("msg_report", "CI passed"),
+			RESULT,
+		);
+		await rec.waitForType("agent_settled", from);
+		await expect.poll(() => fake.closes).toBe(1);
+		from = rec.mark();
+		await client.request("session.prompt", { sessionId: session.id, text: "next" });
+		await rec.waitForType("agent_settled", from);
+		expect(fake.options[1]).toMatchObject({ resume: session.id, settings: { autoCompactWindow: 200_000 } });
+	});
+
+	it("follows task starts and ends from Claude Code without background_tasks_changed", async () => {
+		fake.responder = async function* (ctx) {
+			yield* streamText(`msg_${ctx.text}`, `reply to ${ctx.text}`);
+			yield { type: "system", subtype: "task_started", task_id: "bash_1", task_type: "local_bash", tool_use_id: "t1" };
+			// Kept out of the transcript: not work to wait for, and it never reports an end.
+			yield {
+				type: "system",
+				subtype: "task_started",
+				task_id: "hidden_1",
+				task_type: "local_bash",
+				skip_transcript: true,
+			};
+		};
+		await start("watch CI");
+		await sleep(IDLE_MS * 4);
+		expect(fake.closes).toBe(0);
+
+		fake.emit({
+			type: "system",
+			subtype: "task_notification",
+			task_id: "bash_1",
+			tool_use_id: "t1",
+			status: "completed",
+		});
+		await expect.poll(() => fake.closes).toBe(1);
 	});
 });
