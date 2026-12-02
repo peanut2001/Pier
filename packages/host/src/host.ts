@@ -69,6 +69,7 @@ import {
 	extensionTrashDir,
 	locksDir,
 	peersPath,
+	progressDir,
 	sessionTrashDir,
 } from "./paths.ts";
 import { PeerManager, type PeerManagerOptions } from "./peers/peers.ts";
@@ -86,6 +87,7 @@ import { PI_PATH_OVERRIDE, PiLoader } from "./pi/sdk.ts";
 import { PiSettingsFiles } from "./pi/settings-files.ts";
 import { LocalPortForwards } from "./ports/forwards.ts";
 import { HostPortSampler } from "./ports/listening.ts";
+import { ProgressStore } from "./progress-store.ts";
 import { realPathSync } from "./real-path.ts";
 import { RemoteAccess, type RemoteAccessOptions } from "./remote/remote-access.ts";
 import { AgentConfigFiles } from "./runtimes/agent-config.ts";
@@ -329,6 +331,7 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"runtime.install",
 	"runtime.setAutoUpdate",
 	"suggestions.set",
+	"progress.set",
 	"speech.configure",
 	"settings.update",
 	"settings.write",
@@ -400,6 +403,11 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 			return { runtime: params.runtime, enabled: params.enabled };
 		case "suggestions.set":
 			return { enabled: params.enabled };
+		case "progress.set":
+			return {
+				...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
+				...(params.everySteps !== undefined ? { everySteps: params.everySteps } : {}),
+			};
 		case "session.prompt":
 		case "session.steer":
 		case "session.followUp":
@@ -615,6 +623,8 @@ export class PierHost implements RequestHandler {
 	readonly config: ConfigStore;
 	readonly env: PiEnvironment;
 	readonly pool: SessionPool;
+	/** Progress updates of sessions (1.78). */
+	private readonly progress: ProgressStore;
 	readonly tasks: ScheduledTasks;
 	readonly remote: RemoteAccess;
 	readonly providers: ProviderManager;
@@ -674,6 +684,7 @@ export class PierHost implements RequestHandler {
 		};
 		this.log = log;
 		this.sessionTitles = options.sessionTitles !== false;
+		this.progress = new ProgressStore(progressDir(this.pierDir), log);
 		const agents = options.agents ?? {};
 		const managedDirectory = join(this.pierDir, "agents");
 		const installationHome = options.agentInstaller?.homeDirectory;
@@ -704,6 +715,7 @@ export class PierHost implements RequestHandler {
 			trashDir: sessionTrashDir(this.pierDir),
 			archive: new SessionArchiveStore(archivedSessionsPath(this.pierDir), log),
 			contextLimits: new ContextLimitStore(contextLimitsPath(this.pierDir), log),
+			progress: this.progress,
 			...(options.uiTimeoutMs === undefined ? {} : { uiTimeoutMs: options.uiTimeoutMs }),
 			...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
 			...(options.eventLogCapacity === undefined ? {} : { eventLogCapacity: options.eventLogCapacity }),
@@ -1698,6 +1710,16 @@ export class PierHost implements RequestHandler {
 			"suggestions.set": (_ctx, { enabled }) => {
 				this.pool.setPromptSuggestions(enabled);
 				return { enabled: this.config.promptSuggestions };
+			},
+			"progress.get": () => this.config.progressUpdates,
+			"progress.set": (_ctx, params) =>
+				this.pool.setProgressUpdates({
+					...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
+					...(params.everySteps !== undefined ? { everySteps: params.everySteps } : {}),
+				}),
+			"progress.list": (_ctx, { sessionId }) => {
+				const entries = this.progress.list(sessionId);
+				return { ...(this.pool.get(sessionId)?.progressState() ?? { count: entries.length }), entries };
 			},
 			"runtime.install": async (ctx, params) => {
 				if (params.runtime === "pi") {

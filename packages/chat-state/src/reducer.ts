@@ -4,6 +4,7 @@ import type {
 	ModelInfo,
 	QueueState,
 	SessionContextInfo,
+	SessionProgressState,
 	SessionRunState,
 	SessionSnapshot,
 	SessionSummary,
@@ -60,6 +61,8 @@ export interface ChatState {
 	fastMode?: boolean;
 	/** The predicted next prompt (1.76), shown in an empty composer until a run starts. */
 	suggestion?: string;
+	/** The session's progress updates (1.78): how many, and whether one is being written. */
+	progress?: SessionProgressState;
 	statuses: Record<string, string>;
 	widgets: Record<string, { lines: string[]; placement?: string }>;
 	title?: string;
@@ -152,6 +155,7 @@ export function applySnapshot(state: ChatState, snapshot: SessionSnapshot): Chat
 	if (snapshot.capabilities) next.capabilities = snapshot.capabilities;
 	if (snapshot.fastMode !== undefined) next.fastMode = snapshot.fastMode;
 	if (snapshot.suggestion) next.suggestion = snapshot.suggestion;
+	if (snapshot.progress) next.progress = snapshot.progress;
 	return next;
 }
 
@@ -453,6 +457,10 @@ export function reduceChat(state: ChatState, frame: EventFrame): ChatState {
 			const text = typeof event.text === "string" && event.text ? event.text : undefined;
 			if (text === state.suggestion) return state;
 			return text ? { ...state, suggestion: text } : withoutSuggestion(state);
+		}
+		case "session.progress": {
+			const progress = event.progress as SessionProgressState | undefined;
+			return progress ? { ...state, progress } : state;
 		}
 		case "subagent.update": {
 			const subagent = event.subagent as SubagentInfo | undefined;
