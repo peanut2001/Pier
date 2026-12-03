@@ -4,10 +4,17 @@ import {
 	type ChatView,
 	cacheableChatState,
 	localTimeZone,
+	requestCodexSpeed,
 	stripImageHints,
 	usageSince,
 } from "@pier/chat-state";
-import { CLOSE_DEVICE_REVOKED, type ClientState, PierClient, resourceRequestTimeoutMs } from "@pier/client";
+import {
+	CLOSE_DEVICE_REVOKED,
+	type ClientState,
+	isConnectionLost,
+	PierClient,
+	resourceRequestTimeoutMs,
+} from "@pier/client";
 import type {
 	AgentConfigChangeResult,
 	AgentConfigResult,
@@ -24,6 +31,7 @@ import type {
 	AuthPromptInfo,
 	BrowserControl,
 	BrowserControlResult,
+	CodexSpeed,
 	CustomModel,
 	CustomProvider,
 	CustomProviderApi,
@@ -87,7 +95,7 @@ import { remotePageBlocker } from "./settings-target.ts";
 import { beginWorkspacePaste, finishWorkspacePaste, renameWorkspaceClipboardPath } from "./workspace-clipboard.ts";
 import { movedToLine } from "./yunlian.ts";
 
-export const APP_VERSION = "0.3.18";
+export const APP_VERSION = "0.3.20";
 
 /** Node id of this computer; any other node is a paired computer's host id. */
 export const LOCAL_NODE = "local";
@@ -360,11 +368,11 @@ export function attachToDraft(draft: Draft, attachment: ComposerAttachment): Dra
 	};
 }
 
-/** Model, thinking level and Fast mode picked for new chats (see `AppState.newChatModel`). */
+/** Model, thinking level and Codex speed picked for new chats (see `AppState.newChatModel`). */
 export interface NewChatModelChoice {
 	model?: ModelInfo | undefined;
 	thinkingLevel?: ThinkingLevel | undefined;
-	fastMode?: boolean | undefined;
+	speed?: CodexSpeed;
 }
 
 /** An interactive provider sign-in shown in the login dialog. */
@@ -475,7 +483,7 @@ export interface AppState {
 	 */
 	newChat?: { workspaceId?: string };
 	/**
-	 * The model, thinking level and Fast mode picked on the new-chat screen, per computer (`LOCAL_NODE` or a
+	 * The model, thinking level and Codex speed picked on the new-chat screen, per computer (`LOCAL_NODE` or a
 	 * paired computer's id). Unset fields use what the host would pick for a new session. Kept
 	 * for later new chats until the app restarts.
 	 */
@@ -1551,6 +1559,9 @@ export class PierStore {
 			}
 		} catch (error) {
 			if (this.clients.get(node) !== client) return;
+			// The connection dropped: everything loads again once it is back (`wasOpen`), and the
+			// banner already says it is reconnecting.
+			if (isConnectionLost(error)) return;
 			const where = node === LOCAL_NODE ? "" : `${this.nodeName(node)} 的`;
 			this.toast("error", `加载${where}工作区失败：${errorText(error)}`);
 		}
@@ -2136,6 +2147,8 @@ export class PierStore {
 			this.checkChats(workspaceId);
 		} catch (error) {
 			if (!current()) return;
+			// One per workspace each time the connection drops; the lists reload once it is back.
+			if (isConnectionLost(error)) return;
 			if (error instanceof PierProtocolError && error.code === "NOT_FOUND") {
 				// Session-close events can beat workspace.changed to the UI. Confirm removal
 				// against the host before reporting an error, without recursively reloading sessions.
@@ -3137,7 +3150,7 @@ export class PierStore {
 		if (this.state.newChat) this.set({ newChat: { workspaceId } });
 	}
 
-	/** Remember model, thinking level and Fast mode for new chats on the computer of `workspaceId`. */
+	/** Remember model, thinking level and Codex speed for new chats on the computer of `workspaceId`. */
 	setNewChatModel(workspaceId: string, choice: NewChatModelChoice): void {
 		const node = this.nodeOf(workspaceId);
 		this.set((s) => ({ newChatModel: { ...s.newChatModel, [node]: { ...s.newChatModel[node], ...choice } } }));
@@ -3197,13 +3210,13 @@ export class PierStore {
 		const client = this.clientFor(workspaceId);
 		const runtime = this.newChatRuntime(workspaceId);
 		const choice = this.state.newChatModel[this.nodeOf(workspaceId)];
-		const fastMode = runtime === "codex" ? choice?.fastMode : undefined;
+		const speed = runtime === "codex" ? choice?.speed : undefined;
 		const result = await this.callWith(client, "新建会话", (c) =>
 			c.request("session.create", { workspaceId, ...(runtime !== "pi" ? { runtime } : {}) }),
 		);
 		if (!result) return false;
 		const session = result.session;
-		if (client && choice && (choice.model || choice.thinkingLevel || fastMode !== undefined)) {
+		if (client && choice && (choice.model || choice.thinkingLevel || speed !== undefined)) {
 			// Apply the new-chat choices before the first message is sent.
 			const sessionId = session.id;
 			const applied = await this.callWith(client, "设置会话选项", async (c) => {
@@ -3211,7 +3224,7 @@ export class PierStore {
 					await c.request("model.set", { sessionId, provider: choice.model.provider, modelId: choice.model.id });
 				}
 				if (choice.thinkingLevel) await c.request("thinking.set", { sessionId, level: choice.thinkingLevel });
-				if (fastMode !== undefined) await c.request("fast.set", { sessionId, enabled: fastMode });
+				if (speed) await requestCodexSpeed(c, sessionId, speed);
 				return true;
 			});
 			// The session exists either way; open it but keep the draft unsent so nothing runs

@@ -121,7 +121,7 @@ import {
 import { transferWorkspacePath } from "./workspace-path-transfers.ts";
 import { WorkspaceUploads } from "./workspace-uploads.ts";
 
-export const PIER_HOST_VERSION = "0.3.18";
+export const PIER_HOST_VERSION = "0.3.20";
 
 /** Methods that need the pi SDK: model providers, the default model and pi packages. */
 const PI_METHODS: ReadonlySet<MethodName> = new Set<MethodName>([
@@ -287,6 +287,7 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"model.set",
 	"thinking.set",
 	"fast.set",
+	"speed.set",
 	"contextLimit.set",
 	"ui.respond",
 	// Managing the computer (open to paired devices since 1.10).
@@ -430,6 +431,8 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 			return { provider: params.provider, modelId: params.modelId };
 		case "thinking.set":
 			return { level: params.level };
+		case "speed.set":
+			return { speed: params.speed };
 		case "fast.set":
 			return { enabled: params.enabled };
 		case "contextLimit.set":
@@ -1930,7 +1933,13 @@ export class PierHost implements RequestHandler {
 				level: await this.pool.require(params.sessionId).setThinking(params.level, params.persist ?? false),
 			}),
 			"fast.set": async (_ctx, params) => ({
-				enabled: await this.pool.require(params.sessionId).setFast(params.enabled),
+				enabled:
+					(await this.pool
+						.require(params.sessionId)
+						.setSpeed(params.enabled === undefined ? undefined : params.enabled ? "fast" : "standard")) !== "standard",
+			}),
+			"speed.set": async (_ctx, params) => ({
+				speed: await this.pool.require(params.sessionId).setSpeed(params.speed),
 			}),
 			"contextLimit.set": (_ctx, params) =>
 				this.pool.setContextLimit(params.sessionId, params.limit ?? undefined, params.asDefault ?? false),

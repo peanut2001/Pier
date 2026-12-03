@@ -45,7 +45,7 @@
 | 关闭码 | 含义 | 客户端应 |
 |---|---|---|
 | 1003 | 收到二进制帧 | 修复客户端 |
-| 1013 | 发送缓冲超过 16 MiB（客户端跟不上） | 重连并按 seq 恢复 |
+| 1013 | 发送缓冲超过上限（客户端跟不上；远程连接 16 MiB，本机网关 256 MiB） | 重连并按 seq 恢复 |
 | 4400 | 远程：握手失败、配对失败，或收到无法解密的帧 | 按错误提示处理 |
 | 4401 | `host.hello` 失败或超时 | 不要自动重试（token / 版本错误） |
 | 4403 | 远程：设备未登记或已被吊销（握手时的 `error` 帧 code 为 `UNKNOWN_DEVICE`） | 停止重连，提示重新配对（`@pier/client` 默认把它视为终止） |
@@ -333,6 +333,7 @@ pi 终端界面自带的命令（`/model`、`/compact`、`/new`、`/fork`、`/na
 | `model.list` | `{ sessionId?, workspaceId?, runtime? }` | `{ models: ModelInfo[], current?, thinkingLevel? }`（仅列出已配置凭据的模型）。带 `sessionId` 时列出该会话运行时的模型，否则列出 `runtime`（1.22，默认 `pi`）的模型。带 `sessionId` 时 `current` / `thinkingLevel` 是该会话的模型与思考等级；只带 `workspaceId` 时（1.19）是在该工作区新建会话时会使用的模型与思考等级（与 pi 的解析一致：有凭据的默认模型，否则第一个可用模型；思考等级依次取该模型的设置、默认思考等级、`medium`，再按模型能力钳制），供新建会话前在输入框中选择模型；都不带时只返回 `models` |
 | `model.set` | `{ sessionId, provider, modelId, persist? }` | `{ model }`；`persist: true` 写入 pi 全局默认值 |
 | `thinking.set` | `{ sessionId, level, persist? }` | `{ level }`（按模型能力钳制后的实际等级） |
+| `speed.set` | `{ sessionId, speed }` | `{ speed }`（1.77）。`speed` 取 `standard`、`fast` 或 `ultrafast`，分别将 Codex 线程的 `serviceTier` 设为 `null`、`"priority"` 或 `"ultrafast"`。Ultrafast 需要当前模型声明 `supportsUltrafast`，否则返回 `UNSUPPORTED`。成功后广播 `session.fast`，从下一轮请求生效 |
 | `fast.set` | `{ sessionId, enabled? }` | `{ enabled }`；Codex Fast 模式（1.43）。省略 `enabled` 切换当前状态；开启调用 `thread/settings/update` 设置 `serviceTier: "priority"`，关闭设置 `null`。成功后发送 `session.fast` 并保存线程设置，下一轮 `turn/start` 使用该档位；不会发送模型消息、修改思考等级或写入全局配置。运行中切换只影响后续轮次。CLI 不支持该方法或拒绝更新时返回错误，保留原状态；其他运行时返回 `UNSUPPORTED` |
 | `model.setDefault` | `{ provider, modelId }` | `{ defaultModel }`；写入 pi 全局 settings，只影响新会话（1.2） |
 
@@ -607,7 +608,7 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
 | `session.snapshot` | `snapshot` | 仅在订阅 / 恢复时单独发给该连接，**不带 seq**，不写入日志 |
 | `session.status` | `state: idle\|streaming\|compacting\|retrying` | 状态变化时发送 |
 | `session.model` | `model?, contextInfo?, thinkingLevel` | `model.set` 之后；运行时报告新的上下文窗口或上下文大小时也会发送（Codex 每次模型请求之后） |
-| `session.fast` | `enabled: boolean` | Codex Fast 状态变化时发送（1.43），包括原生 `thread/settings/updated` 通知 |
+| `session.fast` | `enabled: boolean, speed?: CodexSpeed` | 1.77 起区分三个档位，Fast 与 Ultrafast 的 `enabled` 均为 true。Codex Fast 状态变化时发送（1.43），包括原生 `thread/settings/updated` 通知 |
 | `session.suggestion` | `text?: string` | 预测的下一条用户消息（1.76，`suggestions.set` 开启时）：一轮回复正常结束后发送，没有 `text` 表示清除（新一轮开始、会话回退或关闭了设置）。客户端在输入框为空时显示，由用户决定是否采用；Host 不会自动发送。Claude Code 由 CLI 自己预测（Agent SDK 的 `promptSuggestions`，第一轮、plan 模式和额度将满时不预测）；Codex 在当前线程的临时分叉上预测（`thread/fork` 的 `experimentalPredictionMode`，需要 Codex 0.165 或更新版本，只读沙箱、不审批，以便复用缓存）；pi 用会话的模型和完整上下文追加一条预测请求（不执行工具）；OpenCode 在工作区以外新建一个临时会话，用 `small_model`（未配置时用会话的模型）根据最近几轮对话预测，关闭全部工具，结束后删除；Hermes 不预测 |
 | `session.progress` | `progress: SessionProgressState, entry?: ProgressEntry` | 会话的进展有变化（1.78，`progress.set` 开启时）：开始写一条（`writing: true`）、写好了一条（带 `entry`，`count` 加一）或没写成（`error`）。`SessionProgressState = { count, writing?, error? }`，`count` 为已有的进展条数，`error` 为上一次没写成的原因，下一次开始写时清除；完整列表用 `progress.list` 读取。Agent 每次模型回复算一步（assistant 消息的 `message_end`），每走 `everySteps` 步写一条；一次运行结束（`agent_settled`）时，若距上一条已有至少 3 步（`everySteps` 更小时按它），也补写一条；没写成时再走 `everySteps` 步才重试。进展由 Host 在会话之外请求模型写成，不加入会话、不执行工具：请求只含 Pier 从会话记录中摘取的上一条进展之后的内容（用户消息、Agent 回复、工具调用及截短的结果，约 1.6 万字符内，保留最新的部分）、上一条进展和对话最初的请求。Claude Code 由一个单独的 `claude` 进程用 `haiku`（配置了 `ANTHROPIC_DEFAULT_HAIKU_MODEL` 时为它指定的模型）回答，不保存记录（`persistSession: false`）、不读取用户的设置文件（不加载 hooks、CLAUDE.md、插件与 MCP，只沿用 `~/.claude/settings.json` 的 `env` 与 `apiKeyHelper`）、不带工具；它失败而会话的模型能用时，这个会话之后改用会话的模型。Codex 在工作区以外开一个临时线程（`thread/start` 的 `ephemeral: true`，不保存、不出现在会话列表里），用会话的模型和较低的思考程度，只读、不审批，进展说明作为 `developerInstructions`，一遇到工具调用就停止，结束后取消订阅。pi 用会话的模型发一次请求（不带会话上下文与工具）。OpenCode 在工作区以外的临时会话里关闭全部工具，用 `small_model`（未配置时用会话的模型），结束后删除。Hermes 不写进展 |
 | `subagent.update` | `subagent: SubagentInfo` | subagent 出现或变化时发送完整状态（1.54），见「Subagent」；状态变化立即发送，进度最多每 250ms 一次 |
@@ -684,7 +685,7 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
 - **顺序保证**：订阅响应先于补发事件或快照到达；补发 / 快照之后才是订阅期间产生的实时事件。快照的 `seq` 表示它已包含到该 seq 为止的全部事件，之后的事件从 `seq + 1` 开始。
 - 客户端应记录每个会话最后应用的 `seq` 与 `epoch`，并**丢弃 `seq <= lastSeq` 的事件**。`@pier/client` 自动完成这些：断线后指数退避重连，重新 `host.hello`，再用 `sinceSeq/epoch` 重新订阅；若会话已不在活跃池中，1.63 起的 Host 在订阅时直接重新打开（订阅带 `workspaceId`），旧版 Host 返回 `NOT_FOUND` 时客户端先 `session.open` 再从快照开始。
 - **增量合并**：`host.hello` 指定 `coalesceMs > 0` 时，同一会话、同一内容块、相同类型（`text_delta` / `thinking_delta` / `toolcall_delta`）的连续增量在窗口内合并为一帧，合并帧携带最后一条的 `seq`。其他任何帧到来前都会先刷出待合并的帧，顺序不变。建议手机端使用约 50ms。
-- **背压**：连接发送缓冲超过 16 MiB 时，Host 以关闭码 1013 断开，客户端重连后通过 `sinceSeq` 恢复。
+- **背压**：远程连接发送缓冲超过 16 MiB、本机网关（`127.0.0.1`，同一台电脑上的桌面端只在窗口忙时暂时落后）超过 256 MiB 时，Host 以关闭码 1013 断开：先把已排队的帧发完（最多等 30 秒），再发带原因的关闭帧。客户端重连后通过 `sinceSeq` 恢复。
 
 ### SessionSnapshot
 
@@ -700,6 +701,7 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
   queue: { steering: string[]; followUp: string[] };
   model?: ModelInfo; contextInfo?: SessionContextInfo; thinkingLevel: string;
   fastMode?: boolean;          // Codex Fast 模式（1.43），其他运行时与旧 Host 省略
+  speed?: "standard" | "fast" | "ultrafast"; // Codex 线程速度（1.77）
   suggestion?: string;         // 预测的下一条用户消息（1.76），没有时省略，见 §4.2 session.suggestion
   progress?: SessionProgressState; // 会话的进展（1.78）：条数、是否正在写、上次失败的原因；没有进展时省略，见 §4.2 session.progress
   statuses: Record<string, string>; widgets: Record<string, { lines: string[]; placement?: string }>;
@@ -711,7 +713,7 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
 
 `SessionSummary.runtime`（1.22）是会话的 Agent 运行时；旧版 Host 不返回该字段，视为 `pi`。
 
-`ModelInfo = { provider, providerName?, id, name, description?, reasoning, input: string[], contextWindow?, thinkingLevels? }`。`providerName`（1.60）是服务商的显示名称，只在与 `provider` 不同时返回（例如 pi 自定义服务商 `yunlian-claude-11r9sb4` 的名称「云链API · claude企业级」），客户端分组和显示服务商时优先用它，旧版 Host 不返回时回退到 `provider`。`description`（1.71）是运行时自己对模型的说明，只有运行时提供时才返回：Claude Code 为它 `/model` 选择器中的说明（例如 `default` 的「Use the default model (currently Opus 5.5) · $4/$20 per Mtok」），Codex 为其模型目录中的说明（自定义服务商列出的模型没有）；客户端在模型列表中显示它，没有时显示 `id`。`thinkingLevels`（1.19）是模型支持的思考等级，从低到高（`off`、`minimal`、`low`、`medium`、`high`，模型支持时还有 `xhigh`、`max`、`ultra`），不支持推理的模型为 `["off"]`；`thinking.set` 会把不支持的等级钳制到其中之一。`ultra` 自协议 1.34 起支持，只在运行时明确报告模型支持它时显示，并作为原生等级传给运行时。
+`ModelInfo = { provider, providerName?, id, name, description?, reasoning, input: string[], contextWindow?, thinkingLevels?, supportsUltrafast? }`。Codex 的模型目录列出 `ultrafast` 时返回 `supportsUltrafast: true`（1.77）。`providerName`（1.60）是服务商的显示名称，只在与 `provider` 不同时返回（例如 pi 自定义服务商 `yunlian-claude-11r9sb4` 的名称「云链API · claude企业级」），客户端分组和显示服务商时优先用它，旧版 Host 不返回时回退到 `provider`。`description`（1.71）是运行时自己对模型的说明，只有运行时提供时才返回：Claude Code 为它 `/model` 选择器中的说明（例如 `default` 的「Use the default model (currently Opus 5.5) · $4/$20 per Mtok」），Codex 为其模型目录中的说明（自定义服务商列出的模型没有）；客户端在模型列表中显示它，没有时显示 `id`。`thinkingLevels`（1.19）是模型支持的思考等级，从低到高（`off`、`minimal`、`low`、`medium`、`high`，模型支持时还有 `xhigh`、`max`、`ultra`），不支持推理的模型为 `["off"]`；`thinking.set` 会把不支持的等级钳制到其中之一。`ultra` 自协议 1.34 起支持，只在运行时明确报告模型支持它时显示，并作为原生等级传给运行时。
 
 `SessionContextInfo = { contextWindow?, contextTokens?, autoCompaction, compactionThreshold?, reserveTokens?, keepRecentTokens?, contextLimit? }`（1.45）。`contextLimit`（1.64）是会话的上下文上限（见 §3「上下文上限」），客户端用它与 `contextWindow` 中较小的一个计算上下文占比；没有上限时省略。`contextTokens`（1.58）是最近一次模型请求后的上下文 token 数，由不在每条回复上报告用量的运行时提供：Codex 在一轮中的每次请求（包括工具调用之间）之后更新，重新打开或分叉会话时也会从 Codex 回放的用量中恢复；客户端优先用它，没有时再用最近一次压缩（`compactionSummary`，按时间戳）之后最近一条带用量的回复：压缩前的回复量的是被替换掉的对话。`autoCompaction` 为 `configured` 时，`compactionThreshold` 是自动压缩触发的上下文 token 数，`reserveTokens` 是为回复预留的 token 数，`keepRecentTokens` 是压缩后原样保留的最近内容；`disabled` 表示自动压缩关闭；`runtime` 表示由 Claude Code / Codex 等运行时决定。字段是可选的，旧版 Host 不返回时客户端应隐藏或显示未知状态。
 
