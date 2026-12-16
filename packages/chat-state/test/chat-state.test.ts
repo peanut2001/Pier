@@ -6,6 +6,7 @@ import {
 	type ChatState,
 	cacheableChatState,
 	contextBudget,
+	contextEditor,
 	contextLimitPresets,
 	editReplacements,
 	initialChatState,
@@ -671,6 +672,49 @@ describe("helpers", () => {
 		expect(contextLimitPresets(100_000)).toEqual([100_000, 128_000, 200_000, 256_000, 400_000, 500_000]);
 	});
 
+	it("offers a larger provider window in the pi model editor", () => {
+		const model = {
+			provider: "relay",
+			id: "flash",
+			name: "Flash",
+			reasoning: true,
+			input: ["text"],
+			contextWindow: 256_000,
+		};
+		const editor = contextEditor(
+			loaded({ model, contextInfo: { canSetModelWindow: true, autoCompaction: "configured", contextWindow: 256_000 } }),
+		);
+		expect(editor?.current).toBe(256_000);
+		expect(editor?.model).toEqual(model);
+		expect(editor?.presets).toContain(1_000_000);
+		expect(contextEditor(loaded({ model }))).toBeUndefined();
+	});
+
+	it("offers larger native windows and keeps the requested selection when the runtime reports a smaller window", () => {
+		const state = loaded({
+			contextInfo: { autoCompaction: "runtime", requestedContextWindow: 1_000_000, contextWindow: 475_000 },
+		});
+		const capabilities = {
+			steer: true,
+			followUp: true,
+			compact: true,
+			fork: true,
+			rename: true,
+			setModel: true,
+			thinking: true,
+			reload: false,
+			images: true,
+			piExtensions: false,
+		};
+		const editor = contextEditor({ ...state, capabilities: { ...capabilities, sessionContextWindow: true } });
+		expect(editor).toMatchObject({ current: 1_000_000, window: 475_000, custom: true, title: "模型上下文窗口" });
+		expect(editor?.presets).toContain(1_000_000);
+		const claude = contextEditor({
+			...state,
+			capabilities: { ...capabilities, sessionContextWindow: [200_000, 1_000_000] },
+		});
+		expect(claude).toMatchObject({ presets: [200_000, 1_000_000], custom: false });
+	});
 	it("prefers the context size the runtime reports to the usage of the last reply", () => {
 		const reply = {
 			role: "assistant",

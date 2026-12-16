@@ -1,11 +1,12 @@
-import { agentRuntimeLabel, appendDictation, parseSlash } from "@pier/chat-state";
+import { appendDictation, parseSlash } from "@pier/chat-state";
 import type { AgentRuntimeInfo, WorkspaceInfo } from "@pier/protocol";
 import { useEffect, useRef, useState } from "react";
-import { draftToPrompt } from "../lib/composer-text.ts";
+import { attachmentsElsewhere, localFileAttachments } from "../lib/composer-attachments.ts";
+import { draftToPrompt, fileChipLabel, splitDraft } from "../lib/composer-text.ts";
 import { type Draft, LOCAL_NODE, NEW_CHAT_DRAFT, useAppState, useComputers, useStore } from "../lib/store.tsx";
 import { useVoiceInput } from "../lib/use-voice-input.ts";
-import { AgentIcon } from "./AgentIcons.tsx";
-import { composerDropTarget, DraftAttachments, readImages, useComposerInsert } from "./Composer.tsx";
+import { AgentDropdown, offersAgents } from "./AgentDropdown.tsx";
+import { composerDropTarget, DraftAttachments, useComposerFiles, useComposerInsert } from "./Composer.tsx";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput.tsx";
 import { useNodeStatus } from "./HostPanels.tsx";
 import {
@@ -15,16 +16,16 @@ import {
 	IconChevronUp,
 	IconFolder,
 	IconFolderPlus,
-	IconImage,
 	IconLoader,
 	IconMonitor,
+	IconPaperclip,
 	IconSearch,
 	IconWrench,
 	PierWordmark,
 } from "./Icons.tsx";
 import { NewChatModelPicker } from "./ModelPicker.tsx";
 import { NoModelsBanner } from "./ModelsPanel.tsx";
-import { useNewChatRuntimes, useNewChatSlashMenu } from "./NewChatSlashMenu.ts";
+import { useAgentRuntimes, useNewChatSlashMenu } from "./NewChatSlashMenu.ts";
 import { PolicyPicker, useOutsideClick } from "./SessionControls.tsx";
 import { AddWorkspaceItems, useAddWorkspace } from "./Sidebar.tsx";
 import { SlashMenu, type SlashMenuEntry } from "./SlashMenu.tsx";
@@ -176,7 +177,6 @@ function AgentPicker({
 	const node = useAppState((s) => s.workspaceNodes[workspace.id] ?? LOCAL_NODE);
 	const runtime = useAppState((s) => s.newChatRuntime[node] ?? "pi");
 	const [open, setOpen] = useState(false);
-	const ref = useOutsideClick(open, () => setOpen(false));
 
 	const current = runtimes.find((r) => r.id === runtime);
 	const pi = runtimes.find((r) => r.id === "pi");
@@ -189,83 +189,20 @@ function AgentPicker({
 	}, [runtime, runtimes, current, pi, store, workspace.id]);
 
 	// Only pi: nothing to choose. Without pi the chip stays, to offer installing it.
-	if (pi?.available !== false && !runtimes.some((r) => r.id !== "pi" && r.available)) return null;
+	if (!offersAgents(runtimes)) return null;
 	return (
-		<div className="dropdown" ref={ref}>
-			<button
-				type="button"
-				className="chip agent-chip"
-				disabled={disabled}
-				onClick={() => setOpen(!open)}
-				title="选择运行这个对话的 Agent"
-			>
-				<AgentIcon runtime={runtime} size={14} />
-				<span>{agentRuntimeLabel(runtime)}</span>
-				<IconChevronUp size={13} className="chip-caret" />
-			</button>
-			{open ? (
-				<div className="dropdown-menu up agents">
-					<div className="dropdown-group-title no-caps">由哪个 Agent 来做？</div>
-					{runtimes.map((r) => {
-						const selected = r.id === runtime;
-						return (
-							<button
-								type="button"
-								key={r.id}
-								className={`dropdown-item${selected ? " selected" : ""}`}
-								disabled={!r.available && !installable(r.id)}
-								title={r.available ? (r.executable ?? r.name) : r.reason}
-								onClick={() => {
-									setOpen(false);
-									if (!r.available && installable(r.id)) {
-										store.openSettings(
-											r.id === "codex" ? "codex" : r.id === "pi" ? "pi" : r.id === "opencode" ? "opencode" : "claude",
-											node,
-										);
-										return;
-									}
-									store.setNewChatRuntime(workspace.id, r.id);
-								}}
-							>
-								<span className="workspace-item-text">
-									<span className="workspace-item-name">
-										<AgentIcon runtime={r.id} size={14} />
-										{r.name}
-										{r.version ? <span className="mini-tag">{r.version}</span> : null}
-										{!r.available && installable(r.id) ? <span className="mini-tag">安装</span> : null}
-									</span>
-									<span className="muted">{r.available ? agentDescription(r.id) : (r.reason ?? "不可用")}</span>
-								</span>
-								{selected ? <IconCheck size={15} className="policy-check" /> : null}
-							</button>
-						);
-					})}
-				</div>
-			) : null}
-		</div>
+		<AgentDropdown
+			runtime={runtime}
+			runtimes={runtimes}
+			node={node}
+			heading="由哪个 Agent 来做？"
+			title="选择运行这个对话的 Agent"
+			disabled={disabled}
+			open={open}
+			setOpen={setOpen}
+			onPick={(id) => store.setNewChatRuntime(workspace.id, id)}
+		/>
 	);
-}
-
-/** Agents Pier can install from the settings page (OpenCode since Host 1.65; older Hosts explain how). */
-function installable(id: string): boolean {
-	return id === "claude-code" || id === "codex" || id === "pi" || id === "opencode";
-}
-
-function agentDescription(id: string): string {
-	switch (id) {
-		case "pi":
-			return "这台电脑上安装的 pi，使用在 Pier 中配置的模型与扩展";
-		case "claude-code":
-			return "这台电脑上安装的 Claude Code，使用它自己的登录与配置";
-		case "codex":
-			return "这台电脑上安装的 Codex，使用它自己的登录与配置";
-		case "opencode":
-			return "这台电脑上安装的 OpenCode，使用它自己的模型与配置";
-		case "hermes":
-			return "这台电脑上安装的 Hermes Agent，使用它自己的模型、记忆与配置";
-		default:
-			return "";
-	}
 }
 
 /**
@@ -299,16 +236,34 @@ export function NewChatView({ workspaceId }: { workspaceId?: string }) {
 	}, [store, draft]);
 
 	useComposerInsert(NEW_CHAT_DRAFT, input, setDraft);
+	const files = useComposerFiles(NEW_CHAT_DRAFT, workspace?.id, setDraft);
 
 	const prompt = draftToPrompt(draft.text);
-	const runtimes = useNewChatRuntimes(workspaceId);
+	const runtimes = useAgentRuntimes(workspaceId);
 	const menu = useNewChatSlashMenu(workspaceId, prompt, runtimes);
-	const hasContent = prompt.trim().length > 0 || draft.images.length > 0 || (draft.contexts?.length ?? 0) > 0;
-	const canSend = !voice.busy && online && !!workspace && !sending && hasContent;
+	const hasContent =
+		prompt.trim().length > 0 ||
+		draft.images.length > 0 ||
+		(draft.contexts?.length ?? 0) > 0 ||
+		files.uploads.length > 0;
+	const canSend =
+		!voice.busy &&
+		!files.uploading &&
+		online &&
+		!!workspace &&
+		!sending &&
+		(prompt.trim().length > 0 || draft.images.length > 0 || (draft.contexts?.length ?? 0) > 0);
 
 	async function send(override?: string) {
-		if (!canSend) return;
+		if (!canSend || !workspace) return;
 		const text = (override ?? draft.text).trim();
+		const refs = splitDraft(text).flatMap((part) => (part.type === "file" ? [part.path] : []));
+		const stray = attachmentsElsewhere(NEW_CHAT_DRAFT, workspace.id, refs);
+		if (stray.length) {
+			const names = stray.map((path) => `「${fileChipLabel(path)}」`).join("");
+			store.toast("warning", `附件${names}上传在另一个工作区，请移除后在这个工作区重新添加`);
+			return;
+		}
 		const command = parseSlash(draftToPrompt(text));
 		if (
 			command &&
@@ -334,11 +289,6 @@ export function NewChatView({ workspaceId }: { workspaceId?: string }) {
 		if (next.run) void send(next.text);
 		else setDraft((d) => ({ ...d, text: next.text }));
 		input.current?.focus();
-	}
-
-	async function addFiles(files: Iterable<File>) {
-		const images = await readImages(files, (m) => store.toast("warning", m));
-		if (images.length) setDraft((d) => ({ ...d, images: [...d.images, ...images].slice(0, 16) }));
 	}
 
 	return (
@@ -372,26 +322,26 @@ export function NewChatView({ workspaceId }: { workspaceId?: string }) {
 				<div className="session-bottom new-chat-bottom">
 					<div
 						className={`composer${dragging ? " dragging" : ""}`}
-						{...composerDropTarget(input, setDragging, addFiles)}
+						{...composerDropTarget(input, setDragging, files.add)}
 					>
-						<DraftAttachments draft={draft} setDraft={setDraft} />
+						<DraftAttachments draft={draft} setDraft={setDraft} uploads={files.uploads} />
 						<SlashMenu menu={menu} onPick={(entry) => pick(entry)} />
 						<ComposerInput
 							ref={input}
 							value={draft.text}
 							disabled={sending}
 							placeholder={
-								workspace ? "描述你的任务，也可以粘贴图片或输入 / 使用命令…" : "先选择工作区，再描述你的任务…"
+								workspace ? "描述你的任务，也可以粘贴图片、拖入文件或输入 / 使用命令…" : "先选择工作区，再描述你的任务…"
 							}
 							onChange={(text) => setDraft((d) => ({ ...d, text }))}
 							onOpenFile={(path) => {
 								if (workspace) store.openFilePreview(workspace.id, path);
 							}}
 							onPaste={(e) => {
-								const files = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/"));
-								if (files.length) {
+								const pasted = localFileAttachments(e.clipboardData.files);
+								if (pasted.length) {
 									e.preventDefault();
-									void addFiles(files);
+									void files.add(pasted);
 								}
 							}}
 							onKeyDown={(e) => {
@@ -428,31 +378,31 @@ export function NewChatView({ workspaceId }: { workspaceId?: string }) {
 								<button
 									type="button"
 									className="ghost icon composer-attach"
-									title="添加图片（也可以粘贴或拖入）"
+									title="添加图片或文件（也可以粘贴或拖入，文件会上传到工作区）"
+									aria-label="添加图片或文件"
 									disabled={sending}
 									onClick={() => fileInput.current?.click()}
 								>
-									<IconImage size={16} />
+									<IconPaperclip size={16} />
 								</button>
 								<input
 									ref={fileInput}
 									type="file"
-									accept="image/*"
 									multiple
 									hidden
 									onChange={(e) => {
-										const files = [...(e.target.files ?? [])];
+										const picked = localFileAttachments(e.target.files ?? []);
 										e.target.value = "";
-										void addFiles(files);
+										void files.add(picked);
 									}}
 								/>
 								<WorkspacePicker workspace={workspace} disabled={sending} />
-								{workspace ? (
-									<AgentPicker workspace={workspace} disabled={sending || !online} runtimes={runtimes} />
-								) : null}
 								{workspace ? <PolicyPicker workspace={workspace} /> : null}
 							</div>
 							<div className="composer-actions">
+								{workspace ? (
+									<AgentPicker workspace={workspace} disabled={sending || !online} runtimes={runtimes} />
+								) : null}
 								{workspace ? (
 									<NewChatModelPicker workspace={workspace} runtimes={runtimes} disabled={sending || !online} />
 								) : null}
@@ -461,7 +411,9 @@ export function NewChatView({ workspaceId }: { workspaceId?: string }) {
 									className="round-button send"
 									disabled={!canSend}
 									onClick={() => void send()}
-									title={workspace ? "发送并创建会话（Enter）" : "请先选择工作区"}
+									title={
+										!workspace ? "请先选择工作区" : files.uploading ? "附件上传后可发送" : "发送并创建会话（Enter）"
+									}
 								>
 									{sending ? <IconLoader size={16} className="spin" /> : <IconArrowUp size={17} />}
 								</button>

@@ -1,4 +1,4 @@
-# Pier 协议 v1.78
+# Pier 协议 v1.90
 
 > 实现：`packages/protocol`（zod schema + TS 类型，Host 与所有客户端共享）。
 > 本文档描述线上格式与语义；字段的权威定义以 `packages/protocol/src` 为准。
@@ -65,7 +65,8 @@
   "protocolVersion": "1.30",
   "client": { "name": "pier-desktop", "version": "0.1.0", "platform": "darwin" },
   "token": "<本地 token>",       // 本地连接必填；远程连接由加密通道认证，不需要
-  "coalesceMs": 50               // 可选：合并流式增量的窗口（0–1000ms，默认 0）
+  "coalesceMs": 50,              // 可选：合并流式增量的窗口（0–1000ms，默认 0）
+  "imageRefs": true              // 可选（1.85）：转录中较大的图片以引用发送，见 §5「图片引用」
 }}
 // → { protocolVersion, host: HostInfo, connectionId, device?: { id, name } }   // device 仅远程连接
 ```
@@ -91,16 +92,17 @@
 | `host.deletePath` | `{ directory, path }` | `{ path, kind }`（1.58），永久删除文件、目录（连同内容）或符号链接本身，规则同 `workspace.deletePath`。 |
 | `host.transferPath` | `{ directory, path, destinationDirectory, destinationPath, mode: "copy"\|"move", overwrite? }` | `{ sourcePath, path, kind }`（1.58），在同一 Host 的两个目录之间复制、移动或重命名完整项目，规则同 `workspace.transferPath`；`sourcePath` 相对 `directory`，`path` 相对 `destinationDirectory`。 |
 
-参数中的 `sessionId` 均为 pi 会话 ID。标注 🔒 的方法仅本地桌面连接可调用（`LOCAL_ONLY_METHODS`），它们决定谁能连接这台电脑：设备修改、配对、远程访问配置与 `peer.*` 写操作，另外还有在本机回环地址上监听的 `loopback.*`（1.28）。其余方法对已配对的远程设备（手机和其他电脑）同样开放（1.10）：配对即完全信任，可以管理工作区与审批策略、编辑文件、配置服务商与模型、账号和扩展；1.9 及以前这些方法也仅限本地。
+参数中的 `sessionId` 均为 pi 会话 ID。标注 🔒 的方法仅本地桌面连接可调用（`LOCAL_ONLY_METHODS`），它们决定谁能连接这台电脑：设备修改、远程访问配置与 `peer.*` 写操作，另外还有在本机回环地址上监听的 `loopback.*`（1.28）。配对（`pairing.*`）在 1.83 及以前也仅限本地，1.84 起已配对的设备可以为这台电脑生成配对码并确认出示该配对码的设备（见「远程访问、配对与设备」）。其余方法对已配对的远程设备（手机和其他电脑）同样开放（1.10）：配对即完全信任，可以管理工作区与审批策略、编辑文件、配置服务商与模型、账号和扩展；1.9 及以前这些方法也仅限本地。
 
 ### host
 
 | 方法 | 参数 | 结果 |
 |---|---|---|
 | `host.hello` | 见上 | `{ protocolVersion, host, connectionId }` |
-| `host.info` | – | `HostInfo`（hostId、hostName、version、protocolVersion、platform、piVersion、agentDir）。`piVersion` 是 Host 已加载的 pi 版本；1.61 起 pi 是用户自己的安装，没有可用的 pi 时为 `""`（原因见 `runtime.list`） |
+| `host.info` | – | `HostInfo`（hostId、hostName、version、protocolVersion、platform、piVersion、piLoading?、agentDir）。`piVersion` 是 Host 已加载的 pi 版本；1.61 起 pi 是用户自己的安装，没有可用的 pi 时为 `""`（原因见 `runtime.list`）。`piLoading`（1.83）为 `true` 表示 Host 找到了 pi、还没加载完，此时 `piVersion` 为 `""`；加载结束（成功或失败）后 Host 广播 `runtime.changed`（`runtime: "pi"`），客户端重新读取 `host.info`，见下文「pi（1.61）」 |
 | `host.logs` | – | `{ lines: string[] }`（1.55）：本次 Host 进程的内存诊断日志，最多 2000 行 / 256000 字符，每行最多 4096 字符加省略号；过滤终端控制字符、常见凭据与 URL 查询参数。不读取任意文件、会话内容或桌面监督进程日志；已配对设备可读取，客户端定时刷新 |
 | `host.listDirectories` | `{ path?(绝对路径) }` | `HostDirectoryListing`：`{ path, parent?, home, separator, entries: { name, path, symlink? }[], truncated?, total? }`；列出 Host 上一个目录的子目录（含指向目录的符号链接），用于在其他电脑上选择工作区（1.10）。省略 `path` 时为用户主目录；`path` 不做 realpath，`parent` 在文件系统根目录时省略。按名称自然排序，最多 2000 项，超出时 `truncated: true` 并给出 `total`。相对路径或不是目录时 `BAD_REQUEST`，不存在时 `NOT_FOUND`，无权限时 `FORBIDDEN` |
+| `host.listDrives`（1.82） | – | `{ drives: string[] }`，按字母顺序返回 Windows Host 进程可见的逻辑盘根路径（如 `C:\`、`D:\`）。每次请求读取当前盘符，其他平台返回空数组。进入盘根目录使用 `host.listDirectories` |
 | `host.stats` | – | `HostStats`：`{ sampledAt, platform, uptime(秒), cpu: { usage(0–1), cores, model?, loadAverage?[1/5/15 分钟] }, memory: { total, used }, disk?: { path, total, used, available }, network?: { rxRate, txRate, rxTotal, txTotal }, hostRss }`；Host 所在电脑的资源占用（1.12），大小单位为字节，速率为字节/秒。`cpu.usage` 与网络速率按与上一次采样的差值计算（上一次采样超过 10 秒时先取 0.4 秒的基线），1 秒内的重复调用共用一次采样。内存 `used` 不含可回收的缓存（Linux 为 `MemTotal - MemAvailable`，macOS 按 `vm_stat` 计算）；`disk` 为用户主目录所在的文件系统；`network` 统计物理网卡（Linux 上没有物理网卡时统计除回环外的全部网卡，macOS 为 `en*`，Windows 为 `netstat -e` 的总计），无法读取时省略；Windows 上没有 `loadAverage`；`hostRss` 为 Pier Host 进程的常驻内存。对已配对设备开放 |
 
 ### 应用更新（1.13）
@@ -207,11 +209,11 @@ Host 用它所在电脑上的 `git` 命令行（`PATH` 中的，或环境变量 
 | `progress.list`（1.78） | `{ sessionId }` | `SessionProgressState & { entries: ProgressEntry[] }`；一个会话的全部进展，从旧到新。会话没有打开时也可以调用（从 `~/.pier/progress` 读取），这时 `writing` / `error` 省略。`ProgressEntry = { id, createdAt, title, body, steps }`：`title` 为一行标题，`body` 为 Markdown 正文，`steps` 为距上一条进展的 Agent 步数 |
 | `runtime.install`（1.32） | `{ runtime: "claude-code" \| "codex" \| "pi" \| "opencode", source?: AgentInstallSource }` | 同上；异步启动官方最新版本的安装或更新，立即返回。pi（1.61）与 OpenCode（1.65）见下文。`source`（1.50）选择下载线路，默认 `official`：Claude Code 可选 `official`（downloads.claude.ai）或 `npmmirror`（registry.npmmirror.com 上同一原生程序的 npm 平台包），Codex 可选 `official`（GitHub 直连）、`ghfast`、`gh-proxy` 或 `ghproxy`（GitHub 加速前缀），OpenCode 可选 `official`（GitHub 直连）、`ghfast`、`gh-proxy`、`ghproxy` 或 `npmmirror`；运行时不支持的线路返回 `BAD_REQUEST`。版本与 SHA-256 校验值始终取自官方服务（OpenCode 的 npmmirror 线路为 registry.npmjs.org 公布的 SHA-512），不能指定下载地址、路径或命令。同一运行时已有安装任务时返回 `CONFLICT`；若该任务仍在获取版本或下载且所选线路不同，则中止原任务并按新线路重新开始。显式路径覆盖存在时也返回 `CONFLICT`。`AgentInstallationStatus.source`（1.50）为当前或上一次任务的线路 |
 
-`AgentInstallationStatus = { runtime, state: "idle" | "checking" | "downloading" | "verifying" | "installing" | "ready" | "error", source?, version?, downloadedBytes?, totalBytes?, detail?, error? }`。客户端通过 `runtime.installStatus` 轮询进度，连接断开不影响任务；Host 退出会取消安装并清理暂存文件。仅支持 x64 / arm64 的 Windows、macOS、Linux。Claude Code 使用官方原生二进制和平台清单，Codex 使用官方完整原生发行包（含辅助程序），两者都校验 SHA-256 并运行 `--version` 验证后才更新用户级公共命令（`~/.local/bin`），并配置用户 `PATH`；外部终端重新打开后与 Pier 共用安装。Codex 从完整发行包运行：Unix 的 `~/.local/bin/codex` 是指向版本目录中 `bin/codex` 的符号链接；Windows 的命令目录为 `%USERPROFILE%\.local\share\codex\current\bin`，`current` 是指向所选版本目录的联接（junction），Host 把这个目录加入用户 `PATH`，并移除早期版本复制到 `%USERPROFILE%\.local\bin` 的 Codex 程序；Host 启动时若发现这类副本，且 `versions` 中有同版本的完整发行包，就改用它（不下载，成功后广播 `runtime.changed`）。程序按版本保存在 `~/.local/share/claude/versions` / `~/.local/share/codex/versions`。失败时恢复旧命令，配置、凭据与会话目录保留；Windows 程序被占用时提示关闭相关会话后重试。旧版 Pier 独立安装在下次更新时迁移，已经是最新版也会迁移；公共安装已经是最新版时检查 `PATH` 后返回 `ready`。成功安装广播 `{ type: "runtime.changed", runtime }`，客户端应刷新 Agent 列表；该事件不含凭据。已打开的 Codex 会话保留原来的 app-server 进程，全部关闭后才切换到新版。这两个方法向已配对设备开放，远程 `runtime.install` 记录运行时名称到审计日志。
+`AgentInstallationStatus = { runtime, state: "idle" | "checking" | "downloading" | "verifying" | "installing" | "ready" | "error", source?, version?, downloadedBytes?, totalBytes?, detail?, error? }`。客户端通过 `runtime.installStatus` 轮询进度，连接断开不影响任务；Host 退出会取消安装并清理暂存文件。仅支持 x64 / arm64 的 Windows、macOS、Linux。Claude Code 使用官方原生二进制和平台清单，Codex 使用官方完整原生发行包（含辅助程序），两者都校验 SHA-256 并运行 `--version` 验证后才更新用户级公共命令，并配置用户 `PATH`；外部终端重新打开后与 Pier 共用安装。Claude Code 的命令为 `~/.local/bin/claude`，程序按版本保存在 `~/.local/share/claude/versions`。Codex 使用 Codex 官方安装脚本的独立安装布局：发行包解压到 `<CODEX_HOME 或 ~/.codex>/packages/standalone/releases/<版本>-<平台>`（Unix 上另建 `codex → bin/codex` 链接并设置可执行位，与 `install.sh` 相同），`current` 指向所选版本（Windows 为联接），写入 `auto-update-version`；公共命令在 Unix 为指向 `current/bin/codex` 的 `~/.local/bin/codex`（macOS 另有 `codex-code-mode-host`），在 Windows 为指向 `current\bin` 的联接 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`，Host 把它加入用户 `PATH`。这些改动在官方安装程序的 `install.lock` 下进行（Windows 独占打开，macOS `lockf`，其他 Unix `flock`，都没有时用 `install.lock.d` 目录），最多等待 10 分钟；暂存目录名为 `releases/.pier-staging-*`，不会被官方安装程序清理。Codex 据此把它识别为 standalone 安装，`codex update` 调用官方安装程序更新同一份；已有同名的完整发行包时沿用，不重新下载。Host 启动时迁移 Pier v0.3.29 及更早版本装在 `~/.local/share/codex/versions` 的 Codex（Unix 由 `~/.local/bin/codex` 选中，Windows 由 `~/.local/share/codex/current` 联接选中，或更早复制到 `%USERPROFILE%\.local\bin` 的副本对应的同版本发行包）：复制到 `releases` 并选中，官方位置已有同版本或更新的 Codex 时只改公共命令，Windows 从用户 `PATH` 去掉 `~/.local/share/codex/current/bin`，删除复制的副本；不下载，旧目录保留，成功后广播 `runtime.changed`。后台自动更新只处理 standalone 安装与 Pier 旧位置的安装，其他方式（npm、Homebrew 等）安装的 Codex 保持 `idle` 并在日志记录一次。失败时恢复旧命令，配置、凭据与会话目录保留；Windows 程序被占用时提示关闭相关会话后重试。旧版 Pier 独立安装在下次更新时迁移，已经是最新版也会迁移；公共安装已经是最新版时检查 `PATH` 后返回 `ready`。成功安装广播 `{ type: "runtime.changed", runtime }`，客户端应刷新 Agent 列表；该事件不含凭据。已打开的 Codex 会话保留原来的 app-server 进程，全部关闭后才切换到新版。这两个方法向已配对设备开放，远程 `runtime.install` 记录运行时名称到审计日志。
 
-**pi（1.61）**：pi 不再编译进 Host，也不再固定版本。和 Claude Code / Codex 一样，pi 是用户自己的安装，版本由用户管理；Host 在运行时从这份安装加载 pi 的 SDK（`@earendil-works/pi-coding-agent` 包及其依赖），会话、扩展、技能、`settings.json` 与凭据都和终端里的 `pi` 共用。Host 依次从 `PIER_PI_PATH`（`pi` 命令或 pi 的包目录）、`PATH` 与常见安装目录中的 `pi` 命令，以及 pi 官方安装程序的默认位置（`~/.pi/agent/install`，或 `PI_CODING_AGENT_DIR` 下的 `install`）查找；npm、bun、pnpm 的全局安装、pi 官方安装程序（`https://pi.dev/install.sh` / `install.ps1`）的托管安装和 Nix 包装脚本都能识别，pi 官方的单文件二进制不能被加载。Host 需要 pi 1.5.2 或更新的版本，更旧的 pi、找不到 pi 或加载失败时 `runtime.list` 中 pi 的 `available` 为 `false`，`reason` 说明原因和安装方法；此时 pi 会话、`provider.*`、`model.setDefault` 与 `extension.*`（`extension.search` 除外）返回 `CONFLICT`，pi 的会话不出现在 `session.list` 中，`settings.*` 仍可编辑 pi 的设置文件。Host 运行期间新安装的 pi 在下次使用时（例如客户端刷新 Agent 列表）自动加载并广播 `runtime.changed` 与 `provider.changed`；已加载的 pi 在磁盘上被更新后，Host 继续使用已加载的版本，重启后才使用新版（ES 模块无法卸载）。`runtime.install` 对 pi 的含义：已安装时运行 `pi update --self`，由 pi 按自己的安装方式更新；未安装时从 pi.dev 下载 pi 官方安装程序并在没有终端的环境中运行（采用默认选项，在 `~/.local/bin` 建立 `pi` 命令并配置用户 `PATH`），安装需要 Node.js 22.19 或更新版本及 npm。`source` 可选 `official` 或 `npmmirror`（让 npm 从 registry.npmmirror.com 下载 pi 的包，安装程序和版本信息仍来自 pi.dev）；客户端不能指定命令、地址或路径。安装中 `detail` 为安装程序最近输出的一行，失败时 `error` 带上最后几行输出。1.66 起，每次安装或更新前 Host 先重新读取用户的 `PATH` 并补上新增的目录（Windows 读取注册表中的系统与用户环境变量，与新开的终端相同；macOS / Linux 上不在终端中启动的 Host（桌面端、systemd 服务）重新询问登录 shell），运行期间新装的 Node.js 无需重启 Host 即可找到。运行安装程序前，Host 按 pi 安装程序的规则检查 `PATH` 中的 Node.js（22.19 或更新）与 npm：安装程序没有终端时无法代为安装 Node.js，所以缺少时 Host 不运行它，任务以 `error` 结束，`error` 说明缺少什么及安装方法，`AgentInstallationStatus.nodeRequirement` 给出同样信息：`problem` 为 `missing`（找不到 `node`）、`outdated`（版本过旧或无法运行）或 `npm-missing`，`node` / `nodeVersion` 为找到的 `node` 及其版本，`minimum` 为最低版本，`command` 为适合这台电脑的安装命令（Windows 为 `winget install OpenJS.NodeJS.LTS`，装有 Homebrew 的 macOS 为 `brew install node`，Linux 不提供）。下一次 `runtime.install` 重新检查。设置了 `PIER_PI_PATH` 时返回 `CONFLICT`。后台自动更新（1.73，默认开启，`runtime.setAutoUpdate`）：Host 启动一分钟后及之后每六小时向 `https://pi.dev/api/latest-version`（`pi update` 使用的同一地址）查询最新版本，比磁盘上已安装的 pi 更新的正式版时以上次手动安装的线路运行 `pi update --self`，重启 Host 后生效；找不到可用的 pi 或设置了 `PIER_PI_PATH` 时不检查，也不会自动安装 pi。
+**pi（1.61）**：pi 不再编译进 Host，也不再固定版本。和 Claude Code / Codex 一样，pi 是用户自己的安装，版本由用户管理；Host 在运行时从这份安装加载 pi 的 SDK（`@earendil-works/pi-coding-agent` 包及其依赖），会话、扩展、技能、`settings.json` 与凭据都和终端里的 `pi` 共用。Host 依次从 `PIER_PI_PATH`（`pi` 命令或 pi 的包目录）、`PATH` 与常见安装目录中的 `pi` 命令，以及 pi 官方安装程序的默认位置（`~/.pi/agent/install`，或 `PI_CODING_AGENT_DIR` 下的 `install`）查找；npm、bun、pnpm 的全局安装、pi 官方安装程序（`https://pi.dev/install.sh` / `install.ps1`）的托管安装和 Nix 包装脚本都能识别，pi 官方的单文件二进制不能被加载。Host 需要 pi 1.5.2 或更新的版本，更旧的 pi、找不到 pi 或加载失败时 `runtime.list` 中 pi 的 `available` 为 `false`，`reason` 说明原因和安装方法；此时 pi 会话、`provider.*`、`model.setDefault` 与 `extension.*`（`extension.search` 除外）返回 `CONFLICT`，pi 的会话不出现在 `session.list` 中，`settings.*` 仍可编辑 pi 的设置文件。1.83 起 Host 先开始监听，再加载 pi：pi 的 SDK 由上千个文件组成，导入期间会阻塞 Host 的事件循环，在 Windows 上杀毒软件还没扫描过这些文件时可能要好几秒。第一个需要 pi 的请求（pi 会话、`session.list`、`runtime.list`、`provider.*`、`model.list` 等）到来时，Host 先等 50 ms，答复同时到达的其他请求，再开始加载；没有这样的请求时，监听后 5 秒自动加载。加载期间 `HostInfo.piLoading` 为 `true`，需要 pi 的请求等待加载完成，不需要 pi 的请求在加载开始前正常答复；加载结束后广播 `runtime.changed`（成功时还有 `provider.changed`）。Host 运行期间新安装的 pi 在下次使用时（例如客户端刷新 Agent 列表）自动加载并广播 `runtime.changed` 与 `provider.changed`；已加载的 pi 在磁盘上被更新后，Host 继续使用已加载的版本，重启后才使用新版（ES 模块无法卸载）。`runtime.install` 对 pi 的含义：已安装时运行 `pi update --self`，由 pi 按自己的安装方式更新；未安装时从 pi.dev 下载 pi 官方安装程序并在没有终端的环境中运行（采用默认选项，在 `~/.local/bin` 建立 `pi` 命令并配置用户 `PATH`），安装需要 Node.js 22.19 或更新版本及 npm。`source` 可选 `official` 或 `npmmirror`（让 npm 从 registry.npmmirror.com 下载 pi 的包，安装程序和版本信息仍来自 pi.dev）；客户端不能指定命令、地址或路径。安装中 `detail` 为安装程序最近输出的一行，失败时 `error` 带上最后几行输出。1.66 起，每次安装或更新前 Host 先重新读取用户的 `PATH` 并补上新增的目录（Windows 读取注册表中的系统与用户环境变量，与新开的终端相同；macOS / Linux 上不在终端中启动的 Host（桌面端、systemd 服务）重新询问登录 shell），运行期间新装的 Node.js 无需重启 Host 即可找到。运行安装程序前，Host 按 pi 安装程序的规则检查 `PATH` 中的 Node.js（22.19 或更新）与 npm：安装程序没有终端时无法代为安装 Node.js，所以缺少时 Host 不运行它，任务以 `error` 结束，`error` 说明缺少什么及安装方法，`AgentInstallationStatus.nodeRequirement` 给出同样信息：`problem` 为 `missing`（找不到 `node`）、`outdated`（版本过旧或无法运行）或 `npm-missing`，`node` / `nodeVersion` 为找到的 `node` 及其版本，`minimum` 为最低版本，`command` 为适合这台电脑的安装命令（Windows 为 `winget install OpenJS.NodeJS.LTS`，装有 Homebrew 的 macOS 为 `brew install node`，Linux 不提供）。下一次 `runtime.install` 重新检查。设置了 `PIER_PI_PATH` 时返回 `CONFLICT`。后台自动更新（1.73，默认开启，`runtime.setAutoUpdate`）：Host 启动一分钟后及之后每六小时向 `https://pi.dev/api/latest-version`（`pi update` 使用的同一地址）查询最新版本，比磁盘上已安装的 pi 更新的正式版时以上次手动安装的线路运行 `pi update --self`，重启 Host 后生效；找不到可用的 pi 或设置了 `PIER_PI_PATH` 时不检查，也不会自动安装 pi。
 
-`capabilities: AgentRuntimeCapabilities = { steer, followUp, compact, fork, rewind?, rename, setModel, thinking, fastMode?, contextLimit?, reload, images, piExtensions, progress? }`：客户端据此隐藏会失败的操作。不支持的方法返回 `UNSUPPORTED`（例如 Claude Code / Codex 会话的 `session.reload`）。`rewind`（1.72）表示支持 `session.rewind`，pi、Claude Code 与 Codex 提供，省略时视为不支持。`fastMode`（1.43）只由 Codex 提供，省略时视为不支持。`contextLimit`（1.64）为 `{ min, enforcement }`，表示支持 `contextLimit.set`，省略时视为不支持，见下文「上下文上限」。`piExtensions` 为 `false` 的运行时不加载 pi 的扩展、技能、提示词模板与 `settings.json`，扩展或设置变更后 Host 也不会重新加载这些会话。`progress`（1.78）表示会话会写进展（见 §4.2 `session.progress`），pi、Claude Code、Codex 与 OpenCode 提供，省略时视为不支持。
+`capabilities: AgentRuntimeCapabilities = { steer, followUp, compact, fork, rewind?, handoff?, nativeHandoff?, rename, setModel, thinking, fastMode?, contextLimit?, sessionContextWindow?, reload, images, piExtensions, progress? }`：客户端据此隐藏会失败的操作。不支持的方法返回 `UNSUPPORTED`（例如 Claude Code / Codex 会话的 `session.reload`）。`rewind`（1.72）表示支持 `session.rewind`，pi、Claude Code 与 Codex 提供，省略时视为不支持。`handoff`（1.81）表示可以用 `session.handoff` 让另一个 Agent 接续这个会话，1.81 起所有运行时都提供，旧版 Host 省略，客户端据此隐藏入口。`nativeHandoff`（1.87）表示 `session.handoff` 能把对话以这个运行时自己的会话格式交给它的新会话（见「交给其他 Agent 继续」），pi、Claude Code、Codex 与 OpenCode 提供，省略时视为不支持（Hermes 暂不支持）。`fastMode`（1.43）只由 Codex 提供，省略时视为不支持。`contextLimit`（1.64）为 `{ min, enforcement }`，表示支持 `contextLimit.set`，省略时视为不支持，见下文「上下文上限」。`piExtensions` 为 `false` 的运行时不加载 pi 的扩展、技能、提示词模板与 `settings.json`，扩展或设置变更后 Host 也不会重新加载这些会话。`progress`（1.78）表示会话会写进展（见 §4.2 `session.progress`），pi、Claude Code、Codex 与 OpenCode 提供，省略时视为不支持。
 
 各运行时的差异：
 
@@ -228,6 +230,52 @@ Host 用它所在电脑上的 `git` 命令行（`PATH` 中的，或环境变量 
 - **回退**（`session.rewind`，1.72）：pi 像 `/tree` 一样在会话树中把当前位置移到这条消息的上一条，下一条消息在同一个会话文件中开出新分支，旧分支留在文件里。Claude Code 停止 CLI 进程，下次发送时以 `resumeSessionAt` 从保留的最后一条记录续写同一个会话文件，移除的记录仍在文件中；Claude Code 不能从会话开头恢复，所以回到第一条消息时，Host 把会话文件移到 Pier 回收站（`~/.pier/trash/sessions`，可手动移回），会话以同一个 ID 重新开始，会话名称在下一轮结束后重新写入。Codex 调用 `thread/revert`，把线程保存的历史换成这条消息所在回合之前的回合（同一回合中 steer 发送的消息一并移除）；它需要分页历史的线程（Codex 0.172 起新建的线程都是），旧线程或旧版 Codex 返回 `CONFLICT`。
 - **进程**：Claude Code 会话在首次发送消息时启动 CLI，空闲 10 分钟后停止（之后自动恢复会话）；所有 Codex 会话共用一个 `codex app-server` 进程，没有打开的 Codex 会话 5 分钟后停止。
 
+### 交给其他 Agent 继续（1.81）
+
+`session.handoff` 让另一个 Agent 接着做一个会话的工作：Host 在同一个工作区新建目标运行时的会话，名称默认为「接续：<源会话名称>」，并把源会话的交接记录挂在新会话上，放在它的第一条消息前面一起发送。交接记录不经过模型，由 Host 从各运行时都已转换好的统一会话记录（pi 消息格式）整理而成，所以源 Agent 额度用尽或不可用时也能使用：
+
+- **来源**：Agent、会话名称与 ID、对话轮数；
+- **工作区现状**：目录、Git 分支与上游的领先 / 落后、进行中的 Git 操作、未提交的更改（最多 40 个）和最近 5 个提交；
+- **这个会话改动过的文件**：成功的 `write` / `edit` 调用涉及的路径（最多 60 个，工作区内的写成相对路径）；
+- **会话记录**：按轮次（一条用户消息为一轮）列出用户的原话、Agent 的回复（不含 thinking）和操作：运行的命令、修改与写入的文件、查看与搜索（连续的合并为一行）、派出的子 Agent 及其报告、其他工具；失败的命令附上输出末尾，没有结果的调用标为「未完成」；压缩摘要和分支摘要原样保留；
+- **会话结束时的状态**：会话报告的错误、最后一轮的错误或中断、没有完成的操作。
+
+记录最长约 32,000 个字符：超出时先把较早的轮次改为摘要（用户原话、最后一条回复和操作计数），再从最早的开始省略；第一轮（最初的需求）和最后一轮始终保留，最近三轮最后才缩短。记录写成 Markdown，用 `<pier-handoff from="<运行时>" session="<源会话 ID>" title="<源会话名称>">` 与 `</pier-handoff>` 包住（属性按 XML 转义，正文中的同名标签被转义），后面空一行再接用户写的内容。记录随消息保存在 Agent 自己的会话文件中，重启 Host、在 Agent 的 CLI 中继续（例如 `claude --resume`）时上下文都还在。被接续的会话自己带有交接记录时（多次接力），新记录在那一轮中以引用块收录它的会话记录部分（不含已过时的工作区现状）。`@pier/protocol` 的 `formatHandoffPrompt` / `parseHandoffPrompt` / `handoffDisplayText` 实现这个格式。
+
+Host 在新会话收到第一条不以 `/` 开头的 `session.prompt` 时把记录放到文本前面，发送成功后清除；斜杠命令照常发送，记录留给下一条消息。等待发送期间，会话摘要带 `pendingHandoff: HandoffSource`。记录只保存在 Host 内存中：发送前关闭会话或 Host 重启会丢失记录（会话本身仍在，可以重新交接）；pi 的 `/new` 等替换会话的操作也会丢弃它。`session.forkPoints` 的 `text` 不含交接记录；`session.rewind` 回到带记录的消息之前、`session.fork` 在它之前分叉时，Host 重新挂上这份记录，下一条消息再带上它（编辑接续会话的第一条消息时上下文不会丢失）。会话列表与摘要中的 `firstMessage` 同样去掉记录，只保留用户写的内容（记录在截断处被截断时为空字符串）。
+
+`HandoffSource = { sessionId, runtime, title?, mode? }`；`HandoffInfo = { source: HandoffSource, mode?, turns, shortenedTurns, omittedTurns, characters, nativeTurns?, fallbackReason? }`：`turns` 是源会话的用户消息数，`shortenedTurns` / `omittedTurns` 是只保留摘要和被省略的轮数，`characters` 是记录的长度。1.87 起 `mode` 为 `native` 或 `record`（旧版 Host 省略，即 `record`）；`native` 时 `nativeTurns` 是新会话以消息保存的轮数，`shortenedTurns` 是放不下、写进第一条转换消息前面记录的较早轮数，`omittedTurns` 是那份记录省略的轮数，`characters` 是转换后对话的长度；没能转换而改用交接记录时，`fallbackReason` 说明原因。
+
+#### 原生格式（1.87）
+
+`mode` 为 `native`（目标运行时有 `nativeHandoff` 时的默认值）时，Host 不把记录塞进第一条消息，而是把源会话的对话转换成目标 Agent 自己的会话格式，存成它的一个新会话：之后在 Pier 里看到的、Agent 每次请求带上的，以及在 Agent 自己的 CLI 中继续时看到的，都是这段对话本身。转换同样不经过模型：
+
+- **轮次与回复**：每条用户消息（连同图片）为一轮，Agent 的每次回复保留文本和工具调用（thinking 不能交给其他模型，一律去掉），工具结果原样跟在调用后面（没有返回结果的调用补上「没有完成」的错误结果）；pi 的终端命令（`!cmd`）、扩展消息和会话开头的压缩摘要放进下一条用户消息前面。模型请求出错或被中断的轮次在回复末尾注明；以工具调用结束、没有最终回复的轮次补上一句说明，保证每个 Agent 的格式里下一条消息都开始新的一轮。
+- **工具**：各运行时都有的工具换成目标 Agent 自己的：运行命令、读取、写入、修改（按 `oldText` / `newText` 替换；Codex、Hermes 的修改只有 diff 时，从 diff 还原出替换内容）、搜索内容、按名称找文件、列目录。pi 用 `bash` / `read` / `write` / `edit` / `grep` / `find` / `ls`；Claude Code 用 `Bash` / `Read` / `Write` / `Edit` / `Grep` / `Glob`（列目录用 `Bash`）；Codex 用 `exec_command`（读取、搜索、列目录写成 `cat` / `sed` / `rg` / `ls` 命令）和 `apply_patch`；OpenCode 用 `bash` / `read` / `write` / `edit` / `grep` / `glob` / `list`。Codex 报告的 `/bin/bash -lc '<命令>'` 去掉外层再转换。目标 Agent 没有的工具（MCP 工具、子 Agent、待办、网页搜索等）写成回复里的文字：工具名、参数、输出和 diff；同一个运行时之间交接时，它自己的这些工具保留原样。工具调用 ID 改成各 API 都接受的形式。
+- **长度**：转换后的对话最多占目标 Agent 默认模型上下文窗口的一半（不超过 160k token，模型没有报告窗口时按 200k 计算）。超出时先截短较早轮次的工具输出（保留开头和结尾），仍然超出就把最早的若干轮移出对话，写成一份只含会话记录和改动文件的交接记录，放在第一条保留的用户消息前面（`<pier-handoff>` 块，客户端折叠显示）；最后一轮始终保留为消息。
+- **存储**：pi 用 pi SDK 的 `SessionManager` 逐条追加消息，生成新的会话文件；Claude Code 在 `~/.claude/projects/<目录>/<新 ID>.jsonl`（或 `CLAUDE_CONFIG_DIR`）写入会话文件，每条记录以 `parentUuid` 串成一条链，回复是带 `text` / `tool_use` 块的 assistant 记录，工具输出是 `tool_result` 块的 user 记录；Codex 在 `~/.codex/sessions/YYYY/MM/DD/`（或 `CODEX_HOME`）写入分页格式的 rollout（`history_mode: "paginated"`，`response_item` 是模型看到的历史，`item_completed` 事件是线程显示的提示、回复、命令和文件修改），再用 `thread/resume` 打开它，Codex 随之把它加入线程索引；OpenCode 先用 `POST /session` 建会话，再把转换结果写成 `opencode export` 的文件格式，交给它自己的 `opencode import`（在工作区目录中运行）存入。写入后 Host 按目标 Agent 自己读回的对话核对轮数，不一致即视为失败。
+- **失败**：转换、写入或读回失败时，Host 删除写入的内容（Codex 线程归档），改用交接记录新建会话，在 `HandoffInfo.fallbackReason` 中给出原因；目标运行时不可用仍返回 `CONFLICT`。Hermes 的 ACP 只能打开它自己创建的会话，暂时只能用交接记录接续。
+
+新会话的 `pendingHandoff` 带 `mode: "native"`，等待发送的是一份简短的接续说明（`<pier-handoff … mode="native">` 块）：上面的对话来自哪个 Agent 的哪个会话、它是怎样转换的（回复和工具调用是对方做的，输出可能被截断，较早的轮次在记录中），以及交接时的工作区现状。说明的发送、清除和 `session.rewind` / `session.fork` 时重新挂上的规则与交接记录相同。原会话保持不变。
+
+客户端：桌面端和手机端的会话输入框中有 Agent 标签（显示会话的 Agent，旧版 Host 上不可切换），在其中选择另一个 Agent 即切换：有对话的会话用 `session.handoff` 交给它，切到新会话，输入框中的草稿随之带过去（没有草稿时预填「继续完成上一个会话中未完成的工作。」），新会话的模型与思考等级在发送前仍可修改；还没有内容的会话，以及原生交接（1.87）得到、还没有发送新消息的会话直接被替换（`session.create` 新建所选 Agent 的会话，或对它等待发送的交接记录的来源重新 `session.handoff`，选回来源的 Agent 时回到来源会话），被替换的会话用 `session.delete` 删除。会话菜单、出错提示条和 `/handoff` 打开这个 Agent 菜单。`pier-cli` 使用 `/handoff [agent] [消息]`。三端都把带记录的消息显示为可展开的「接续 … 的会话」卡片和用户写的内容；带接续说明（`mode="native"`）的显示为「接着 … 的会话（上面是转换过来的对话）」。
+
+### pi 模型上下文窗口（1.79）
+
+当 `SessionContextInfo.canSetModelWindow` 为 `true` 时，`model.setContextWindow` 接受 `{ provider, modelId, contextWindow }`，返回 `{ model: ModelInfo }`。`contextWindow` 为 1 到 100,000,000 的整数。Host 将窗口保存到 pi 的 `models.json`，对应服务商表单的「上下文」字段。目录模型使用 pi 的 `modelOverrides`。保存后 Host 刷新模型目录，发送 `provider.changed`，并向受影响的已打开会话发送 `session.model`。已配对设备可调用，远程修改记入审计日志。
+
+从 1.79 起，pi 使用服务商模型窗口计算上下文用量和压缩阈值，忽略旧版 pi 会话上限和默认上限。虚拟模型使用实际路由模型的窗口。
+
+### 会话模型窗口（1.80）
+
+`session.setContextWindow { sessionId, contextWindow: number | null, asDefault?: boolean }` 返回 `{ contextInfo, defaultWindow?: number }`，并发送 `session.model`。正整数以 token 为单位，最大为 `MAX_CONTEXT_LIMIT`。传 `null` 恢复模型设置。`capabilities.sessionContextWindow` 为 `true` 时接受自定义数值，数组列出运行时允许的档位。请求值在 `contextInfo.requestedContextWindow`，最近可用窗口在 `contextInfo.contextWindow`，新会话默认值在 `runtime.list` 的 `contextWindowDefault`。Host 持久化会话选择，在重新打开和分叉时沿用。
+
+- Codex 在加载线程时接收 `model_context_window`。Host 确认旧线程已卸载，在原线程 ID 上恢复，排队消息等待配置加载。可用窗口以原生 token 用量通知为准。
+- Claude Code 的标准模式使用 `CLAUDE_CODE_DISABLE_1M_CONTEXT`，长上下文使用 SDK 的 `context-1m-2025-08-07`。进行中的回合及后台任务结束后恢复原会话。
+- OpenCode 在当前会话下一轮的私有服务进程中通过 `OPENCODE_CONFIG_CONTENT` 设置原生 `provider.*.models.*.limit.context`，启动后读取模型列表确认生效。其他会话使用各自的窗口。
+
+首次设置原生窗口也会清除同一会话旧的 `contextLimit`，勾选默认时也清除该运行时的旧默认上限。旧客户端仍可使用以下方法。
+
 ### 上下文上限（1.64）
 
 会话可以设一个比模型窗口小的上下文上限：Agent 在上下文超过上限前自动压缩对话。上限不会缩小模型窗口，也不改动 Agent 自己的配置文件与会话文件。
@@ -236,13 +284,12 @@ Host 用它所在电脑上的 `git` 命令行（`PATH` 中的，或环境变量 
 |---|---|---|
 | `contextLimit.set` | `{ sessionId, limit: number \| null, asDefault? }` | `{ contextInfo: SessionContextInfo, defaultLimit? }`；`limit` 为正整数（最大 100,000,000），`null` 表示跟随模型窗口。小于运行时的 `capabilities.contextLimit.min` 时返回 `BAD_REQUEST`，运行时不支持时返回 `UNSUPPORTED`。`asDefault: true` 同时把它设为该运行时新会话的默认上限（`null` 清除默认值），`defaultLimit` 是设置后的默认值。成功后向订阅者发送 `session.model`（带新的 `contextInfo`）。已配对设备可调用，远程操作记入审计日志 |
 
-`ContextLimitSupport = { min, enforcement }`：`min` 是运行时接受的最小上限；`enforcement` 为 `request` 时运行时在每次模型请求前检查（一轮中途也会压缩），为 `turn` 时只在一轮结束后检查，一轮之内仍可能暂时超过上限。上限保存在 Host 的 `~/.pier/context-limits.json`（0600）：按运行时和会话 ID 记录，重新打开会话时恢复；`session.fork` 得到的会话沿用源会话的上限，`session.create` 使用运行时的默认上限；`session.delete` 删除会话时一并清除；pi 扩展命令替换会话（`session.replaced`）时新会话沿用上限。
+`ContextLimitSupport = { min, enforcement }`：`min` 是运行时接受的最小上限；`enforcement` 为 `request` 时运行时在每次模型请求前检查（一轮中途也会压缩），为 `turn` 时只在一轮结束后检查，一轮之内仍可能暂时超过上限。上限保存在 Host 的 `~/.pier/context-limits.json`（0600）：按运行时和会话 ID 记录，重新打开会话时恢复；`session.fork` 得到的会话沿用源会话的上限，`session.create` 使用运行时的默认上限；`session.delete` 删除会话时一并清除。
 
 各运行时的做法：
 
-- **pi**（`min` 64,000，`request`）：Host 让 pi 看到的当前模型以上限为上下文窗口（不超过模型自己的窗口），pi 的阈值压缩（上下文超过「上限 − `reserveTokens`」）、请求前压缩、溢出检测与回复长度都按它计算；`contextInfo.contextWindow` 和 `model.contextWindow` 仍是模型自己的窗口，`compactionThreshold` 按上限计算。修改在下一次模型请求生效。pi 的虚拟模型不受影响（pi 按每次请求路由到的模型检查）。
 - **Claude Code**（`min` 100,000，`request`）：以设置 `autoCompactWindow` 启动 CLI（不超过模型窗口，由 Claude Code 决定压缩时机）。CLI 只在启动时读取它，因此修改时 Host 在会话空闲后停止 CLI，下一条消息以新上限恢复会话；运行中修改在这一轮结束后生效。
-- **Codex**（`min` 64,000，`request`）：`thread/start`、`thread/resume`、`thread/fork` 带上 `config: { model_auto_compact_token_limit }`，Codex 在上下文达到上限时压缩；`contextInfo.autoCompaction` 为 `configured`，`compactionThreshold` 为上限。Codex 只在加载线程时读取它，因此修改时 Host 先 `thread/unsubscribe` 卸载线程（等待 `notLoaded`，最多 5 秒），再带新配置 `thread/resume`；运行中修改在这一轮结束后进行，排队的 followUp、新的 `session.prompt` 与 `session.compact` 等待它完成。重新加载失败时以原配置恢复线程并返回 `CONFLICT`。
+- **Codex**（`min` 64,000，`request`）：`thread/start`、`thread/resume`、`thread/fork` 带上 `config: { model_auto_compact_token_limit }`，Codex 在上下文达到上限时压缩；`contextInfo.autoCompaction` 为 `configured`，`compactionThreshold` 为上限。Codex 只在加载线程时读取它，因此修改时 Host 先 `thread/unsubscribe` 卸载线程（检查 `thread/loaded/list`，最多 5 秒），再带新配置 `thread/resume`；运行中修改在这一轮结束后进行，排队的 followUp、新的 `session.prompt` 与 `session.compact` 等待它完成。重新加载失败时以原配置恢复线程并返回 `CONFLICT`。
 - **OpenCode**（`min` 64,000，`turn`）：OpenCode 没有按会话的设置。Host 记录最后一次回复的上下文大小（`tokens.total`，没有时为输入、输出与缓存读写之和，与 OpenCode 自己判断溢出的算法一致），一轮正常结束后超过上限时用这次回复的模型调用 `session.summarize`（`auto: false`），期间发送 `compaction_start` / `compaction_end`（`reason: "threshold"`），状态为 `compacting`，`session.abort` 可以中止。
 - **Hermes Agent**（`min` 64,000，`turn`）：Hermes 的压缩阈值是全局配置。Host 用 Hermes 每轮之后发送的 `usage_update.used`（Hermes 估算的请求大小）判断，一轮正常结束后达到上限时以 `session/prompt` 发送 `/compress`（不显示在对话中），Hermes 回复「Context compressed: …」即为成功，否则以它的回复作为 `compaction_end.errorMessage`。压缩一旦开始，Hermes 无法中止。
 
@@ -296,13 +343,16 @@ SubagentInfo = {
 | `session.delete` | `{ workspaceId, sessionId, force? }` | `{ deleted }`；关闭会话（`session.closed { reason: "deleted" }`）并把会话文件移到 `~/.pier/trash/sessions/<时间戳>-<文件名>`（可手动移回恢复）。活跃会话属于其他工作区 → `NOT_FOUND`；工作区中没有该会话 → `{ deleted: false }`；运行中且未 `force`，或会话正被其他 Pier Host 打开 → `CONFLICT`。从未写入磁盘的新会话只会被关闭；分叉出的子会话不受影响（1.6） |
 | `session.archive` | `{ workspaceId, sessionId, archived }` | `{ session }`；归档（`archived: true`）或取消归档会话（1.14）。归档只是 Host 记录在 `~/.pier/archived-sessions.json` 中的标记，不修改会话文件，也不关闭会话，归档后的会话照常可以打开和继续对话；分叉出的新会话不继承归档状态，`session.delete` 会同时清除标记。会话既不在活跃池中也不在该工作区的会话列表中 → `NOT_FOUND`（属于其他工作区的活跃会话同样）。成功后广播 `session.listChanged` |
 | `session.cleanup` | `{ workspaceId, action: "archive"\|"delete", modifiedBefore?, scope?: "all"\|"archived"\|"unarchived", dryRun?, operationId? }` | `{ sessionIds, skipped: { sessionId, reason: "running"\|"locked"\|"error", message? }[] }`；批量归档或删除工作区中的会话（1.14）。选中 `modifiedAt` 早于 `modifiedBefore`（带时区的 ISO 8601 时间，省略时不限时间）且符合 `scope`（默认 `all`）的会话；`archive` 时已归档的会话不计入。`delete` 与 `session.delete` 相同（移到 `~/.pier/trash/sessions`），但运行中或有待回答请求的会话一律跳过（`running`），被其他 Pier Host 打开的会话跳过（`locked`）；`archive` 不跳过运行中的会话。`sessionIds` 为已处理的会话，`dryRun: true` 时只返回将要处理和将被跳过的会话而不做修改（`locked` 只有实际执行时才能发现）。有会话被处理时广播 `session.listChanged`。带 `operationId`（1.52，由客户端生成）且不是 `dryRun` 时，Host 把进度以 `session.cleanupProgress` 事件发给调用的连接：开始时 `done: 0`，之后每处理完一个会话一次；删除大量会话可能较慢，客户端请放宽超时 |
-| `session.forkPoints` | `{ sessionId }` | `{ points: { entryId, text }[] }`（可 fork 的用户消息，按顺序）；1.72 起 pi 会话只列出当前分支的消息，与会话记录一致，`text` 不含 pi 为图片附加的说明 |
+| `session.forkPoints` | `{ sessionId }` | `{ points: { entryId, text }[] }`（可 fork 的用户消息，按顺序）；1.72 起 pi 会话只列出当前分支的消息，与会话记录一致，`text` 不含 pi 为图片附加的说明；1.81 起 `text` 也不含交接记录 |
 | `session.fork` | `{ sessionId, entryId, position?: "before"\|"at" }` | `{ session, selectedText? }`；生成**新**会话，原会话不变 |
 | `session.rewind`（1.72） | `{ sessionId, entryId }` | `{ session }`；在**原会话**中回到 `entryId`（`session.forkPoints` 中的用户消息）之前：这条消息及之后的对话从会话中移除，下一条消息接着它的上一条继续，会话 ID 不变，各运行时的做法见上文「回退」。Agent 已修改的文件不会还原。运行中或有待回答的请求 → `CONFLICT`；`entryId` 不在 `forkPoints` 中 → `BAD_REQUEST`；运行时不支持（`capabilities.rewind` 不为 `true`）→ `UNSUPPORTED`。成功后 Host 重新开始这个会话的事件日志（新的 `epoch`），向所有订阅者发送 `session.snapshot`，并广播 `session.listChanged`。客户端编辑已发送的消息时先调用它，再用 `session.prompt` 发送修改后的消息 |
+| `session.handoff`（1.81） | `{ workspaceId, sessionId, runtime?, name?, mode? }` | `{ session, handoff: HandoffInfo }`；让 `runtime`（默认 `pi`）的 Agent 在新会话中接续 `sessionId`，见上文「交给其他 Agent 继续」。`mode`（1.87）为 `native`（目标运行时有 `nativeHandoff` 时的默认值，转换失败时改用交接记录）或 `record`，旧版 Host 忽略它。源会话未打开时先打开它；源会话运行中或有待回答的请求 → `CONFLICT`；工作区中没有该会话或会话属于其他工作区 → `NOT_FOUND`；目标运行时未知 → `NOT_FOUND`、不可用 → `CONFLICT`。`runtime` 可以与源会话相同。新会话的 `pendingHandoff` 指向源会话，原会话不变。成功后广播 `session.listChanged` |
 | `session.rename` | `{ sessionId, name }` | `{ session }` |
-| `session.subscribe` | `{ sessionId, workspaceId?, sinceSeq?, epoch?, known?: { count, fingerprint } }`（`known` 1.27，`workspaceId` 1.63） | `{ mode: "replay"\|"snapshot", currentSeq, epoch }`，见 §5。带 `workspaceId` 时（1.63），会话不在活跃池中就先像 `session.open` 一样打开它，客户端因此不必先调用 `session.open`（少一次往返）；不带时对未打开的会话返回 `NOT_FOUND`。旧版 Host 忽略 `workspaceId` |
+| `session.subscribe` | `{ sessionId, workspaceId?, sinceSeq?, epoch?, known?: { count, fingerprint }, tail?, preview? }`（`known` 1.27，`workspaceId` 1.63，`tail` 1.85，`preview` 1.88） | `{ mode: "replay"\|"snapshot", currentSeq, epoch }`，见 §5。带 `workspaceId` 时（1.63），会话不在活跃池中就先像 `session.open` 一样打开它，客户端因此不必先调用 `session.open`（少一次往返）；不带时对未打开的会话返回 `NOT_FOUND`。旧版 Host 忽略 `workspaceId`。`tail`（1–10000，1.85）是快照至少要带的最近消息数，更早的消息留给 `session.messages`，见 §5「长转录」；旧版 Host 忽略它，照常发完整转录 |
 | `session.unsubscribe` | `{ sessionId }` | `{ unsubscribed }` |
-| `session.snapshot` | `{ sessionId }` | `SessionSnapshot`（一次性读取，不影响订阅） |
+| `session.snapshot` | `{ sessionId, tail? }` | `SessionSnapshot`（一次性读取，不影响订阅）；`tail` 同 `session.subscribe`（1.85） |
+| `session.messages`（1.85） | `{ sessionId, before, limit?, fingerprint? }` | `TranscriptPage = { messages, start, omittedUsage? }`：转录中第 `start` 到 `before`（不含）条消息，供快照省略了开头的客户端向上翻看。约 `limit` 条（默认 100，最多 1000）：起点向前移到不会把工具结果和它的调用分开的位置，剩下不到 `limit` 的四分之一时一并返回（`start: 0`）。`omittedUsage` 是 `start` 之前消息的用量（`TranscriptUsage`），`start` 为 0 时省略。`fingerprint` 是客户端所持第 `before` 条消息的指纹（`messageFingerprint`）；转录此后已变化（压缩、回退）、指纹不符或 `before` 超出转录时 → `CONFLICT`，客户端应重新获取快照。消息形式与快照相同（不含提供商签名，`imageRefs` 时图片为引用） |
+| `session.image`（1.85） | `{ sessionId, ref }` | `SessionImage = { mimeType, data }`：会话转录中以引用发送的图片（`ImageRef`，见 §5「图片引用」）的 Base64 数据。Host 会再到会话的转录中查找它，所以引用在 Host 重启、会话重新打开后仍然有效；会话中已没有这张图片时 → `NOT_FOUND` |
 | `session.commands` | `{ sessionId }` | `{ commands: { name, description?, argumentHint?, source: "extension"\|"prompt"\|"skill" }[] }`；会话的 Agent 运行时在 `session.prompt` 中处理的斜杠命令：扩展命令、提示词模板和 `skill:<名称>`（pi 设置 `enableSkillCommands: false` 时不列出 skill，但手动输入仍然有效）。`name` 不含开头的 `/`（1.5） |
 | `session.reload` | `{ sessionId }` | `{ reloaded: true }`；重新加载 settings、扩展、skills、提示词模板、主题与上下文文件，相当于 pi 的 `/reload`。Agent 运行中或有待回答的对话框时 → `CONFLICT`（1.5） |
 
@@ -313,7 +363,7 @@ SubagentInfo = {
 | `session.prompt` | `{ sessionId, text, images?, streamingBehavior? }` | `{ accepted: true }`，在 pi 接受 prompt 后立即返回，输出通过事件流给出。会话运行中且未指定 `streamingBehavior` → `CONFLICT` |
 | `session.steer` | `{ sessionId, text, images? }` | `{ queue }` |
 | `session.followUp` | `{ sessionId, text, images? }` | `{ queue }` |
-| `session.abort` | `{ sessionId }` | `{ aborted: true }`，在会话回到空闲后返回 |
+| `session.abort` | `{ sessionId }` | `{ aborted: true }`，在会话回到空闲后返回；20 秒内没有停下时返回 `TIMEOUT`（停止仍在进行，停下后照常发送事件） |
 | `session.compact` | `{ sessionId, instructions? }` | `{ summary, tokensBefore }`，压缩完成后返回（可能较慢，客户端应放宽超时） |
 
 `images`：`{ type: "image", data: <base64>, mimeType: "image/…" }[]`，最多 16 张；单帧上限 64 MiB。
@@ -324,7 +374,7 @@ SubagentInfo = {
 
 `session.steer` / `session.followUp` 会展开 skill 与模板，但不执行扩展命令；运行中发送命令请用带 `streamingBehavior` 的 `session.prompt`。
 
-pi 终端界面自带的命令（`/model`、`/compact`、`/new`、`/fork`、`/name`、`/reload` 等）不经过 `session.prompt`：Pier 客户端在本地识别它们，改为调用对应的协议方法（`model.set`、`session.compact`、`session.create`、`session.fork`、`session.rename`、`session.reload`），无法识别的命令提示“未知命令”而不发送。共用的解析与执行逻辑在 `@pier/chat-state` 的 `slash.ts`。
+pi 终端界面自带的命令（`/model`、`/compact`、`/new`、`/fork`、`/name`、`/reload` 等）不经过 `session.prompt`：Pier 客户端在本地识别它们，改为调用对应的协议方法（`model.set`、`session.compact`、`session.create`、`session.fork`、`session.rename`、`session.reload`），无法识别的命令提示“未知命令”而不发送。Pier 自己的 `/handoff`（1.81，会话能力 `handoff`）打开选择接手 Agent 的界面，最终调用 `session.handoff`。共用的解析与执行逻辑在 `@pier/chat-state` 的 `slash.ts`。
 
 ### 模型
 
@@ -420,7 +470,7 @@ pi 终端界面自带的命令（`/model`、`/compact`、`/new`、`/fork`、`/na
 
 两条线路是同一个站点、同一套账号，因此 `account.setLine` 只改变 Host 访问站点的地址：已保存的登录随之改用新线路（刷新 Cookie 与访问令牌照常可用），站点信息缓存失效；等待两步验证码的密码登录被丢弃。切换前发起、之后才完成的浏览器登录也保存到当前线路。所选线路与登录一起保存在 `account.json` 的 `line` 字段（默认线路不写），退出登录后保留；旧版本 Host 读到其他线路的登录时当作未登录。使用 `accountSite` 的 Host 只有一条线路 `custom`。
 
-桌面端在个人中心顶部显示线路选择（Host 返回多条线路时），切换后把那台电脑上 Base URL 由云链API线路派生的服务商（`yunlian`、`yunlian-<分组>` 以及指向任一线路的自定义服务商）一并改为新线路的地址（密钥不变，手动改过 Base URL 的不动）；之后把分组配置到 pi、Claude Code 或 Codex 也使用当前线路。「Agent 配置 → pi → 模型与服务商」中的「云链API」浏览器授权使用本机个人中心的线路。
+桌面端在个人中心顶部显示线路选择（Host 返回多条线路时），切换后把那台电脑上 Base URL 由云链API线路派生的服务商（`yunlian`、`yunlian-<分组>` 以及指向任一线路的自定义服务商）一并改为新线路的地址（密钥不变，手动改过 Base URL 的不动）；之后把分组配置到 pi、Claude Code、Codex 或 OpenCode 也使用当前线路。「Agent 配置 → pi → 模型与服务商」中的「云链API」浏览器授权使用本机个人中心的线路。
 
 #### 浏览器登录（1.16）
 
@@ -510,7 +560,7 @@ macOS / Linux 上不在终端中启动的 Host（标准输入不是终端：由�
 
 ### 其他电脑（1.9）
 
-每台电脑的 Host 都可以作为“设备”与其他电脑配对（使用它自己的静态密钥，见 [`docs/security.md`](security.md) §4.4）。桌面界面通过本地 Gateway 的 `ws://127.0.0.1:<port>/peer/<peerId>` 连接已配对的电脑：第一帧必须是带本地 token 的 `host.hello`（与普通本地连接一样校验 Origin 与 token），Host 校验后**去掉 token**，经 Noise IK 加密通道把 hello 与之后的帧原样转发给那台电脑，并把它的帧原样转回。对那台电脑来说这是一条普通的远程连接：`host.hello` 结果带 `device`，不能调用 🔒 方法，也收不到仅限本地的事件。连不上时以 4502 关闭，那台电脑吊销了本机时以 4403 关闭（reason `UNKNOWN_DEVICE`）。
+每台电脑的 Host 都可以作为“设备”与其他电脑配对（使用它自己的静态密钥，见 [`docs/security.md`](security.md) §4.4）。桌面界面通过本地 Gateway 的 `ws://127.0.0.1:<port>/peer/<peerId>` 连接已配对的电脑：第一帧必须是带本地 token 的 `host.hello`（与普通本地连接一样校验 Origin 与 token），Host 校验后**去掉 token**，经 Noise IK 加密通道把 hello 与之后的帧原样转发给那台电脑，并把它的帧原样转回。对那台电脑来说这是一条普通的远程连接：`host.hello` 结果带 `device`，不能调用 🔒 方法，也收不到仅限本地的事件（1.84 起，这条连接自己生成的配对码的 `pairing.*` 事件除外）。连不上时以 4502 关闭，那台电脑吊销了本机时以 4403 关闭（reason `UNKNOWN_DEVICE`）。
 
 | 方法 | 参数 | 结果 |
 |---|---|---|
@@ -527,11 +577,11 @@ Host 保存已配对的电脑于 `~/.pier/peers.json`（0600），每次经代�
 
 | 方法 | 参数 | 结果 |
 |---|---|---|
-| `remote.status` | – | `RemoteAccessStatus`：`{ enabled, port, running, addresses, hostFingerprint, mdns, pairingActive, error?, relay?, p2p? }`；`relay`（1.26）为 `{ enabled, url?, hasToken, state: "off" \| "connecting" \| "online" \| "error", error?, mode?: "private" \| "open" }`（从不返回令牌本身），`p2p`（1.26）表示经中继的连接是否尝试切换到点对点路径 |
+| `remote.status` | – | `RemoteAccessStatus`：`{ enabled, port, running, addresses, hostFingerprint, mdns, pairingActive, pairingExpiresAt?, pairingInitiator?, error?, relay?, p2p? }`；`pairingExpiresAt`（1.84）为有效配对码的过期时间，与 `pairing.start` 返回的 `expiresAt` 相同，显示配对码的客户端据此判断它是否已被新的配对码替换；`pairingInitiator`（1.84）为生成它的已配对设备 `{ deviceId, name }`，由这台电脑自己生成时省略；`relay`（1.26）为 `{ enabled, url?, hasToken, state: "off" \| "connecting" \| "online" \| "error", error?, mode?: "private" \| "open" }`（从不返回令牌本身），`p2p`（1.26）表示经中继的连接是否尝试切换到点对点路径 |
 | `remote.configure` 🔒 | `{ enabled?, port?(1024–65535), relay?: { enabled?, url?, token?: string \| null }, p2p? }` | `RemoteAccessStatus`；写入 `config.json` 并立即启动 / 停止 / 换端口（换端口或关闭会断开局域网连接）。`relay`（1.26）：`url` 为 `wss://` / `ws://` / `https://` 地址或裸域名（规范化为 `ws(s)://`），`token` 为私有模式中继的访问令牌（`null` 删除），开启时没有地址为 `BAD_REQUEST`；修改或关闭中继会断开经中继与 P2P 的连接（4410）。局域网访问与中继相互独立 |
-| `pairing.start` 🔒 | – | `{ uri, expiresAt, addresses, relays? }`；`uri` 即二维码内容。局域网访问未运行且中继不在线时 `CONFLICT`；只有中继在线时 `addresses` 为空。再次调用会让旧配对码失效 |
-| `pairing.cancel` 🔒 | – | `{ cancelled }` |
-| `pairing.respond` 🔒 | `{ requestId, accept }` | `{ accepted }`；请求已超时或设备已断开时为 `false` |
+| `pairing.start` | – | `{ uri, expiresAt, addresses, relays? }`；`uri` 即二维码内容。局域网访问未运行且中继不在线时 `CONFLICT`；只有中继在线时 `addresses` 为空。再次调用（不论哪条连接）会让旧配对码失效。1.84 起已配对的设备也可调用：配对码属于调用的连接，出示它的设备的 `pairing.request` / `pairing.resolved` 除发给本地连接外，也发给这条连接；这条连接断开时配对码作废（已在等待确认的请求不受影响，仍可在本机确认，直到超时）。远程调用写入审计日志 |
+| `pairing.cancel` | – | `{ cancelled }`；本地连接作废任何配对码；已配对的设备（1.84）只能作废自己这条连接生成的配对码，其他情况为 `false` |
+| `pairing.respond` | `{ requestId, accept }` | `{ accepted }`；请求已超时或设备已断开时为 `false`。本地连接可回复任何请求；已配对的设备（1.84）只能回复出示了自己这条连接生成的配对码的请求，其他请求为 `false`。先到的回复生效 |
 | `device.list` | – | `{ devices: DeviceInfo[] }`：`{ id, name, platform?, model?, appVersion?, fingerprint, pairedAt, lastSeenAt?, connected, route? }`；`route`（1.26）为在线设备的连接方式：`lan`（直连监听端口）、`relay`（经中继）、`p2p`（经中继建立的点对点路径） |
 | `device.rename` 🔒 | `{ deviceId, name }` | `{ device }` |
 | `device.revoke` 🔒 | `{ deviceId }` | `{ revoked }`；该设备的连接立即以 4403 断开 |
@@ -606,8 +656,9 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
 | 事件 | 字段 | 说明 |
 |---|---|---|
 | `session.snapshot` | `snapshot` | 仅在订阅 / 恢复时单独发给该连接，**不带 seq**，不写入日志 |
+| `session.preview`（1.88） | `messages` | 打开会话时可选的只读文字预览，仅发给请求预览的连接，不带 `seq`，不写入日志 |
 | `session.status` | `state: idle\|streaming\|compacting\|retrying` | 状态变化时发送 |
-| `session.model` | `model?, contextInfo?, thinkingLevel` | `model.set` 之后；运行时报告新的上下文窗口或上下文大小时也会发送（Codex 每次模型请求之后） |
+| `session.model` | `model?, contextInfo?, thinkingLevel` | 切换模型、Codex 在后台取得模型信息、运行时报告新的上下文窗口或上下文大小时发送 |
 | `session.fast` | `enabled: boolean, speed?: CodexSpeed` | 1.77 起区分三个档位，Fast 与 Ultrafast 的 `enabled` 均为 true。Codex Fast 状态变化时发送（1.43），包括原生 `thread/settings/updated` 通知 |
 | `session.suggestion` | `text?: string` | 预测的下一条用户消息（1.76，`suggestions.set` 开启时）：一轮回复正常结束后发送，没有 `text` 表示清除（新一轮开始、会话回退或关闭了设置）。客户端在输入框为空时显示，由用户决定是否采用；Host 不会自动发送。Claude Code 由 CLI 自己预测（Agent SDK 的 `promptSuggestions`，第一轮、plan 模式和额度将满时不预测）；Codex 在当前线程的临时分叉上预测（`thread/fork` 的 `experimentalPredictionMode`，需要 Codex 0.165 或更新版本，只读沙箱、不审批，以便复用缓存）；pi 用会话的模型和完整上下文追加一条预测请求（不执行工具）；OpenCode 在工作区以外新建一个临时会话，用 `small_model`（未配置时用会话的模型）根据最近几轮对话预测，关闭全部工具，结束后删除；Hermes 不预测 |
 | `session.progress` | `progress: SessionProgressState, entry?: ProgressEntry` | 会话的进展有变化（1.78，`progress.set` 开启时）：开始写一条（`writing: true`）、写好了一条（带 `entry`，`count` 加一）或没写成（`error`）。`SessionProgressState = { count, writing?, error? }`，`count` 为已有的进展条数，`error` 为上一次没写成的原因，下一次开始写时清除；完整列表用 `progress.list` 读取。Agent 每次模型回复算一步（assistant 消息的 `message_end`），每走 `everySteps` 步写一条；一次运行结束（`agent_settled`）时，若距上一条已有至少 3 步（`everySteps` 更小时按它），也补写一条；没写成时再走 `everySteps` 步才重试。进展由 Host 在会话之外请求模型写成，不加入会话、不执行工具：请求只含 Pier 从会话记录中摘取的上一条进展之后的内容（用户消息、Agent 回复、工具调用及截短的结果，约 1.6 万字符内，保留最新的部分）、上一条进展和对话最初的请求。Claude Code 由一个单独的 `claude` 进程用 `haiku`（配置了 `ANTHROPIC_DEFAULT_HAIKU_MODEL` 时为它指定的模型）回答，不保存记录（`persistSession: false`）、不读取用户的设置文件（不加载 hooks、CLAUDE.md、插件与 MCP，只沿用 `~/.claude/settings.json` 的 `env` 与 `apiKeyHelper`）、不带工具；它失败而会话的模型能用时，这个会话之后改用会话的模型。Codex 在工作区以外开一个临时线程（`thread/start` 的 `ephemeral: true`，不保存、不出现在会话列表里），用会话的模型和较低的思考程度，只读、不审批，进展说明作为 `developerInstructions`，一遇到工具调用就停止，结束后取消订阅。pi 用会话的模型发一次请求（不带会话上下文与工具）。OpenCode 在工作区以外的临时会话里关闭全部工具，用 `small_model`（未配置时用会话的模型），结束后删除。Hermes 不写进展 |
@@ -649,13 +700,13 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
 |---|---|---|
 | `session.cleanupProgress` | `operationId, workspaceId, action: archive\|delete, done, total` | 已处理 `done` 个、共 `total` 个会话（含失败而跳过的）；`done === total` 时即将返回结果 |
 
-仅发给本地（桌面）连接（`LOCAL_ONLY_EVENTS`）：
+仅发给本地（桌面）连接（`LOCAL_ONLY_EVENTS`；1.84 起 `pairing.*` 也发给生成该配对码的远程连接）：
 
 | 事件 | 字段 | 说明 |
 |---|---|---|
 | `remote.changed` | `status: RemoteAccessStatus` | 远程访问启停、端口变化、配对码生效 / 失效、中继状态变化 |
 | `device.changed` | – | 设备登记、吊销、改名，或连接状态 / 连接方式变化；重新调用 `device.list` |
-| `pairing.request` | `request: { id, device, fingerprint, address?, createdAt, expiresAt }` | 设备出示了正确的配对码，等待用户用 `pairing.respond` 确认 |
+| `pairing.request` | `request: { id, device, fingerprint, address?, createdAt, expiresAt, initiator? }` | 设备出示了正确的配对码，等待用户用 `pairing.respond` 确认；`initiator`（1.84）为生成该配对码的已配对设备 `{ deviceId, name }`，由这台电脑自己生成时省略 |
 | `pairing.resolved` | `requestId, resolution: accepted\|rejected\|expired\|cancelled, deviceId?` | 配对请求结束（`cancelled`：设备在等待中断开） |
 | `peer.changed` | – | 已配对的其他电脑增删、改名，或经本机的连接建立 / 断开（1.9）；重新调用 `peer.list` |
 | `peer.sshProgress` | `operationId, step: connect\|detect\|download\|upload\|install\|start\|pair, message, transferred?, total?` | `peer.sshAdd` 的进度（1.49），只发给调用它的连接；`transferred` / `total` 为下载、上传的字节数 |
@@ -679,9 +730,12 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
 
 - 每个活跃会话有一个 EventLog：单调递增的 `seq`（从 1 开始）与环形缓冲（默认 5000 条），以及随机的 `epoch`。Host 重启、会话被重新加载或被替换都会产生新的 epoch。
 - `session.subscribe` 的语义：
+  - 订阅带有 `workspaceId`、`preview: true` 且没有 `known` 和 `epoch` 时（1.88），Host 打开已保存的 Codex 会话期间可以在订阅响应**之前**发送一次 `session.preview`。其中的 `messages` 采用快照的消息格式，只含最近至多 3 轮的提问与回复文字，可能截短。客户端只在尚无快照时显示，不据此启用发送或编辑，也不把它计入 `known`、分页、缓存或断线恢复。收到快照或订阅失败时丢弃预览。旧 Host 忽略该参数，预览缺失不影响订阅。
   - 带 `sinceSeq` 且 `epoch` 与当前一致、缺口仍在缓冲内 → `mode: "replay"`，随后按序补发 `seq > sinceSeq` 的事件；
   - 否则 → `mode: "snapshot"`，随后发送一个 `session.snapshot`，再接实时事件。
   - **已有的转录前缀**（1.27）：客户端可在 `known` 中说明它已有转录的前 `count` 条消息，以及最后一条的指纹 `fingerprint`（`@pier/protocol` 的 `messageFingerprint`：消息按键排序的规范 JSON 的 64 位哈希，16 位十六进制）。需要发快照且 Host 转录的第 `count` 条消息指纹一致时，快照的 `messages` 只含其后的消息，并带 `messagesFrom: count`；客户端保留自己的前 `count` 条再接上。不一致（压缩、换分支或缓存过旧）时照常发完整快照。旧版 Host 忽略 `known`。手机端把看过的会话缓存在本地，下次打开时用 `sinceSeq/epoch` 只补发错过的事件；会话已被 Host 重新加载（新的 epoch）时，用 `known` 只下载新增的消息。
+- **长转录**（1.85）：订阅（或 `session.snapshot`）带 `tail` 且转录比 `tail` 长出四分之一以上时，快照只带最近约 `tail` 条消息，并带 `omittedMessages`（省略的条数，`messages` 从这一下标开始）和 `omittedUsage`（被省略消息的用量）；起点同样向前移到不会把工具结果和它的调用分开的位置。客户端不持有被省略的消息，往上翻看时用 `session.messages` 按页读取，并用 `omittedUsage` 显示整个会话的用量。`known` 照常按整段转录计数：持有第 `s` 条起的消息的客户端，`count` 为 `s` 加上它持有的条数。`known` 匹配时，若之后的消息不比 `tail` 多出太多，Host 照常只发新增的消息（`messagesFrom`），客户端保留自己持有的那一段；否则发上面这样的末尾快照，客户端丢弃缓存。旧版 Host 忽略 `tail`。桌面端用 `tail: 120`，手机端目前不带 `tail`。
+- **图片引用**（1.85）：`host.hello` 带 `imageRefs: true` 的连接收到的转录消息中，Base64 不少于 8 KiB 的图片换成 `ImageRef = { type: "image", mimeType, data: "", ref, size, width?, height? }`：`ref` 由图片类型和数据决定，同一张图片的引用总是相同；`size` 是图片文件的字节数，`width` / `height` 是 Host 能从 PNG、GIF、JPEG、WebP 文件头读出的像素尺寸，客户端可据此预留位置。快照、`session.messages`、`session.subagentTranscript` 以及 `message_start` / `message_end`、`turn_end`、`agent_end`、`tool_execution_update` / `tool_execution_end` 事件都使用这种形式，指纹（`known`）也按它计算。客户端在图片接近可见区域时用 `session.image` 取得数据。更小的图片和不带 `imageRefs` 的连接（包括旧版客户端）照常内联。
 - **顺序保证**：订阅响应先于补发事件或快照到达；补发 / 快照之后才是订阅期间产生的实时事件。快照的 `seq` 表示它已包含到该 seq 为止的全部事件，之后的事件从 `seq + 1` 开始。
 - 客户端应记录每个会话最后应用的 `seq` 与 `epoch`，并**丢弃 `seq <= lastSeq` 的事件**。`@pier/client` 自动完成这些：断线后指数退避重连，重新 `host.hello`，再用 `sinceSeq/epoch` 重新订阅；若会话已不在活跃池中，1.63 起的 Host 在订阅时直接重新打开（订阅带 `workspaceId`），旧版 Host 返回 `NOT_FOUND` 时客户端先 `session.open` 再从快照开始。
 - **增量合并**：`host.hello` 指定 `coalesceMs > 0` 时，同一会话、同一内容块、相同类型（`text_delta` / `thinking_delta` / `toolcall_delta`）的连续增量在窗口内合并为一帧，合并帧携带最后一条的 `seq`。其他任何帧到来前都会先刷出待合并的帧，顺序不变。建议手机端使用约 50ms。
@@ -693,8 +747,10 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
 {
   session: SessionSummary;     // 含 state
   seq: number; epoch: string;
-  messages: AgentMessage[];    // 完整转录（含 system 消息，客户端可自行过滤）；带 messagesFrom 时只含从该下标起的消息
+  messages: AgentMessage[];    // 完整转录（含 system 消息，客户端可自行过滤）；带 messagesFrom / omittedMessages 时只含从该下标起的消息
   messagesFrom?: number;       // 订阅时 known 前缀一致（1.27）：客户端保留自己的前 messagesFrom 条
+  omittedMessages?: number;    // 订阅带 tail 且转录更长（1.85）：省略了前 omittedMessages 条，客户端也不持有它们
+  omittedUsage?: TranscriptUsage; // 被省略消息的用量（1.85）：{ input, output, cacheRead, cacheWrite, cost, lastContext, compactedAt? }
   streamingMessage?: AgentMessage; // 正在流式输出的部分消息
   pendingToolCalls: string[];
   pendingUi: UiRequest[];      // 仍待回答的对话框 / 审批
@@ -711,11 +767,11 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
 }
 ```
 
-`SessionSummary.runtime`（1.22）是会话的 Agent 运行时；旧版 Host 不返回该字段，视为 `pi`。
+`SessionSummary.runtime`（1.22）是会话的 Agent 运行时；旧版 Host 不返回该字段，视为 `pi`。`SessionSummary.pendingHandoff`（1.81）是 `session.handoff` 新建的会话在第一条消息发出之前等待发送的交接记录的来源，发送后省略；原生交接（1.87）带 `mode: "native"`，这时会话已有转换过来的对话，等待发送的是接续说明。
 
 `ModelInfo = { provider, providerName?, id, name, description?, reasoning, input: string[], contextWindow?, thinkingLevels?, supportsUltrafast? }`。Codex 的模型目录列出 `ultrafast` 时返回 `supportsUltrafast: true`（1.77）。`providerName`（1.60）是服务商的显示名称，只在与 `provider` 不同时返回（例如 pi 自定义服务商 `yunlian-claude-11r9sb4` 的名称「云链API · claude企业级」），客户端分组和显示服务商时优先用它，旧版 Host 不返回时回退到 `provider`。`description`（1.71）是运行时自己对模型的说明，只有运行时提供时才返回：Claude Code 为它 `/model` 选择器中的说明（例如 `default` 的「Use the default model (currently Opus 5.5) · $4/$20 per Mtok」），Codex 为其模型目录中的说明（自定义服务商列出的模型没有）；客户端在模型列表中显示它，没有时显示 `id`。`thinkingLevels`（1.19）是模型支持的思考等级，从低到高（`off`、`minimal`、`low`、`medium`、`high`，模型支持时还有 `xhigh`、`max`、`ultra`），不支持推理的模型为 `["off"]`；`thinking.set` 会把不支持的等级钳制到其中之一。`ultra` 自协议 1.34 起支持，只在运行时明确报告模型支持它时显示，并作为原生等级传给运行时。
 
-`SessionContextInfo = { contextWindow?, contextTokens?, autoCompaction, compactionThreshold?, reserveTokens?, keepRecentTokens?, contextLimit? }`（1.45）。`contextLimit`（1.64）是会话的上下文上限（见 §3「上下文上限」），客户端用它与 `contextWindow` 中较小的一个计算上下文占比；没有上限时省略。`contextTokens`（1.58）是最近一次模型请求后的上下文 token 数，由不在每条回复上报告用量的运行时提供：Codex 在一轮中的每次请求（包括工具调用之间）之后更新，重新打开或分叉会话时也会从 Codex 回放的用量中恢复；客户端优先用它，没有时再用最近一次压缩（`compactionSummary`，按时间戳）之后最近一条带用量的回复：压缩前的回复量的是被替换掉的对话。`autoCompaction` 为 `configured` 时，`compactionThreshold` 是自动压缩触发的上下文 token 数，`reserveTokens` 是为回复预留的 token 数，`keepRecentTokens` 是压缩后原样保留的最近内容；`disabled` 表示自动压缩关闭；`runtime` 表示由 Claude Code / Codex 等运行时决定。字段是可选的，旧版 Host 不返回时客户端应隐藏或显示未知状态。
+`SessionContextInfo = { canSetModelWindow?, requestedContextWindow?, contextWindow?, contextTokens?, autoCompaction, compactionThreshold?, reserveTokens?, keepRecentTokens?, contextLimit? }`（1.45）。`contextLimit`（1.64）是会话的上下文上限（见 §3「上下文上限」），客户端用它与 `contextWindow` 中较小的一个计算上下文占比；没有上限时省略。`contextTokens`（1.58）是最近一次模型请求后的上下文 token 数，由不在每条回复上报告用量的运行时提供：Codex 在一轮中的每次请求（包括工具调用之间）之后更新，重新打开或分叉会话时也会从 Codex 回放的用量中恢复；客户端优先用它，没有时再用最近一次压缩（`compactionSummary`，按时间戳）之后最近一条带用量的回复：压缩前的回复量的是被替换掉的对话。`autoCompaction` 为 `configured` 时，`compactionThreshold` 是自动压缩触发的上下文 token 数，`reserveTokens` 是为回复预留的 token 数，`keepRecentTokens` 是压缩后原样保留的最近内容；`disabled` 表示自动压缩关闭；`runtime` 表示由 Claude Code / Codex 等运行时决定。字段是可选的，旧版 Host 不返回时客户端应隐藏或显示未知状态。
 
 ## 6. UI 请求与审批
 
@@ -757,7 +813,7 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
 
 ## 统一 Skills 与 MCP 管理（1.38）
 
-以下方法向已认证的本地及配对客户端开放。`runtime` 为 `pi`、`claude-code` 或 `codex`；`workspaceId?` 为目标 Host 的已注册工作区，省略时只查看全局。`scope` 为 `user` / `project`，Claude MCP 另支持 `local`（存放在用户状态中的项目私有定义）。项目 / 本地操作必须提供工作区。
+以下方法向已认证的本地及配对客户端开放。`runtime` 支持 `pi`、`claude-code`、`codex` 和 `opencode`（1.86）。`workspaceId?` 为目标 Host 的已注册工作区，省略时只查看全局。`scope` 为 `user` / `project`，Claude MCP 另支持 `local`（存放在用户状态中的项目私有定义）。项目 / 本地操作必须提供工作区。
 
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
@@ -775,6 +831,8 @@ Claude Code 与 Codex 会话（1.22）发出同样形态的事件与 `AgentMessa
 | `plugins.list`（1.74） | `{ runtime, workspaceId? }` | `{ items: PluginInfo[], errors: string[] }`；Claude Code 已安装的插件，其他运行时返回空列表。`PluginInfo = { runtime, id, name, marketplace, description, version?, author?, scope, path, enabled, contents: { skills, commands, agents, mcpServers, hooks } }`。读取 Claude 配置目录（或 `CLAUDE_CODE_PLUGIN_CACHE_DIR`）下 `plugins/installed_plugins.json` 记录的安装：`user` 范围的安装总是列出，`project` / `local` 范围的安装只在其 `projectPath` 为所选工作区时列出，同一插件取最具体的安装。`name`、`description`、`version`、`author` 取自插件的 `.claude-plugin/plugin.json`；`path` 为安装目录；`contents` 统计默认目录与清单中额外路径下的技能、命令与 Agent 文件、MCP 服务器数及是否有 Hooks。`enabled` 按 Claude Code 的规则取 `enabledPlugins[id]`：用户 < 项目 < 本地设置，最后一个写了该插件的文件决定，只有 `true` 表示启用（不读取托管策略）。安装目录缺失、清单或注册表无法解析时在 `errors` 中说明，不影响其他插件 |
 | `plugins.setEnabled`（1.74） | `{ runtime: "claude-code", workspaceId?, id, enabled }` | `{ changed }`；插件必须出现在同一范围的 `plugins.list` 中，否则返回 `NOT_FOUND`。写入 `enabledPlugins[id]`：写在已经决定该插件的最具体的设置文件中，没有时写入插件安装范围的设置文件（与 `claude plugin enable / disable` 相同），保留其他设置；设置文件无法解析时返回 `CONFLICT`。插件的安装与更新仍由 Claude Code 完成 |
 | `plugins.uninstall`（1.75） | `{ runtime: "claude-code", workspaceId?, id, keepData?(false) }` | `{ uninstalled }`；插件必须出现在同一范围的 `plugins.list` 中，否则返回 `NOT_FOUND`。Host 用 Claude Code 会话所用的 `claude` 可执行文件运行 `claude plugin uninstall <id> --scope <列表中的安装范围> --json`（`keepData` 时加 `--keep-data`），由 Claude Code 移除安装记录、各级设置中的 `enabledPlugins` 并删除插件数据目录（`plugins/data/<id>`，`keepData` 时保留）。用户范围在用户主目录运行，项目 / 本地范围在所选工作区运行；Pier 的 Claude 配置目录不是 CLI 默认目录时通过 `CLAUDE_CONFIG_DIR` 传入。同一 Host 上的卸载依次执行，60 秒内未完成返回 `TIMEOUT`。CLI 返回的失败原因原样附在错误消息中：未安装在该范围为 `NOT_FOUND`，其他失败为 `CONFLICT`；未找到 Claude Code、托管设置安装的插件、旧版 CLI 不支持 `--json` 返回 `CONFLICT`；ID 只能包含字母、数字与 `._+-@` 且以字母或数字开头，否则返回 `BAD_REQUEST`。客户端建议 90 秒超时 |
+
+OpenCode 在用户配置目录或项目的 `.opencode/skills` 管理独立技能，通过 `permission.skill` 控制启用状态。MCP 定义在用户或项目配置的 `mcp.<name>`。本地定义使用 `{ type: "local", command: [程序, ...参数], environment? }`，远程定义使用 `{ type: "remote", url, headers?, oauth? }`。两种定义都支持 `enabled` 和 `timeout`。项目可使用 `{ enabled }` 覆盖同名全局服务器。
 
 变更广播 `resources.changed = { runtime, workspaceId? }`（`plugins.setEnabled` 与 `plugins.uninstall` 同样广播），并通知相关扩展 / Agent 配置页面。pi 空闲会话重新加载，忙碌会话保持原运行并在结束后 `/reload`；Claude / Codex 原生配置在会话新建 / 重新打开时读取。审计只记录 runtime、scope、资源名称（`plugins.setEnabled` 为插件 ID 与开关，`plugins.uninstall` 为插件 ID 与 `keepData`）与工作区，不记录技能正文、MCP 配置、环境变量、请求头或凭据。
 
@@ -842,6 +900,23 @@ Linux 读取 `/proc`，macOS 执行固定 `ps` 查询，Windows 使用 PowerShel
 所有 TCP 流属于创建它的连接，其他连接访问时为 `NOT_FOUND`，关闭返回 `false`。每台 Host 最多 128 流，每条连接最多 64 流；每流读缓冲达到 512 KiB 后暂停套接字读取，低于 256 KiB 后继续。写入等待 Node 流回调后确认。客户端通过流背压按需读取，保持 HTTP(S)、WebSocket 和半关闭语义。连接断开 / Host 关闭时销毁所有所属套接字；目标连接断开或设备吊销时，本地回环监听器和独立浏览器也被清理。
 
 浏览器仅由本地客户端显式启动，`controlled` 默认关闭；网络方式启动独立浏览器本身不授予协议控制权限。独立浏览器配置按主机保存在本机 `browser-profiles`，配置目录由主机 ID 的 SHA-256 派生，浏览器控制不监听 TCP 调试端口。代理保持目标 origin，由远程 Host 解析域名与连接目标；关闭 QUIC 并限制 WebRTC 的非代理 UDP，覆盖 HTTP(S) / WebSocket 流量，不承诺系统级 VPN 语义。审计只记录连接目标 / 端口、工作区和动作名，不记录网页数据、输入、脚本或截图。
+
+### 图片工作室（1.89）
+
+以下方法仅供本机桌面连接调用。图片和提示词不写入 Host 会话或事件日志。
+
+| 方法 | 参数 | 返回和行为 |
+| --- | --- | --- |
+| `imageStudio.listModels`（1.90） | `{ baseUrl, providerId?, apiKey? }` | 请求 `GET <baseUrl>/models`，返回去重后的 `{ id, hint }[]`。按接口标注图片输出（`declared`）、名称匹配（`name`）、其他（`unknown`）排序。仅省略密钥且服务 ID 和地址均匹配时使用已保存的密钥，空串表示匿名请求。仅查询，不写入配置，不生成图片，不跟随重定向。超时 15 秒，响应最多 4 MiB，最多 20,000 个不同模型 |
+| `imageStudio.providers` | – | 返回本机图片服务数组。每项含 `id`、`name`、`baseUrl`、`models`、`requestBase64` 和 `hasApiKey`，不含密钥 |
+| `imageStudio.saveProvider` | `{ id, name, baseUrl, models, requestBase64, apiKey? }` | 按 ID 保存服务，返回更新后的服务列表。省略密钥只在地址不变时保留原值，空串清除。地址禁止内嵌凭据、查询参数和片段 |
+| `imageStudio.removeProvider` | `{ id }` | 删除服务和密钥，返回剩余服务列表 |
+| `imageStudio.create` | `{ id, providerId, baseUrl, model, prompt, size, quality, source?: { data, mimeType, mask? } }` | 返回一张 `{ data, mimeType }`。校验服务地址和模型仍匹配已保存的配置。无原图用 JSON 请求 `/images/generations`，有原图用 multipart 请求 `/images/edits`，字段为 `image` 和可选 `mask` |
+| `imageStudio.cancel` | `{ id }` | 仅取消这条连接的匹配请求，返回 `{ cancelled }` |
+
+`size` 可选 `auto`、`1024x1024`、`1536x1024`、`1024x1536`、`1536x864`、`864x1536`。`quality` 可选 `auto`、`low`、`medium`、`high`。选 `auto` 时省略相应字段。`requestBase64` 为真时显式传 `response_format=b64_json`。Host 只从服务同源地址下载图片，不附带 API Key，不跟随重定向。
+
+`data` 和 `mask` 使用标准 Base64。图片限 PNG、JPEG 或 WebP，解码后文件最多 10 MiB，最多 16,777,216 像素。蒙版必须与原图同尺寸，为小于 4 MiB 的 PNG，透明处表示编辑区域。同一连接最多一个请求，整个 Host 最多四个，请求超时 5 分钟，断开连接时取消。
 
 ### 语音输入（1.46）
 

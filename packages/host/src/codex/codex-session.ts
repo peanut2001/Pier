@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	type AgentRuntimeCapabilities,
 	type CodexSpeed,
@@ -52,6 +54,7 @@ import {
 	toolResultFor,
 	userInputContent,
 } from "./convert.ts";
+import { isYunlianGroup } from "./provider-models.ts";
 
 export const CODEX_CAPABILITIES: AgentRuntimeCapabilities = {
 	steer: true,
@@ -59,6 +62,8 @@ export const CODEX_CAPABILITIES: AgentRuntimeCapabilities = {
 	compact: true,
 	fork: true,
 	rewind: true,
+	handoff: true,
+	nativeHandoff: true,
 	rename: true,
 	setModel: true,
 	thinking: true,
@@ -67,6 +72,7 @@ export const CODEX_CAPABILITIES: AgentRuntimeCapabilities = {
 	images: true,
 	piExtensions: false,
 	contextLimit: { min: MIN_CONTEXT_LIMIT, enforcement: "request" },
+	sessionContextWindow: true,
 	progress: true,
 };
 
@@ -75,12 +81,17 @@ type Json = Record<string, unknown>;
 /** How long a thread may take to unload before it is resumed with a new context limit. */
 const UNLOAD_TIMEOUT_MS = 5000;
 /**
- * How long a turn may still look running after Codex reported the thread idle (or after it was
- * interrupted) before Pier asks Codex again and ends it: `turn/completed` normally comes right away.
+ * How long a turn may still look running after Codex reported the thread idle (or after stop was
+ * pressed, or after an event of a turn Pier did not see start began a run) before Pier asks Codex
+ * again and ends it: `turn/completed` normally comes right away.
  */
 const IDLE_CONFIRM_MS = 1500;
-/** Ended turns remembered, so their late events do not start the session running again. */
-const FINISHED_TURNS_KEPT = 32;
+/**
+ * Ended turns remembered, so their late events do not start the session running again. A command
+ * the agent left running in a background terminal reports its end with the id of the turn that
+ * started it, which may be many turns later.
+ */
+const FINISHED_TURNS_KEPT = 1024;
 
 /** Oldest Codex whose `thread/fork` has prediction mode (`experimentalPredictionMode`). */
 export const MIN_PREDICTION_VERSION = "0.165.0";
@@ -92,18 +103,32 @@ const PREDICTION_ITEMS = new Set(["userMessage", "agentMessage", "reasoning", "h
 const PROGRESS_TIMEOUT_MS = 2 * 60_000;
 
 /**
- * Configuration overrides for `thread/start`, `thread/resume` and `thread/fork` that make Codex
- * compact before the context reaches `limit` (1.64). Codex reads them only when it loads the
- * thread: before a request it compacts once the context reaches the limit.
+ * Native settings for starting, resuming or forking a Pier conversation. Codex reads them on load.
  */
-export function codexLimitConfig(limit: number | undefined): { config?: Json } {
-	return limit === undefined ? {} : { config: { model_auto_compact_token_limit: limit } };
+export function codexContextConfig(
+	limit: number | undefined,
+	window: number | undefined,
+	overrides?: Json,
+): { config: Json } {
+	return {
+		config: {
+			...overrides,
+			// Codex otherwise keeps an unsubscribed thread loaded for 60 s and ignores new overrides.
+			thread_unload_delay_secs: 0,
+			...(limit !== undefined ? { model_auto_compact_token_limit: limit } : {}),
+			...(window !== undefined ? { model_context_window: window } : {}),
+		},
+	};
 }
 
 /** What a Codex session needs from its runtime. */
 export interface CodexSessionHost {
 	server(): CodexAppServer;
+	configGeneration(): number;
+	groupOverrides(provider: unknown): Promise<Json>;
 	model(id: string): ModelInfo | undefined;
+	/** Model changes require the provider's list, even while a stored session is opening. */
+	selectableModel(id: string): Promise<ModelInfo | undefined>;
 	defaultModel(): ModelInfo | undefined;
 	/** Route the app server's requests for this thread to the session; returns the unregister function. */
 	register(session: CodexSession): () => void;
@@ -118,6 +143,7 @@ export interface CodexSessionHost {
 
 export interface CodexThreadStart {
 	thread: Json;
+	generation: number;
 	/** Model and effort the app server reported for the thread. */
 	model?: string;
 	effort?: string | null;
@@ -193,18 +219,22 @@ export class CodexSession extends ManagedSession {
 	readonly runtimeId = "codex";
 	readonly capabilities = CODEX_CAPABILITIES;
 	private readonly threadId: string;
+	private readonly groupProvider: string | undefined;
+	private loadedGeneration: number;
 	private readonly transcript: LiveTranscript;
 	private path: string | undefined;
 	private name: string | undefined;
 	private readonly createdAt: string;
 	private readonly forkedFrom: string | undefined;
 	private modelId: string | undefined;
-	private thinkingLevel: ThinkingLevel;
+	private effort: ThinkingLevel | undefined;
 	private serviceTier: string | null | undefined;
 	/** Changes of thread settings (Fast mode, reloading for a context limit), one after another. */
 	private settingsChange: Promise<unknown> = Promise.resolve();
 	/** The context limit changed while the thread was busy: reload it once it is idle. */
 	private reloadForLimit = false;
+	private loadedLimit: number | undefined;
+	private loadedWindow: number | undefined;
 	private turnId: string | undefined;
 	/** Turns that ended, oldest first: Codex may still send events of a turn after `turn/completed`. */
 	private readonly finishedTurns = new Set<string>();
@@ -214,6 +244,8 @@ export class CodexSession extends ManagedSession {
 	private abortRequested = false;
 	/** Pending check whether Codex still runs the turn Pier shows running. */
 	private idleCheck: ReturnType<typeof setTimeout> | undefined;
+	/** Stops waiting for the running turn to end here (`finishTurn`). */
+	private turnEndWaiters: Array<() => void> = [];
 	/** Content index of streamed text and reasoning items. */
 	private readonly itemIndex = new Map<string, number>();
 	private readonly commandOutput = new Map<string, string>();
@@ -247,8 +279,12 @@ export class CodexSession extends ManagedSession {
 		start: CodexThreadStart,
 	) {
 		super(options);
+		this.loadedLimit = options.contextLimit;
+		this.loadedWindow = options.contextWindow;
 		const thread = start.thread;
 		this.threadId = String(thread.id);
+		this.groupProvider = isYunlianGroup(thread.modelProvider) ? thread.modelProvider : undefined;
+		this.loadedGeneration = start.generation;
 		this.path = typeof thread.path === "string" ? thread.path : undefined;
 		this.name = typeof thread.name === "string" && thread.name ? thread.name : undefined;
 		this.createdAt = new Date(
@@ -257,9 +293,7 @@ export class CodexSession extends ManagedSession {
 		this.forkedFrom = typeof thread.forkedFromId === "string" ? thread.forkedFromId : undefined;
 		this.modelId = start.model ?? (typeof thread.model === "string" ? thread.model : undefined);
 		this.serviceTier = start.serviceTier;
-		this.thinkingLevel =
-			effortToLevel(start.effort ?? thread.reasoningEffort) ??
-			(this.currentModel()?.thinkingLevels?.includes("medium") ? "medium" : "off");
+		this.effort = effortToLevel(start.effort ?? thread.reasoningEffort) ?? this.defaultEffort();
 		this.transcript = new LiveTranscript(
 			(event) => this.emit(event),
 			() => ({ provider: CODEX_PROVIDER, api: "openai-responses", ...(this.modelId ? { model: this.modelId } : {}) }),
@@ -305,8 +339,35 @@ export class CodexSession extends ManagedSession {
 		return this.modelId ? this.host.model(this.modelId) : this.host.defaultModel();
 	}
 
+	/** Resolve an unspecified effort once the local catalog describes the thread's model. */
+	private defaultEffort(): ThinkingLevel | undefined {
+		const model = this.currentModel();
+		if (!model) return undefined;
+		return model.thinkingLevels?.includes("medium") ? "medium" : "off";
+	}
+
+	private get thinkingLevel(): ThinkingLevel {
+		return this.effort ?? "off";
+	}
+
+	private displayModel(): ModelInfo | undefined {
+		return (
+			this.currentModel() ??
+			(this.modelId
+				? {
+						provider: CODEX_PROVIDER,
+						id: this.modelId,
+						name: this.modelId,
+						reasoning: true,
+						input: ["text", "image"],
+					}
+				: undefined)
+		);
+	}
+
 	private contextInfo(model = this.currentModel()): SessionContextInfo {
-		const contextWindow = model?.contextWindow ?? this.contextWindow;
+		// Codex reports the usable window after its model maximum and reserved headroom.
+		const contextWindow = this.contextWindow ?? model?.contextWindow;
 		const limit = this.contextLimit;
 		return this.withContextLimit({
 			// With a limit Codex compacts once the context reaches it (`model_auto_compact_token_limit`).
@@ -339,7 +400,13 @@ export class CodexSession extends ManagedSession {
 	/** A token usage report from the app server: clients learn the new context size at once. */
 	private applyTokenUsage(usage: Json): void {
 		if (!this.recordTokenUsage(usage)) return;
-		const model = this.currentModel();
+		this.modelsChanged();
+	}
+
+	/** Refresh just the model controls, keeping the live transcript and any user choices. */
+	modelsChanged(): void {
+		this.effort ??= this.defaultEffort();
+		const model = this.displayModel();
 		this.emit({
 			type: "session.model",
 			...(model ? { model } : {}),
@@ -435,9 +502,16 @@ export class CodexSession extends ManagedSession {
 		// Codex can still report items (a tool call that finished late) or errors of a turn after its
 		// `turn/completed`; they must not start the session running again, nothing would end it.
 		if (turnId && this.finishedTurns.has(turnId) && (method.startsWith("item/") || method === "error")) return;
+		const wasRunning = this.running;
 		this.handleNotification(method, params);
 		// Events of a turn Pier did not see start: remember it, so stop and `turn/completed` find it.
-		if (turnId && !this.turnId && this.running && !this.finishedTurns.has(turnId)) this.turnId = turnId;
+		if (turnId && !this.turnId && this.running && !this.finishedTurns.has(turnId)) {
+			this.turnId = turnId;
+			// They began the run: a late event of a turn that ended before Pier remembers (a background
+			// command that finished long after its turn) leaves Codex running nothing, and nothing would
+			// end the run. Ask Codex soon whether the thread runs at all.
+			if (!wasRunning) this.scheduleIdleCheck();
+		}
 	}
 
 	private handleNotification(method: string, params: Json): void {
@@ -539,6 +613,8 @@ export class CodexSession extends ManagedSession {
 				const error = (params.error ?? {}) as Json;
 				const message = String(error.message ?? "Codex reported an error");
 				if (params.willRetry === true) {
+					// A retry shows the session running, which only the end of a run clears.
+					if (!this.running) this.ensureRunning();
 					// The response broke off and Codex requests it again. Codex drops the items it had not
 					// finished (the retry starts over), so the reply drops what they streamed too.
 					t.discard(this.itemIndex.values());
@@ -741,6 +817,8 @@ export class CodexSession extends ManagedSession {
 				return;
 			case "contextCompaction":
 				if (!this.compacting) {
+					// Codex compacts within a turn; ending the run ends the compaction too.
+					if (!this.running) this.ensureRunning();
 					this.compacting = true;
 					this.compactionReason = "threshold";
 					this.emit({ type: "compaction_start", reason: "threshold" });
@@ -1159,6 +1237,7 @@ export class CodexSession extends ManagedSession {
 		for (const q of this.queued) q.steer = false;
 		t.endRun(failure);
 		this.setRunState("idle");
+		this.releaseTurnEndWaiters();
 		// Before the next queued turn, which waits for the thread settings to change.
 		if (this.reloadForLimit && !this.compacting) this.reloadLater();
 		const next = this.queued.shift();
@@ -1205,25 +1284,13 @@ export class CodexSession extends ManagedSession {
 
 	protected content(): SessionContent {
 		const t = this.transcript;
-		const model = this.currentModel();
+		const model = this.displayModel();
 		return {
 			messages: t.publicMessages(),
 			...(t.streaming ? { streamingMessage: structuredClone(t.streaming) } : {}),
 			pendingToolCalls: t.pendingToolCalls,
 			contextInfo: this.contextInfo(model),
-			...(model
-				? { model }
-				: this.modelId
-					? {
-							model: {
-								provider: CODEX_PROVIDER,
-								id: this.modelId,
-								name: this.modelId,
-								reasoning: true,
-								input: ["text", "image"],
-							},
-						}
-					: {}),
+			...(model ? { model } : {}),
 			thinkingLevel: this.thinkingLevel,
 			speed: this.speed,
 			...(t.errorMessage ? { errorMessage: t.errorMessage } : {}),
@@ -1251,8 +1318,7 @@ export class CodexSession extends ManagedSession {
 		const user = this.transcript.addUser(content);
 		this.starting++;
 		try {
-			// Also waits for the thread to be reloaded with a new context limit.
-			await this.settingsChange;
+			await this.ensureThreadConfig();
 			const response = await this.host.server().request<{ turn?: Json }>("turn/start", {
 				threadId: this.threadId,
 				clientUserMessageId: clientId,
@@ -1261,7 +1327,8 @@ export class CodexSession extends ManagedSession {
 				approvalPolicy: policy.approvalPolicy,
 				sandboxPolicy: policy.sandboxPolicy,
 				...(this.modelId ? { model: this.modelId } : {}),
-				effort: levelToEffort(this.thinkingLevel),
+				// Leave Codex's own default intact if its catalog is still unavailable.
+				...(this.effort ? { effort: levelToEffort(this.effort) } : {}),
 				...(this.serviceTier !== undefined ? { serviceTier: this.serviceTier } : {}),
 			});
 			const turnId = typeof response.turn?.id === "string" ? response.turn.id : undefined;
@@ -1357,7 +1424,11 @@ export class CodexSession extends ManagedSession {
 
 	async abort(): Promise<void> {
 		this.lastActivity = Date.now();
-		if (!this.running) return;
+		if (!this.running) {
+			// Shown running without a run (nothing Codex runs would end it): clear it.
+			if (this.state !== "idle" && !this.compacting) this.finishTurn();
+			return;
+		}
 		this.queued = [];
 		this.emitQueue();
 		this.bridge.cancelAll();
@@ -1371,21 +1442,58 @@ export class CodexSession extends ManagedSession {
 		this.finishTurn();
 	}
 
-	private async interrupt(turnId: string): Promise<void> {
-		try {
-			await this.host.server().request("turn/interrupt", { threadId: this.threadId, turnId });
-		} catch (error) {
-			this.host.log(`interrupting Codex failed: ${errorMessage(error)}`);
+	/**
+	 * Interrupt `turnId` and wait until it ended here or Codex answered. Codex answers once the turn
+	 * has ended (`turn/completed` comes with it) and fails for a turn it does not run.
+	 */
+	private async interrupt(turnId: string, retried = false): Promise<void> {
+		const answer = this.host
+			.server()
+			.request("turn/interrupt", { threadId: this.threadId, turnId })
+			.then(
+				() => "answered" as const,
+				(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+			);
+		// Meanwhile check whether Codex still runs anything: an older Codex does not answer for a turn
+		// that already ended, and the request would only fail after minutes.
+		this.scheduleIdleCheck();
+		const result = await Promise.race([answer, this.untilTurnEnds().then(() => "ended" as const)]);
+		if (result === "ended") return;
+		if (result instanceof Error) {
+			const message = errorMessage(result);
+			// Codex runs another turn than the one Pier shows (it did not see that one start): stop it.
+			const active = /\bbut found (\S+)/.exec(message)?.[1];
+			if (active && active !== turnId && !retried && this.turnId === turnId && this.running) {
+				this.host.log(`Codex thread ${this.threadId} runs turn ${active}, not ${turnId}; interrupting that one`);
+				this.rememberFinished(turnId);
+				this.turnId = active;
+				return this.interrupt(active, true);
+			}
+			this.host.log(`interrupting Codex failed: ${message}`);
 			if (this.turnId === turnId) this.finishTurn();
 			return;
 		}
-		// The interrupted turn ends with `turn/completed`; one that had already ended in Codex never does.
+		// The interrupted turn ends with `turn/completed` right after the answer; one that had already
+		// ended in Codex never does (the idle check ends it). Answer the stop once the run ended here.
 		if (this.turnId === turnId) this.scheduleIdleCheck();
+		await Promise.race([this.untilTurnEnds(), delay(2 * IDLE_CONFIRM_MS, undefined, { ref: false })]);
+	}
+
+	/** Resolves when no run is going on here. */
+	private untilTurnEnds(): Promise<void> {
+		if (!this.running) return Promise.resolve();
+		return new Promise((resolve) => this.turnEndWaiters.push(resolve));
+	}
+
+	private releaseTurnEndWaiters(): void {
+		const waiters = this.turnEndWaiters;
+		this.turnEndWaiters = [];
+		for (const resolve of waiters) resolve();
 	}
 
 	override async compact(_instructions?: string): Promise<{ summary: string; tokensBefore: number }> {
 		if (this.running) throw new PierProtocolError("CONFLICT", "Wait for the agent to finish before compacting");
-		await this.settingsChange;
+		await this.ensureThreadConfig();
 		const done = new Promise<void>((resolve) => this.compactWaiters.push(resolve));
 		this.compacting = true;
 		this.compactionReason = "manual";
@@ -1413,15 +1521,15 @@ export class CodexSession extends ManagedSession {
 	async setModel(provider: string, modelId: string, _persist: boolean): Promise<ModelInfo> {
 		if (provider !== CODEX_PROVIDER)
 			throw new PierProtocolError("BAD_REQUEST", "Codex sessions can only use Codex models");
-		const info = this.host.model(modelId);
-		if (!info) throw new PierProtocolError("NOT_FOUND", `Unknown model ${provider}/${modelId}`);
 		return this.changeSettings(async () => {
+			const info = await this.host.selectableModel(modelId);
+			if (!info) throw new PierProtocolError("NOT_FOUND", `Unknown model ${provider}/${modelId}`);
 			if (this.speed === "ultrafast" && !info.supportsUltrafast) await this.writeSpeed("standard");
+			const effort = this.thinkingLevel;
+			if (modelId !== this.modelId) this.contextWindow = undefined;
 			this.modelId = modelId;
 			const levels = info.thinkingLevels ?? ["off"];
-			if (!levels.includes(this.thinkingLevel)) {
-				this.thinkingLevel = levels.includes("medium") ? "medium" : (levels.at(-1) ?? "off");
-			}
+			this.effort = levels.includes(effort) ? effort : levels.includes("medium") ? "medium" : (levels.at(-1) ?? "off");
 			this.emit({
 				type: "session.model",
 				model: info,
@@ -1442,7 +1550,7 @@ export class CodexSession extends ManagedSession {
 				Math.abs(order.indexOf(l) - wanted) < Math.abs(order.indexOf(best) - wanted) ? l : best,
 			);
 		}
-		this.thinkingLevel = next;
+		this.effort = next;
 		this.emit({ type: "thinking_level_changed", level: next });
 		return next;
 	}
@@ -1500,39 +1608,33 @@ export class CodexSession extends ManagedSession {
 		});
 	}
 
-	/** Unload the thread and resume it with the current context limit (after other settings changes). */
+	/** Reload only between turns, serialized with changes to the thread's other settings. */
 	private reloadThread(): Promise<void> {
 		this.reloadForLimit = false;
-		return this.changeSettings(() => this.resumeWithLimit());
+		return this.changeSettings(() => this.resumeWithConfig());
 	}
 
-	private async resumeWithLimit(): Promise<void> {
+	private async ensureThreadConfig(): Promise<void> {
+		await this.settingsChange;
+		if (
+			this.loadedLimit !== this.contextLimit ||
+			this.loadedWindow !== this.requestedWindow ||
+			(this.groupProvider && this.loadedGeneration !== this.host.configGeneration())
+		)
+			await this.reloadThread();
+	}
+
+	private async resumeWithConfig(): Promise<void> {
 		const server = this.host.server();
 		const threadId = this.threadId;
-		let finish: () => void = () => {};
-		const unloaded = new Promise<void>((resolve) => {
-			const timer = setTimeout(() => finish(), UNLOAD_TIMEOUT_MS);
-			timer.unref?.();
-			const off = server.onNotification((method, params) => {
-				if (params.threadId !== threadId) return;
-				const status = (params.status ?? {}) as Json;
-				if (method === "thread/closed" || (method === "thread/status/changed" && status.type === "notLoaded")) {
-					finish();
-				}
-			});
-			finish = () => {
-				clearTimeout(timer);
-				off();
-				resolve();
-			};
-		});
-		try {
-			// The app server unloads a thread when its last subscriber leaves; resuming a loaded
-			// thread would keep the limit it was loaded with.
-			const left = await server.request<Json>("thread/unsubscribe", { threadId });
-			if (left?.status === "unsubscribed") await unloaded;
-		} finally {
-			finish();
+		const generation = this.host.configGeneration();
+		// Resolve credentials before unsubscribing so an unavailable group leaves the thread intact.
+		const overrides = await this.host.groupOverrides(this.groupProvider);
+		// A new Codex thread gets its rollout on its first turn. Confirm its current
+		// (empty) section to persist it before unsubscribing, keeping the same id and title.
+		// The first prompt may already be visible in Pier without a Codex turn id.
+		if (this.path && !existsSync(this.path) && !this.turnIds().length) {
+			await server.request("thread/section/move", { threadId, sectionId: null });
 		}
 		const policy = codexPolicy(this.options.workspace().policy);
 		const params = {
@@ -1542,14 +1644,43 @@ export class CodexSession extends ManagedSession {
 			sandbox: policy.sandbox,
 			excludeTurns: true,
 		};
+		const limit = this.contextLimit;
+		const window = this.requestedWindow;
 		try {
-			await server.request("thread/resume", { ...params, ...codexLimitConfig(this.contextLimit) });
+			const left = await server.request<Json>("thread/unsubscribe", { threadId });
+			if (left?.status !== "notLoaded") {
+				// The connection that just unsubscribed may receive no thread/closed notification.
+				const deadline = Date.now() + UNLOAD_TIMEOUT_MS;
+				while (await this.threadIsLoaded(server)) {
+					if (Date.now() >= deadline) throw new Error("Codex 线程仍被占用，未能重新加载窗口");
+					await delay(50);
+				}
+			}
+			await server.request("thread/resume", { ...params, ...codexContextConfig(limit, window, overrides) });
+			this.loadedGeneration = generation;
+			this.loadedLimit = limit;
+			this.loadedWindow = window;
 		} catch (error) {
-			// Keep the thread usable without the limit rather than leave it unloaded.
-			this.host.log(`resuming Codex thread ${threadId} with a context limit failed: ${errorMessage(error)}`);
-			await server.request("thread/resume", params);
-			throw new PierProtocolError("CONFLICT", `Codex did not accept the context limit: ${errorMessage(error)}`);
+			// A failed override must leave the original conversation usable with its last accepted settings.
+			await server.request("thread/resume", {
+				...params,
+				...codexContextConfig(this.loadedLimit, this.loadedWindow, overrides),
+			});
+			throw new PierProtocolError("CONFLICT", `Codex 未能应用会话设置：${errorMessage(error)}`);
 		}
+	}
+
+	private async threadIsLoaded(server: CodexAppServer): Promise<boolean> {
+		let cursor: string | null = null;
+		do {
+			const page: { data: string[]; nextCursor?: string | null } = await server.request("thread/loaded/list", {
+				cursor,
+				limit: 100,
+			});
+			if (page.data.includes(this.threadId)) return true;
+			cursor = page.nextCursor ?? null;
+		} while (cursor);
+		return false;
 	}
 
 	override forkPoints(): Array<{ entryId: string; text: string }> {
@@ -1592,6 +1723,7 @@ export class CodexSession extends ManagedSession {
 
 	protected async disposeRuntime(): Promise<void> {
 		this.cancelIdleCheck();
+		this.releaseTurnEndWaiters();
 		this.offNotifications?.();
 		this.offExit?.();
 		this.unregister?.();

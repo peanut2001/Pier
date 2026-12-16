@@ -1,6 +1,13 @@
 import type { ChatController } from "@pier/chat-state";
-import { type ChatState, type ContextBudget, contextBudget, sessionUsage, userText } from "@pier/chat-state";
-import type { SessionContextInfo, SessionSummary } from "@pier/protocol";
+import {
+	agentRuntimeLabel,
+	type ChatState,
+	type ContextBudget,
+	contextBudget,
+	sessionUsage,
+	userText,
+} from "@pier/chat-state";
+import { handoffDisplayText, type SessionContextInfo, type SessionSummary } from "@pier/protocol";
 import { useCallback, useMemo, useState } from "react";
 import { formatCost, formatPercent, formatTokens, RUN_STATE_LABEL, sessionTitle } from "../lib/format.ts";
 import { LOCAL_NODE, useAppState, useChatView, useStore } from "../lib/store.tsx";
@@ -17,6 +24,7 @@ import {
 	IconFolder,
 	IconInfo,
 	IconLoader,
+	IconRefresh,
 	IconX,
 } from "./Icons.tsx";
 import { PendingRequests } from "./PendingRequests.tsx";
@@ -26,8 +34,9 @@ import { TerminalToggle } from "./TerminalPanel.tsx";
 import { type EditMessage, Transcript } from "./Transcript.tsx";
 
 function firstUserText(chat: ChatState): string {
-	const first = chat.messages.find((m) => m.role === "user");
-	return first ? userText((first as { content: unknown }).content) : "";
+	// Without the start of a long transcript (1.85), the first message held is not the session's first.
+	const first = chat.omittedMessages ? undefined : chat.messages.find((m) => m.role === "user");
+	return first ? handoffDisplayText(userText((first as { content: unknown }).content)) : "";
 }
 
 function Title({ chat, fallback }: { chat: ChatState; fallback: SessionSummary }) {
@@ -80,8 +89,46 @@ function Title({ chat, fallback }: { chat: ChatState; fallback: SessionSummary }
 }
 
 function Banners({ chat }: { chat: ChatState }) {
+	const store = useStore();
+	const session = chat.session;
+	// The sidebar list is refreshed after `session.rewind`, which may bring the record back (1.81).
+	const pendingHandoff = useAppState((s) =>
+		session
+			? (s.sessions[session.workspaceId]?.find((x) => x.id === session.id)?.pendingHandoff ?? session.pendingHandoff)
+			: undefined,
+	);
+	const canHandOff = chat.capabilities?.handoff === true && !!session && chat.runState === "idle";
 	return (
 		<>
+			{pendingHandoff &&
+			pendingHandoff.mode !== "native" &&
+			!chat.omittedMessages &&
+			!chat.messages.some((m) => m.role === "user") ? (
+				<div className="banner info">
+					<IconRefresh size={15} />
+					<span>
+						接续 {agentRuntimeLabel(pendingHandoff.runtime)} 的会话「{pendingHandoff.title || "未命名会话"}
+						」：发送的第一条消息会带上它的交接记录。
+					</span>
+					{session && pendingHandoff.sessionId ? (
+						<div className="banner-actions">
+							<button
+								type="button"
+								title="不切换了：回到原会话，删除这个还没有内容的会话"
+								onClick={() =>
+									void store.switchAgent(
+										store.findSession(session.id) ?? session,
+										pendingHandoff.runtime,
+										store.draft(session.id),
+									)
+								}
+							>
+								返回原会话
+							</button>
+						</div>
+					) : null}
+				</div>
+			) : null}
 			{chat.retry ? (
 				<div className="banner warning">
 					<IconLoader size={15} className="spin" />
@@ -98,6 +145,17 @@ function Banners({ chat }: { chat: ChatState }) {
 				<div className="banner error">
 					<IconAlert size={15} />
 					<span>上一次运行出错：{chat.errorMessage}</span>
+					{canHandOff && session ? (
+						<div className="banner-actions">
+							<button
+								type="button"
+								title="把这个会话的记录交给另一个 Agent，在新会话中继续"
+								onClick={() => store.openAgentMenu(session.id)}
+							>
+								用其他 Agent 继续
+							</button>
+						</div>
+					) : null}
 				</div>
 			) : null}
 			{chat.closed ? (
@@ -179,6 +237,8 @@ function contextUsageTitle(info: SessionContextInfo | undefined, context: Contex
 	const { share } = context;
 	const used = share === undefined ? "" : share < 0.01 ? "，已用不到 1%" : `，已用 ${Math.round(share * 100)}%`;
 	const lines = [context.used ? `最近一次请求的上下文大小${used}` : "还没有回复，回复后显示上下文大小"];
+	if (info?.requestedContextWindow !== undefined)
+		lines.push(`请求的模型窗口：${formatTokens(info.requestedContextWindow)}`);
 	if (context.limit !== undefined) lines.push(`上下文上限：${formatTokens(context.limit)}（本会话设置）`);
 	lines.push(context.window ? `模型窗口：${formatTokens(context.window)}` : "模型窗口：运行时未报告");
 	if (!info) {
@@ -290,6 +350,7 @@ export function SessionView({ session }: { session: SessionSummary }) {
 		(item, fromEnd, edit) => store.resendEdited(session, item, fromEnd, edit),
 		[store, session],
 	);
+	const loadEarlier = useCallback(() => controller?.loadEarlier() ?? Promise.resolve(false), [controller]);
 
 	if (!controller || !view) {
 		return (
@@ -332,10 +393,14 @@ export function SessionView({ session }: { session: SessionSummary }) {
 			{error ? <div className="banner error">无法打开会话：{error}</div> : null}
 			<Transcript
 				chat={chat}
+				preview={view.preview}
+				loadFailed={!!error}
 				workspaceId={session.workspaceId}
 				scope={scope}
-				onEdit={canEdit ? editMessage : undefined}
+				onEdit={chat.loaded && canEdit ? editMessage : undefined}
 				editInPlace={editInPlace}
+				onLoadEarlier={loadEarlier}
+				loadingEarlier={view.loadingEarlier === true}
 			/>
 			<div className="session-bottom">
 				<Banners chat={chat} />

@@ -4,10 +4,14 @@ import {
 	type AgentRuntimeId,
 	type CodexSpeed,
 	type EventFrame,
+	formatHandoffPrompt,
+	type HandoffBlock,
+	type HandoffSource,
+	handoffDisplayText,
 	type ImageInput,
 	type KnownMessages,
-	knownPrefix,
 	type ModelInfo,
+	messageFingerprint,
 	PierProtocolError,
 	type PierSessionEvent,
 	type ProgressEntry,
@@ -15,6 +19,7 @@ import {
 	type QueueState,
 	type SessionCommandInfo,
 	type SessionContextInfo,
+	type SessionImage,
 	type SessionProgressState,
 	type SessionRunState,
 	type SessionSnapshot,
@@ -22,6 +27,8 @@ import {
 	type StreamingBehavior,
 	type SubscribeResult,
 	type ThinkingLevel,
+	type TranscriptPage,
+	transcriptUsage,
 	type UiResponse,
 	type WireEvent,
 	type WorkspaceInfo,
@@ -36,11 +43,22 @@ import { type ProgressRequest, parseProgress, progressRequest } from "./runtimes
 import { cleanSuggestion } from "./runtimes/prompt-suggestion.ts";
 import { type SubagentRuntimeHooks, SubagentTracker, type SubagentTranscript } from "./runtimes/subagents.ts";
 import { SessionLock } from "./session-lock.ts";
+import { TranscriptImages, transcriptPageStart, transcriptTailStart } from "./transcript-view.ts";
 import { UiBridge } from "./ui-bridge.ts";
 
 export interface SessionSubscriber {
 	readonly connectionId: string;
+	/** Whether it takes larger transcript images as references (`host.hello` `imageRefs`, 1.85). */
+	readonly imageRefs?: boolean;
 	send(frame: EventFrame): void;
+}
+
+/** How a client gets a session's transcript (1.85). */
+export interface TranscriptView {
+	/** Recent messages a snapshot needs at least; the ones before are left out (`omittedMessages`). */
+	tail?: number;
+	/** Larger images as references (`ImageRef`). */
+	imageRefs?: boolean;
 }
 
 /**
@@ -54,6 +72,8 @@ interface SubscriberEntry {
 	/** Until `start()` runs, live frames are buffered so they follow the replay/snapshot. */
 	ready: boolean;
 	buffer: EventFrame[];
+	/** The subscription's `tail` (1.85), for snapshots sent to it later. */
+	tail?: number;
 }
 
 export interface PendingSubscription {
@@ -76,6 +96,7 @@ export interface ManagedSessionOptions {
 	isArchived?: (sessionId: string) => boolean;
 	/** Context limit the session starts with (`contextLimit.set`, 1.64). */
 	contextLimit?: number;
+	contextWindow?: number;
 	/** Move a session file to Pier's trash, as `session.delete` does; returns where it went. */
 	trashFile?: (file: string) => string;
 	/** Whether to predict the user's next prompt after each reply (`suggestions.set`, 1.76); off without it. */
@@ -155,6 +176,8 @@ export abstract class ManagedSession {
 	protected readonly subagents: SubagentTracker;
 	/** The session's context limit in tokens (`contextLimit.set`, 1.64); the model's window without one. */
 	protected contextLimit: number | undefined;
+	protected requestedWindow: number | undefined;
+	private contextChange: Promise<unknown> = Promise.resolve();
 	/** The predicted next prompt (`session.suggestion`, 1.76). */
 	private suggestion: string | undefined;
 	/** The prediction in progress, if any: aborted when it is no longer wanted. */
@@ -167,10 +190,15 @@ export abstract class ManagedSession {
 	private progressWriting: AbortController | undefined;
 	/** Why the last progress update could not be written. */
 	private progressError: string | undefined;
+	/** The record `session.handoff` (1.81) puts in front of the first message, until it is sent. */
+	private handoff: { source: HandoffSource; block: HandoffBlock } | undefined;
+	/** Images of the transcript for clients that take them by reference (1.85). */
+	private readonly images = new TranscriptImages();
 	lastActivity = Date.now();
 
 	protected constructor(protected readonly options: ManagedSessionOptions) {
 		this.contextLimit = options.contextLimit;
+		this.requestedWindow = options.contextWindow;
 		this.log = new EventLog(options.eventLogCapacity ?? DEFAULT_EVENT_LOG_CAPACITY);
 		this.subagents = new SubagentTracker(
 			(event) => this.emit(event),
@@ -220,6 +248,33 @@ export abstract class ManagedSession {
 		return this.runState !== "idle" || this.bridge.pendingRequests.length > 0;
 	}
 
+	/** The session whose record waits for this session's next message (`session.handoff`, 1.81). */
+	get pendingHandoff(): HandoffSource | undefined {
+		return this.handoff?.source;
+	}
+
+	/** Put `block` in front of the next message (`session.handoff`, 1.81); undefined drops it. */
+	setPendingHandoff(source: HandoffSource, block: HandoffBlock): void;
+	setPendingHandoff(source: undefined): void;
+	setPendingHandoff(source: HandoffSource | undefined, block?: HandoffBlock): void {
+		this.handoff = source && block ? { source, block } : undefined;
+	}
+
+	/**
+	 * The text to send for a prompt: with the pending handoff record in front (1.81), which `sent`
+	 * then drops. Slash commands go as they are and leave the record for the next message.
+	 */
+	withPendingHandoff(text: string): { text: string; sent: () => void } {
+		const pending = this.handoff;
+		if (!pending || text.trimStart().startsWith("/")) return { text, sent: () => {} };
+		return {
+			text: formatHandoffPrompt(pending.block, text),
+			sent: () => {
+				if (this.handoff === pending) this.handoff = undefined;
+			},
+		};
+	}
+
 	protected acquireLock(file: string | undefined): void {
 		this.lock?.release();
 		this.lock = file ? SessionLock.acquire(this.options.locksDir, file) : undefined;
@@ -237,10 +292,17 @@ export abstract class ManagedSession {
 
 	/** Send a fresh snapshot to every subscriber (after the runtime replaced the session). */
 	protected sendSnapshotToAll(): void {
-		const snapshot = this.snapshot();
 		for (const entry of this.subscribers.values()) {
+			const snapshot = this.snapshot(undefined, this.viewOf(entry));
 			this.deliver(entry, { type: "evt", sessionId: this.id, event: { type: "session.snapshot", snapshot } });
 		}
+	}
+
+	private viewOf(entry: SubscriberEntry): TranscriptView {
+		return {
+			...(entry.tail ? { tail: entry.tail } : {}),
+			...(entry.subscriber.imageRefs ? { imageRefs: true } : {}),
+		};
 	}
 
 	protected setRunState(next: SessionRunState): void {
@@ -421,22 +483,34 @@ export abstract class ManagedSession {
 	}
 
 	private deliver(entry: SubscriberEntry, frame: EventFrame): void {
-		if (entry.ready) entry.subscriber.send(frame);
+		if (entry.ready) this.send(entry, frame);
 		else entry.buffer.push(frame);
+	}
+
+	/** Send a frame to a subscriber, in the form it takes the transcript's images. */
+	private send(entry: SubscriberEntry, frame: EventFrame): void {
+		if (!entry.subscriber.imageRefs) {
+			entry.subscriber.send(frame);
+			return;
+		}
+		const event = this.images.event(frame.event as WireEvent);
+		entry.subscriber.send(event === frame.event ? frame : { ...frame, event });
 	}
 
 	/**
 	 * Subscribe a connection: replay what it missed when `sinceSeq` / `epoch` allow it, otherwise
-	 * send a snapshot (without the transcript prefix it already has, when `known` matches).
+	 * send a snapshot (without the transcript prefix it already has, when `known` matches; with only
+	 * the last messages when the transcript is longer than `tail`).
 	 */
 	subscribe(
 		subscriber: SessionSubscriber,
 		sinceSeq?: number,
 		epoch?: string,
 		known?: KnownMessages,
+		tail?: number,
 	): PendingSubscription {
 		this.lastActivity = Date.now();
-		const entry: SubscriberEntry = { subscriber, ready: false, buffer: [] };
+		const entry: SubscriberEntry = { subscriber, ready: false, buffer: [], ...(tail ? { tail } : {}) };
 		this.subscribers.set(subscriber.connectionId, entry);
 		const replay = sinceSeq !== undefined && epoch === this.log.epoch ? this.log.since(sinceSeq) : undefined;
 		const replayEpoch = this.log.epoch;
@@ -450,17 +524,17 @@ export abstract class ManagedSession {
 			let buffered = entry.buffer;
 			if (replay && replayEpoch === this.log.epoch) {
 				for (const logged of replay) {
-					subscriber.send({ type: "evt", sessionId: this.id, seq: logged.seq, event: logged.event });
+					this.send(entry, { type: "evt", sessionId: this.id, seq: logged.seq, event: logged.event });
 				}
 			} else {
 				// The snapshot already reflects every logged event up to its seq.
-				const snapshot = this.snapshot(known);
+				const snapshot = this.snapshot(known, this.viewOf(entry));
 				subscriber.send({ type: "evt", sessionId: this.id, event: { type: "session.snapshot", snapshot } });
 				buffered = buffered.filter((f) => f.seq === undefined || f.seq > snapshot.seq || f.sessionId !== this.id);
 			}
 			entry.ready = true;
 			entry.buffer = [];
-			for (const frame of buffered) subscriber.send(frame);
+			for (const frame of buffered) this.send(entry, frame);
 		};
 		return { result, start };
 	}
@@ -485,32 +559,47 @@ export abstract class ManagedSession {
 			createdAt: d.createdAt,
 			modifiedAt: new Date(this.lastActivity).toISOString(),
 			messageCount: d.messageCount,
-			firstMessage: d.firstMessage,
+			firstMessage: handoffDisplayText(d.firstMessage),
 			...(d.parentSessionPath ? { parentSessionPath: d.parentSessionPath } : {}),
 			active: true,
 			state: this.runState,
 			pendingUi: this.bridge.pendingRequests.length,
 			...(this.options.isArchived?.(this.id) ? { archived: true } : {}),
 			runtime: this.runtimeId,
+			...(this.handoff ? { pendingHandoff: this.handoff.source } : {}),
 		};
 	}
 
 	/**
-	 * Everything needed to render the session; without the first messages when `known` matches them.
-	 * Messages leave out provider data clients never use (`clientMessage`), here and in events alike.
+	 * Everything needed to render the session; without the first messages when `known` matches them
+	 * or the transcript is longer than `view.tail`. Messages leave out provider data clients never
+	 * use (`clientMessage`), here and in events alike, and carry larger images as references for
+	 * `view.imageRefs`.
 	 */
-	snapshot(known?: KnownMessages): SessionSnapshot {
+	snapshot(known?: KnownMessages, view: TranscriptView = {}): SessionSnapshot {
 		const c = this.content();
 		const messages = clientMessages(c.messages);
-		const from = knownPrefix(messages, known);
+		// Only the messages that go out (and the one `known` names) get their images converted.
+		const form = (message: unknown) => (view.imageRefs ? this.images.value(message) : message);
+		// The prefix the client has (1.27), as `knownPrefix` checks it.
+		const last = known && known.count >= 1 && known.count <= messages.length ? messages[known.count - 1] : undefined;
+		const from = known && last !== undefined && messageFingerprint(form(last)) === known.fingerprint ? known.count : 0;
+		// A client far behind gets the tail rather than everything it missed.
+		const start = view.tail ? transcriptTailStart(messages, view.tail) : 0;
+		const omitted = start > from ? start : 0;
 		const progress = this.progressState();
+		const streaming = c.streamingMessage ? clientMessage(c.streamingMessage) : undefined;
 		return {
 			session: this.summary(),
 			seq: this.log.currentSeq,
 			epoch: this.log.epoch,
-			messages: from ? messages.slice(from) : messages,
-			...(from ? { messagesFrom: from } : {}),
-			...(c.streamingMessage ? { streamingMessage: clientMessage(c.streamingMessage) } : {}),
+			messages: (omitted || from ? messages.slice(omitted || from) : messages).map(form),
+			...(omitted
+				? { omittedMessages: omitted, omittedUsage: transcriptUsage(messages.slice(0, omitted)) }
+				: from
+					? { messagesFrom: from }
+					: {}),
+			...(streaming ? { streamingMessage: form(streaming) } : {}),
 			pendingToolCalls: c.pendingToolCalls,
 			pendingUi: this.bridge.pendingRequests,
 			queue: this.queue(),
@@ -527,6 +616,39 @@ export abstract class ManagedSession {
 			capabilities: this.capabilities,
 			...(this.subagents.size ? { subagents: this.subagents.list() } : {}),
 		};
+	}
+
+	/**
+	 * Messages before index `before` of the transcript (`session.messages`, 1.85), for a client whose
+	 * snapshot left them out. `fingerprint` is that of the message at `before` as the client has it;
+	 * when the transcript no longer has that message there, it changed since (`CONFLICT`).
+	 */
+	messagesBefore(before: number, limit: number, fingerprint?: string, imageRefs?: boolean): TranscriptPage {
+		this.lastActivity = Date.now();
+		const messages = clientMessages(this.content().messages);
+		const form = (message: unknown) => (imageRefs ? this.images.value(message) : message);
+		const at = messages[before];
+		if (
+			before > messages.length ||
+			(fingerprint !== undefined && (at === undefined || messageFingerprint(form(at)) !== fingerprint))
+		) {
+			throw new PierProtocolError("CONFLICT", "The session's conversation changed; load it again");
+		}
+		const start = transcriptPageStart(messages, before, limit);
+		return {
+			messages: messages.slice(start, before).map(form),
+			start,
+			...(start ? { omittedUsage: transcriptUsage(messages.slice(0, start)) } : {}),
+		};
+	}
+
+	/** An image a message carries as a reference (`session.image`, 1.85). */
+	image(ref: string): SessionImage {
+		this.lastActivity = Date.now();
+		const c = this.content();
+		const image = this.images.get(ref, c.streamingMessage ? [...c.messages, c.streamingMessage] : c.messages);
+		if (!image) throw new PierProtocolError("NOT_FOUND", "The image is no longer in this session");
+		return image;
 	}
 
 	/** The current model and thinking level (`model.list` with a session). */
@@ -643,14 +765,41 @@ export abstract class ManagedSession {
 				`${runtimeName(this.runtimeId)} needs a context limit of at least ${support.min} tokens`,
 			);
 		}
+		return this.changeContext(() => this.updateContext(limit, this.requestedWindow));
+	}
+
+	get windowOverride(): number | undefined {
+		return this.requestedWindow;
+	}
+
+	setContextWindow(window: number | undefined): Promise<SessionContextInfo> {
+		const support = this.capabilities.sessionContextWindow;
+		if (!support) throw this.unsupported("session model windows");
+		if (window !== undefined && Array.isArray(support) && !support.includes(window)) {
+			throw new PierProtocolError("BAD_REQUEST", `此运行时支持的模型窗口为 ${support.join("、")} tokens`);
+		}
+		// A native window replaces this session's old Pier compaction limit, including on reset.
+		return this.changeContext(() => this.updateContext(undefined, window));
+	}
+
+	private changeContext(apply: () => Promise<SessionContextInfo>): Promise<SessionContextInfo> {
+		const change = this.contextChange.then(apply);
+		this.contextChange = change.catch(() => {});
+		return change;
+	}
+
+	private async updateContext(limit: number | undefined, window: number | undefined): Promise<SessionContextInfo> {
 		this.lastActivity = Date.now();
+		const previousWindow = this.requestedWindow;
 		const previous = this.contextLimit;
-		if (limit !== previous) {
+		if (limit !== previous || window !== previousWindow) {
 			this.contextLimit = limit;
+			this.requestedWindow = window;
 			try {
 				await this.applyContextLimit(previous);
 			} catch (error) {
 				this.contextLimit = previous;
+				this.requestedWindow = previousWindow;
 				throw error;
 			}
 		}
@@ -671,7 +820,11 @@ export abstract class ManagedSession {
 	/** `info` with the session's context limit. */
 	protected withContextLimit(info: SessionContextInfo): SessionContextInfo {
 		const { contextLimit: _previous, ...rest } = info;
-		return this.contextLimit === undefined ? rest : { ...rest, contextLimit: this.contextLimit };
+		return {
+			...rest,
+			...(this.contextLimit === undefined ? {} : { contextLimit: this.contextLimit }),
+			...(this.requestedWindow === undefined ? {} : { requestedContextWindow: this.requestedWindow }),
+		};
 	}
 
 	/** Slash commands the runtime handles when they arrive as a prompt. */
@@ -720,9 +873,16 @@ export abstract class ManagedSession {
 	}
 
 	/** A subagent's conversation from message `from` on (`session.subagentTranscript`, 1.54). */
-	subagentTranscript(id: string, from = 0): Promise<SubagentTranscript> {
+	async subagentTranscript(id: string, from = 0, imageRefs = false): Promise<SubagentTranscript> {
 		this.lastActivity = Date.now();
-		return this.subagents.transcript(id, from);
+		const transcript = await this.subagents.transcript(id, from);
+		if (!imageRefs) return transcript;
+		const { streamingMessage, ...rest } = transcript;
+		return {
+			...rest,
+			messages: this.images.values(transcript.messages),
+			...(streamingMessage !== undefined ? { streamingMessage: this.images.value(streamingMessage) } : {}),
+		};
 	}
 
 	/** Stop one running subagent, or all of them (`session.subagentStop`, 1.54). */

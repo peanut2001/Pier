@@ -18,6 +18,11 @@
 	animation: rise-in 0.22s var(--ease);
 }
 
+/* Show history immediately, including the snapshot that replaces a text preview. */
+.transcript-inner[data-running="false"] .message {
+	animation-duration: 0s;
+}
+
 /* ChatGPT's message text: 16px on a 24px line. */
 .message.assistant {
 	font-size: 16px;
@@ -34,11 +39,9 @@
 	width: fit-content;
 	max-width: min(78%, 640px);
 	margin-left: auto;
-	padding: 12px 18px;
+	padding: 8px 16px;
 	background: var(--bubble);
-	border: 1px solid var(--border);
-	border-radius: 16px 16px 5px 16px;
-	box-shadow: var(--highlight);
+	border-radius: 20px;
 	font-size: 16px;
 	line-height: 1.5;
 }
@@ -194,7 +197,10 @@ button.user-edit-cancel {
 	flex-wrap: wrap;
 	justify-content: flex-end;
 	gap: 6px;
-	margin: 2px 0 8px;
+}
+
+.message-images + .user-text {
+	margin-top: 8px;
 }
 
 .message-image {
@@ -340,6 +346,38 @@ button.user-edit-cancel {
 .jump-bottom:hover:not(:disabled) {
 	background: var(--bg-raised);
 	color: var(--accent-text);
+}
+
+/* Earlier messages of a long transcript load on scrolling up (1.85); the button reads them at once. */
+.transcript-earlier {
+	display: flex;
+	justify-content: center;
+	margin: 0 0 18px;
+}
+
+.transcript-earlier button {
+	gap: 6px;
+	padding: 5px 12px;
+	border-radius: 999px;
+	font-size: 12px;
+	color: var(--text-faint);
+}
+
+/* A transcript image on its way from the session's computer, the size it will take. */
+.message-image.image-pending {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	max-width: 100%;
+	color: var(--text-faint);
+	background: var(--bg-hover);
+	cursor: default;
+}
+
+.message-image.image-pending button {
+	gap: 4px;
+	padding: 3px 8px;
+	font-size: 12px;
 }
 
 /* ---- thinking -------------------------------------------------------------------- */
@@ -745,7 +783,7 @@ button.markdown-image {
 	margin-bottom: 18px;
 	border-radius: 18px;
 	background: var(--accent);
-	color: #fff;
+	color: var(--on-color);
 	box-shadow: 0 10px 30px var(--brand-glow);
 }
 

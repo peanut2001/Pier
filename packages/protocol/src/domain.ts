@@ -21,6 +21,55 @@ export const ImageInputSchema = z.object({
 });
 export type ImageInput = z.infer<typeof ImageInputSchema>;
 
+/**
+ * An image in a transcript message sent as a reference (1.85, `host.hello` with `imageRefs`):
+ * `data` is empty and `session.image` with `ref` returns it. Smaller images stay inline.
+ */
+export interface ImageRef {
+	type: "image";
+	mimeType: string;
+	data: "";
+	/** Identifies the image within its session; the same image has the same ref. */
+	ref: string;
+	/** Size of the image file in bytes. */
+	size: number;
+	/** Dimensions in pixels, when the host could read them from the file. */
+	width?: number;
+	height?: number;
+}
+
+/** `session.image` (1.85): the data of an image a message carries as an {@link ImageRef}. */
+export interface SessionImage {
+	mimeType: string;
+	/** Base64 data without the `data:` prefix. */
+	data: string;
+}
+
+/**
+ * Token usage of a stretch of transcript (1.85), so clients that hold only the end of it still
+ * show the whole session's: see `transcriptUsage` for how it is summed up.
+ */
+export interface TranscriptUsage {
+	/** Prompt tokens, including cache reads and writes. */
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	/** Tokens in the context after the last reply with usage since the latest compaction; 0 when none. */
+	lastContext: number;
+	/** When the latest compaction in it ran (ms timestamp), if one did. */
+	compactedAt?: number;
+}
+
+/** `session.messages` (1.85): messages `start` up to the requested `before` of the transcript. */
+export interface TranscriptPage {
+	messages: unknown[];
+	start: number;
+	/** Usage of the messages before `start`; absent when `start` is 0. */
+	omittedUsage?: TranscriptUsage;
+}
+
 export interface WorkspaceInfo {
 	id: string;
 	name: string;
@@ -429,6 +478,17 @@ export interface AgentRuntimeCapabilities {
 	fork: boolean;
 	/** `session.rewind` (1.72). Absent from older hosts: unsupported. */
 	rewind?: boolean;
+	/**
+	 * `session.handoff` (1.81): another agent can continue this session in a new session. Absent
+	 * from older hosts: unsupported.
+	 */
+	handoff?: boolean;
+	/**
+	 * `session.handoff` can give a new session of this runtime the conversation it continues in the
+	 * runtime's own session format (1.87): its messages, tool calls and their output, as if this agent
+	 * had held the conversation. Absent: the new session gets a record of it in its first message.
+	 */
+	nativeHandoff?: boolean;
 	/** `session.rename`. */
 	rename: boolean;
 	/** `model.set`. */
@@ -439,6 +499,8 @@ export interface AgentRuntimeCapabilities {
 	fastMode?: boolean;
 	/** `contextLimit.set` (1.64). Absent from older hosts: unsupported. */
 	contextLimit?: ContextLimitSupport;
+	/** A native window override for this session (1.80). An array lists the only supported sizes. */
+	sessionContextWindow?: true | number[];
 	/** `session.reload`. */
 	reload: boolean;
 	/** Image attachments in prompts. */
@@ -483,6 +545,8 @@ export interface AgentRuntimeInfo {
 	capabilities: AgentRuntimeCapabilities;
 	/** Context limit new sessions of this runtime start with (`contextLimit.set` with `asDefault`, 1.64). */
 	contextLimitDefault?: number;
+	/** Native model window requested for new sessions of this runtime (1.80). */
+	contextWindowDefault?: number;
 }
 
 export interface SessionSummary {
@@ -506,6 +570,54 @@ export interface SessionSummary {
 	archived?: boolean;
 	/** Agent runtime of the session (1.22). Absent from older hosts, which only run `pi`. */
 	runtime?: AgentRuntimeId;
+	/**
+	 * Set on a session made by `session.handoff` (1.81) until its first message is sent: the host
+	 * puts the record of this source session in front of that message. With `mode: "native"`
+	 * (1.87) the session already holds the source's conversation as its own messages, and the record
+	 * is a short note about the handoff and the workspace.
+	 */
+	pendingHandoff?: HandoffSource;
+}
+
+/** How `session.handoff` gives the new session the conversation it continues (1.87). */
+export type HandoffMode = "native" | "record";
+
+/** The session another agent continues (`session.handoff`, 1.81). */
+export interface HandoffSource {
+	sessionId: string;
+	runtime: AgentRuntimeId;
+	/** Name or first message of the source session. */
+	title?: string;
+	/**
+	 * `native` (1.87): the new session holds the source's conversation in its own format. Absent: it
+	 * gets a record of it in its first message.
+	 */
+	mode?: "native";
+}
+
+/** What `session.handoff` gives the new session (1.81). */
+export interface HandoffInfo {
+	source: HandoffSource;
+	/** How the new session got the conversation (1.87). Absent from older hosts: `record`. */
+	mode?: HandoffMode;
+	/** Turns (user messages) of the source session. */
+	turns: number;
+	/**
+	 * `record`: turns shown only in short, and left out, to keep the record within its size.
+	 * `native`: turns that did not fit in the new agent's context as messages and are described by a
+	 * record in front of the first turn that did, and turns that record left out.
+	 */
+	shortenedTurns: number;
+	omittedTurns: number;
+	/** Length of the record (`native`: of the converted conversation), in characters. */
+	characters: number;
+	/** `native` (1.87): turns the new session holds as its own messages. */
+	nativeTurns?: number;
+	/**
+	 * Set when the conversation could not be converted to the new agent's format and the host gave
+	 * it a record instead (1.87): why.
+	 */
+	fallbackReason?: string;
 }
 
 /** Which sessions `session.cleanup` affects by archive state (1.14). */
@@ -551,6 +663,10 @@ export interface ModelInfo {
 
 /** Context and automatic compaction limits for the active agent runtime. */
 export interface SessionContextInfo {
+	/** The active pi model has an editable provider window (model.setContextWindow, 1.79). */
+	canSetModelWindow?: boolean;
+	/** The requested native window. contextWindow is the effective window reported by the runtime. */
+	requestedContextWindow?: number;
 	/** Model context window, when the runtime knows it. */
 	contextWindow?: number;
 	/**
@@ -662,6 +778,13 @@ export interface HostInfo {
 	 * part of Pier: `""` when it is not installed (or too old to load); see `runtime.list`.
 	 */
 	piVersion: string;
+	/**
+	 * The host has found pi and not finished loading it yet (1.83): it starts listening first and
+	 * loads pi when a request needs it, or a few seconds later. `piVersion` is `""` meanwhile;
+	 * requests that need pi wait for it. Once loading ends, loaded or not, the host broadcasts
+	 * `runtime.changed` with `runtime: "pi"`, and `host.info` tells the result. Absent otherwise.
+	 */
+	piLoading?: boolean;
 	agentDir: string;
 	/**
 	 * The host can run shells for its clients (`terminal.*`, 1.18): it runs inside a desktop app
@@ -704,6 +827,14 @@ export interface SessionSnapshot {
 	 * of the transcript instead of at 0.
 	 */
 	messagesFrom?: number;
+	/**
+	 * Set when the subscriber asked for a `tail` and the transcript is longer (1.85): the first
+	 * `omittedMessages` messages are left out (the client does not have them either), so
+	 * `messages` starts at this index. `session.messages` reads them.
+	 */
+	omittedMessages?: number;
+	/** Usage of the omitted messages (1.85), set with `omittedMessages`. */
+	omittedUsage?: TranscriptUsage;
 	/** Partial assistant message currently being streamed, if any. */
 	streamingMessage?: unknown;
 	pendingToolCalls: string[];
@@ -881,6 +1012,10 @@ export interface RemoteAccessStatus {
 	error?: string;
 	/** Whether a pairing code is currently valid. */
 	pairingActive: boolean;
+	/** When the valid pairing code expires (1.84); tells whoever shows a code whether it was replaced. */
+	pairingExpiresAt?: string;
+	/** The paired device that generated the valid pairing code, when not this computer itself (1.84). */
+	pairingInitiator?: PairingInitiator;
 	/** Connection through a Pier Relay (1.26). */
 	relay?: RelayStatus;
 	/** Whether connections through the relay may move to a peer-to-peer path (1.26). */
@@ -904,6 +1039,15 @@ export interface RelayStatus {
 	mode?: "private" | "open";
 }
 
+/**
+ * A paired device that generated a pairing code on this computer (1.84), e.g. another computer
+ * managing this one. It is asked to confirm the devices presenting that code.
+ */
+export interface PairingInitiator {
+	deviceId: string;
+	name: string;
+}
+
 /** A device that presented a valid pairing code and waits for the desktop user's decision. */
 export interface PairingRequest {
 	id: string;
@@ -913,6 +1057,8 @@ export interface PairingRequest {
 	address?: string;
 	createdAt: string;
 	expiresAt: string;
+	/** The paired device whose pairing code this device presented (1.84). */
+	initiator?: PairingInitiator;
 }
 
 export type PairingResolution = "accepted" | "rejected" | "expired" | "cancelled";

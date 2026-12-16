@@ -3,19 +3,24 @@ import type {
 	CodexSpeed,
 	EventFrame,
 	ImageInput,
+	ModelInfo,
 	SessionCommandInfo,
 	SessionContextInfo,
+	SessionImage,
 	SessionSummary,
 	ThinkingLevel,
 	UiResponse,
 } from "@pier/protocol";
-import { knownMessages } from "@pier/protocol";
+import { messageFingerprint } from "@pier/protocol";
+import { imageLoader } from "./images.ts";
 import {
 	applySnapshot,
 	type ChatState,
 	clearResync,
 	dismissNotice,
 	initialChatState,
+	knownTranscript,
+	prependMessages,
 	reduceChat,
 	withoutSuggestion,
 } from "./reducer.ts";
@@ -43,9 +48,29 @@ export interface CommandList {
 
 export interface ChatView {
 	chat: ChatState;
+	/** Temporary text for display only. It never participates in caching, pagination or replay. */
+	preview?: ChatState["messages"];
 	/** Failure to open or subscribe to the session. */
 	error?: string;
+	/** Whether earlier messages of the transcript are being read (`loadEarlier`). */
+	loadingEarlier?: boolean;
 }
+
+/** How a chat follows its session's transcript. */
+export interface ChatOptions {
+	/** Show recent messages while the host opens a stored session, if available (1.88). */
+	preview?: boolean;
+	/**
+	 * Recent messages to load when opening a session (1.85): the ones before are read with
+	 * `loadEarlier`. Without it the whole transcript loads at once.
+	 */
+	tail?: number;
+	/** About how many earlier messages `loadEarlier` reads at a time (default {@link EARLIER_PAGE}). */
+	page?: number;
+}
+
+/** Earlier messages `loadEarlier` reads at a time by default. */
+export const EARLIER_PAGE = 100;
 
 export interface ChatHooks {
 	onReplaced(previousId: string, session: SessionSummary): void;
@@ -78,6 +103,7 @@ export class ChatController {
 	private commandsLoading: Promise<CommandList> | undefined;
 	private starting: Promise<void> | undefined;
 	private recovering: Promise<boolean> | undefined;
+	private earlier: Promise<boolean> | undefined;
 	readonly workspaceId: string;
 
 	constructor(
@@ -86,6 +112,7 @@ export class ChatController {
 		private readonly hooks: ChatHooks,
 		/** State kept from an earlier visit (`cacheableChatState`): shown at once and resumed from. */
 		cached?: ChatState,
+		private readonly options: ChatOptions = {},
 	) {
 		this.workspaceId = session.workspaceId;
 		this.view = {
@@ -139,17 +166,30 @@ export class ChatController {
 				// Only the events since the cached state when the host still has them, otherwise a
 				// snapshot without the transcript prefix this device already has.
 				...(chat.loaded && chat.epoch ? { resume: { seq: chat.seq, epoch: chat.epoch } } : {}),
-				known: () => (this.view.chat.loaded ? knownMessages(this.view.chat.messages) : undefined),
+				known: () => (this.view.chat.loaded ? knownTranscript(this.view.chat) : undefined),
+				...(this.options.preview && !chat.loaded ? { preview: true } : {}),
+				...(this.options.tail ? { tail: this.options.tail } : {}),
 			});
 			if (this.disposed) await sub.unsubscribe();
 			else this.sub = sub;
 		} catch (error) {
-			this.update({ ...this.view, error: message(error) });
+			this.update({ chat: this.view.chat, error: message(error) });
 		}
 	}
 
 	private onFrame(frame: EventFrame): void {
 		const previousId = this.view.chat.sessionId;
+		if (frame.event.type === "session.preview") {
+			if (
+				this.options.preview &&
+				frame.sessionId === previousId &&
+				!this.view.chat.loaded &&
+				Array.isArray(frame.event.messages)
+			) {
+				this.update({ ...this.view, preview: frame.event.messages });
+			}
+			return;
+		}
 		let chat = reduceChat(this.view.chat, frame);
 		if (chat === this.view.chat) return;
 		if (frame.event.type === "session.replaced") {
@@ -162,19 +202,69 @@ export class ChatController {
 			chat = clearResync(chat);
 			void this.resync();
 		}
-		const { error: _e, ...rest } = this.view;
+		const { error: _e, preview: _preview, ...rest } = this.view;
 		this.update({ ...rest, chat });
 		if (frame.event.type === "agent_settled") this.hooks.onSettled(this);
 	}
 
 	private async resync(): Promise<void> {
 		try {
-			const snapshot = await this.client.request("session.snapshot", { sessionId: this.sessionId });
+			const snapshot = await this.client.request("session.snapshot", {
+				sessionId: this.sessionId,
+				...(this.options.tail ? { tail: this.options.tail } : {}),
+			});
 			this.update({ ...this.view, chat: applySnapshot(this.view.chat, snapshot) });
 		} catch (error) {
 			if (sessionNotOpen(error)) void this.recover();
 			else this.hooks.onError(`刷新会话失败：${message(error)}`);
 		}
+	}
+
+	/** Whether the transcript starts with messages this view does not hold yet (1.85). */
+	get hasEarlier(): boolean {
+		return (this.view.chat.omittedMessages ?? 0) > 0;
+	}
+
+	/**
+	 * Read the messages before the ones this view holds (1.85), about a page of them. Resolves to
+	 * whether it read any; when the transcript changed meanwhile, it loads the session again.
+	 */
+	loadEarlier(): Promise<boolean> {
+		if (this.earlier) return this.earlier;
+		const chat = this.view.chat;
+		const before = chat.omittedMessages ?? 0;
+		const first = chat.messages[0];
+		if (this.disposed || !chat.loaded || !before || !first) return Promise.resolve(false);
+		const run = (async () => {
+			try {
+				const page = await this.client.request("session.messages", {
+					sessionId: this.sessionId,
+					before,
+					limit: this.options.page ?? EARLIER_PAGE,
+					fingerprint: messageFingerprint(first),
+				});
+				const current = this.view.chat;
+				const next = prependMessages(current, page, before, first);
+				this.update({ ...this.view, chat: next, loadingEarlier: false });
+				return next !== current;
+			} catch (error) {
+				this.update({ ...this.view, loadingEarlier: false });
+				if ((error as { code?: unknown }).code === "CONFLICT") void this.resync();
+				else if (sessionNotOpen(error)) void this.recover();
+				else this.hooks.onError(`读取更早的消息失败：${message(error)}`);
+				return false;
+			} finally {
+				this.earlier = undefined;
+			}
+		})();
+		this.earlier = run;
+		this.update({ ...this.view, loadingEarlier: true });
+		return run;
+	}
+
+	/** The data of an image a message of this session carries as a reference (1.85). */
+	image(ref: string): Promise<SessionImage> {
+		return imageLoader(this.client).load(this.sessionId, ref);
 	}
 
 	/**
@@ -334,9 +424,23 @@ export class ChatController {
 		});
 	}
 
-	/** Stop the run. A session the host had already closed is reopened (idle), so nothing is left running. */
-	abort(): Promise<unknown> {
-		return this.run("中止", () => this.client.request("session.abort", { sessionId: this.sessionId }));
+	/**
+	 * Stop the run. A session the host had already closed is reopened (idle), so nothing is left running.
+	 * The host sends the run's last events before it answers (or answers that the agent did not stop in
+	 * time); a view that still shows the run afterwards may have missed them, e.g. on a link to another
+	 * computer that dropped frames: it follows the session again, so it shows what the host has.
+	 */
+	async abort(): Promise<unknown> {
+		const result = await this.run("中止", () => this.client.request("session.abort", { sessionId: this.sessionId }));
+		// While the connection is down the client follows every session again once it is back.
+		if (this.running && this.client.state === "open") await this.recover();
+		return result;
+	}
+
+	/** Whether the view shows a run going on (streaming, compacting or retrying). */
+	private get running(): boolean {
+		const state = this.chat.runState;
+		return state === "streaming" || state === "compacting" || state === "retrying";
 	}
 
 	compact(instructions?: string): Promise<unknown> {
@@ -391,6 +495,24 @@ export class ChatController {
 		return this.client.request("session.forkPoints", { sessionId: this.sessionId });
 	}
 
+	setModelContextWindow(model: ModelInfo, contextWindow: number) {
+		return this.run("设置模型上下文窗口", () =>
+			this.client.request("model.setContextWindow", { provider: model.provider, modelId: model.id, contextWindow }),
+		);
+	}
+
+	/** Apply the context editor's value through the method supported by this host and runtime. */
+	setContextSize(size: number | null, asDefault = false) {
+		const state = this.chat;
+		if (state.contextInfo?.canSetModelWindow && state.model && size !== null)
+			return this.setModelContextWindow(state.model, size);
+		if (!state.capabilities?.sessionContextWindow) return this.setContextLimit(size, asDefault);
+		const sessionId = this.sessionId;
+		return this.run("设置模型上下文窗口", () =>
+			this.client.request("session.setContextWindow", { sessionId, contextWindow: size, asDefault }),
+		);
+	}
+
 	/**
 	 * Limit the session's context (1.64): the agent compacts before the context grows past `limit`
 	 * tokens; `null` follows the model's window. `asDefault` also applies it to new sessions of the
@@ -443,8 +565,7 @@ export class ChatController {
 	}
 
 	get busy(): boolean {
-		const state = this.chat.runState;
-		return state === "streaming" || state === "compacting" || state === "retrying" || this.chat.pendingUi.length > 0;
+		return this.running || this.chat.pendingUi.length > 0;
 	}
 
 	dispose(): void {

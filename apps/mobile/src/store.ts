@@ -1,12 +1,15 @@
-import { ChatController, type ChatView, localTimeZone, usageSince } from "@pier/chat-state";
+import { ChatController, type ChatView, hasConversation, localTimeZone, usageSince } from "@pier/chat-state";
 import {
 	CLOSE_DEVICE_REVOKED,
 	type ClientState,
 	type ConnectionRoute,
 	createSecureSocketFactory,
+	type DirectoryPage,
+	type DirectoryTarget,
 	type PairingPhase,
 	PierClient,
 	pairWithHost,
+	readDirectoryPage,
 	resourceRequestTimeoutMs,
 } from "@pier/client";
 import { ChannelError, fromBase64Url, type KeyPair, PairingUriError, parsePairingUri, toBase64Url } from "@pier/crypto";
@@ -19,7 +22,6 @@ import {
 	type ExtensionResourceInfo,
 	type ExtensionScope,
 	type ExtensionUpdateInfo,
-	type HostDirectoryListing,
 	type HostInfo,
 	type HostProcesses,
 	type HostStats,
@@ -52,9 +54,12 @@ import {
 import { RemoteTerminal } from "./terminal.ts";
 import { peerConnectionFactory } from "./webrtc.ts";
 
-export const APP_VERSION = "0.3.20";
+export const APP_VERSION = "0.3.34";
 
 /** Live session subscriptions kept for quick back-and-forth navigation. */
+/** The first message of a session that continues another one with another agent (1.81). */
+export const HANDOFF_PROMPT = "继续完成上一个会话中未完成的工作。";
+
 const MAX_LIVE_CHATS = 4;
 /** Largest piece of a file sent or fetched per request. */
 const TRANSFER_CHUNK = 512 * 1024;
@@ -651,11 +656,11 @@ export class MobileStore {
 		return this.hostSpeaks(10);
 	}
 
-	/** Subdirectories of a directory on the connected computer (its home directory by default). */
-	async listDirectories(path?: string): Promise<HostDirectoryListing> {
+	/** A page of the directory picker on the connected computer. */
+	async listDirectories(target?: DirectoryTarget): Promise<DirectoryPage> {
 		const client = this.client;
 		if (!client) throw new Error("尚未连接到电脑");
-		return client.request("host.listDirectories", path ? { path } : {});
+		return readDirectoryPage(client, target);
 	}
 
 	/** Add a directory of the connected computer as a workspace. Resolves to it, or `undefined` on failure. */
@@ -845,6 +850,74 @@ export class MobileStore {
 			this.toast("error", `分叉会话失败：${errorText(error)}`);
 			return undefined;
 		}
+	}
+
+	/**
+	 * Let `runtime` take over the conversation of `session` (1.81), keeping `text` for the first
+	 * message. A conversation goes to a new session of that agent that holds it in that agent's own
+	 * format (1.87), or with a record of it (`session.handoff`); the original stays as it is. A session
+	 * with nothing in it yet, or one a native handoff made that has not continued, is replaced: by a
+	 * new one of that agent, by its handoff source when switching back to the source's agent, or by
+	 * another handoff of the same source. Resolves to the session to show.
+	 */
+	async switchAgent(
+		session: SessionSummary,
+		runtime: AgentRuntimeId,
+		text: string,
+	): Promise<SessionSummary | undefined> {
+		const conn = this.active;
+		const client = conn?.client;
+		if (!conn || !client) return undefined;
+		const workspaceId = session.workspaceId;
+		const chat = conn.chats.get(session.id)?.chat;
+		const empty = !!chat?.loaded && !hasConversation(chat);
+		const listed =
+			this.findSession(session.id)?.pendingHandoff ?? chat?.session?.pendingHandoff ?? session.pendingHandoff;
+		const replaceable = empty || listed?.mode === "native";
+		const pending = replaceable ? listed : undefined;
+		const typed = !!text.trim() && text !== HANDOFF_PROMPT;
+		const target = runtime !== "pi" ? { runtime } : {};
+		let next: SessionSummary;
+		let kind: "back" | "new" | "handoff";
+		try {
+			if (pending?.sessionId && pending.runtime === runtime) {
+				next = (await client.request("session.open", { workspaceId, sessionId: pending.sessionId })).session;
+				kind = "back";
+			} else if (empty && !pending) {
+				next = (await client.request("session.create", { workspaceId, ...target })).session;
+				kind = "new";
+			} else {
+				const sessionId = pending?.sessionId || session.id;
+				next = (await client.request("session.handoff", { workspaceId, sessionId, ...target })).session;
+				kind = "handoff";
+			}
+		} catch (error) {
+			this.toast("error", `切换 Agent 失败：${errorText(error)}`);
+			return undefined;
+		}
+		this.saveDraft(session.id, "");
+		if (typed) this.saveDraft(next.id, text);
+		else if (kind === "handoff") this.saveDraft(next.id, HANDOFF_PROMPT);
+		if (kind !== "back") this.addSession(conn, next);
+		// The session that was replaced had nothing in it (or only the conversation it was given).
+		if (replaceable) void this.discardEmptySession(conn, session);
+		else this.scheduleRefresh(conn, workspaceId);
+		return next;
+	}
+
+	/** Delete a session without messages that another one replaced, quietly. */
+	private async discardEmptySession(conn: HostConnection, session: SessionSummary): Promise<void> {
+		try {
+			await conn.client?.request("session.delete", { workspaceId: session.workspaceId, sessionId: session.id });
+		} catch {
+			// It stays in the list; the user can delete it.
+		}
+		this.dropChat(conn, session.id, true);
+		const workspaceId = session.workspaceId;
+		this.setView(conn.hostId, (h) => ({
+			sessions: { ...h.sessions, [workspaceId]: (h.sessions[workspaceId] ?? []).filter((s) => s.id !== session.id) },
+		}));
+		this.scheduleRefresh(conn, workspaceId);
 	}
 
 	/** Whether the connected computer can archive sessions (`session.archive`, protocol 1.14). */

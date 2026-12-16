@@ -13,9 +13,9 @@ M0–M2（Host 核心、桌面端 MVP）已完成；M3（手机端 MVP，局域�
 | `packages/crypto` | Noise XX / IK（X25519、ChaCha20‑Poly1305、SHA‑256，纯 JS）、加密通道帧、配对链接、性能测试 |
 | `packages/client` | 通用客户端（握手、请求关联、自动重连、按 seq 恢复）、加密 WebSocket 与配对，以及调试 CLI `pier-cli` |
 | `packages/chat-state` | 快照 + 事件 → 聊天视图状态的纯逻辑 reducer、会话控制器与斜杠命令解析执行（桌面端与手机端共用） |
-| `apps/desktop` | Tauri 2 桌面应用：管理 Host sidecar（启动、崩溃重启、日志）、托盘常驻、单实例；React 界面含工作区与会话管理、流式聊天、工具卡片（终端输出、diff、文件预览）、审批、模型与思考等级切换、压缩、分叉、斜杠命令菜单、右侧工作区文件面板（路径栏可返回上一级、跳到或输入任意文件夹，也能浏览和管理工作区以外的文件；支持在本地或远程工作区新建文件 / 文件夹、上传本地文件 / 文件夹、拖入上传、下载到本地及工作区间复制 / 剪切 / 粘贴）与 Git 源代码管理（查看更改与差异、暂存、提交、切换 / 新建分支、工作树管理、拉取、推送与同步、储藏、提交记录）、右侧面板的内置终端（xterm.js + 桌面端的 PTY；在工作区所在的电脑上打开，其他电脑的终端经它的 Pier Host 转发）、底部状态栏的主机状态（本机与已添加的其他电脑的 CPU、内存、磁盘、网络占用）、pi 扩展与扩展包管理（安装、移除、更新、启用 / 停用）、pi 配置（`settings.json`）以及 Claude Code（`settings.json`）与 Codex（`config.toml`）配置的可视化编辑，远程访问、配对二维码与设备管理，电脑之间互联（添加其他电脑，它们的工作区与会话和本机的统一列在侧边栏中），以及汇总各电脑 Agent token 用量的用量统计页 |
+| `apps/desktop` | Tauri 2 桌面应用：管理 Host sidecar（启动、崩溃重启、日志）、托盘常驻、单实例；React 界面含工作区与会话管理、流式聊天、消息附件（图片随消息发送，其他文件与文件夹上传到工作区的 `.pier/attachments` 并以文件引用发送）、工具卡片（终端输出、diff、文件预览）、审批、模型与思考等级切换、压缩、分叉、斜杠命令菜单、右侧工作区文件面板（路径栏可返回上一级、跳到或输入任意文件夹，也能浏览和管理工作区以外的文件；支持在本地或远程工作区新建文件 / 文件夹、上传本地文件 / 文件夹、拖入上传、下载到本地及工作区间复制 / 剪切 / 粘贴）与 Git 源代码管理（查看更改与差异、暂存、提交、切换 / 新建分支、工作树管理、拉取、推送与同步、储藏、提交记录）、右侧面板的内置终端（xterm.js + 桌面端的 PTY；在工作区所在的电脑上打开，其他电脑的终端经它的 Pier Host 转发）、底部状态栏的主机状态（本机与已添加的其他电脑的 CPU、内存、磁盘、网络占用）、pi 扩展与扩展包管理（安装、移除、更新、启用 / 停用）、pi 配置（`settings.json`）以及 Claude Code（`settings.json`）与 Codex（`config.toml`）配置的可视化编辑，远程访问、配对二维码与设备管理，电脑之间互联（添加其他电脑，它们的工作区与会话和本机的统一列在侧边栏中），以及汇总各电脑 Agent token 用量的用量统计页 |
 | `apps/relay` | Pier Relay：手机 / 电脑都没有公网 IP 时转发端到端加密的连接，内置 STUN 帮助 P2P 打洞；私有模式（令牌）与开放模式，Docker 镜像 `ghcr.io/yiranxiaohui/pier-relay` |
-| `apps/mobile` | Expo（SDK 57）手机 App：扫码配对、多台电脑、会话列表、流式聊天、工具卡片、审批、steer / follow-up / 中止、附图、模型切换、斜杠命令、上下文与 token 用量、重命名 / 分叉 / 压缩、工作区文件（预览、编辑、新建文件 / 文件夹、上传下载）、远程终端、主机状态、用量统计、pi 扩展管理、断线重连补发、Android 应用内更新 |
+| `apps/mobile` | Expo（SDK 57）手机 App：扫码配对、多台电脑、会话列表、流式聊天、工具卡片、审批、steer / follow-up / 中止、附图与文件附件、模型切换、斜杠命令、上下文与 token 用量、重命名 / 分叉 / 压缩、工作区文件（预览、编辑、新建文件 / 文件夹、上传下载）、远程终端、主机状态、用量统计、pi 扩展管理、断线重连补发、Android 应用内更新 |
 
 ## 环境与检查
 
@@ -51,7 +51,7 @@ bun run pier-cli
 > /help             # 按 Tab 补全命令、模型、思考等级、Agent、子命令和目录，以及会话、工作区、设备、分叉点、选项的编号（有多个候选时列在输入行上方）
 ```
 
-调试时 `bun run faux-host --agents` 会同时提供电脑上的 Claude Code 与 Codex（真实会话，会消耗额度）；`npx tsx packages/host/scripts/live-agent-check.ts claude-code [模型]` 用真实 CLI 走一遍创建、流式输出、审批、重命名、重新打开与分叉。
+调试时 `bun run faux-host --agents` 会同时提供电脑上的 Claude Code 与 Codex（真实会话，会消耗额度）；`npx tsx packages/host/scripts/live-agent-check.ts claude-code [模型]` 用真实 CLI 走一遍创建、流式输出、审批、重命名、重新打开与分叉。`npx tsx packages/host/scripts/live-handoff-check.ts [--chain] [--ask] <agent>...` 把一段对话以原生格式交给真实的 Agent（pi、Claude Code、Codex、OpenCode），打印每个 Agent 读回的会话；`--ask` 再让它根据转换过来的历史回答一个问题（会调用模型），所需的环境变量见脚本开头的说明。
 
 ## 桌面端
 
@@ -114,6 +114,10 @@ packages/host/bin/pier-host --help
 3. `.github/workflows/release.yml` 会校验 tag、版本号以及该提交是否在 `main` 上，然后运行完整检查；接着在各平台 runner 上用 `tauri build` 打包桌面端安装包（deb / AppImage / dmg / NSIS；macOS 包为 ad-hoc 签名并校验签名，未公证；其他平台未签名），并用 `packages/host/scripts/smoke-sidecar.mjs` 冒烟测试安装包内置的 sidecar；Linux x64 / arm64 runner 还会用 `packages/host/scripts/build-host-release.mjs` 构建 Linux 单文件 Pier（内置 CLI、服务管理与桌面 AppImage），在没有 DISPLAY / WAYLAND_DISPLAY 的环境中进行冒烟测试；同时用 `expo prebuild` + Gradle 构建 Android APK（arm64-v8a / armeabi-v7a / x86_64）；最后创建 GitHub Release，附带桌面端安装包、更新包及其签名、独立 Host 压缩包、`latest.json`、Android APK、`latest-android.json` 和 `SHA256SUMS.txt`，发布说明取自 CHANGELOG。版本号带 `-` 后缀（如 `0.1.0-rc.1`）时标记为 prerelease。
 
 打 tag 之前可以先在 `main` 上手动触发一次试运行：`gh workflow run release.yml --ref main`。它会构建并冒烟测试全部产物（上传为 workflow artifacts），但跳过 tag 校验和发布。
+
+CI 与 Release 共用 `.github/actions/setup-workspace`，按操作系统、架构、Node/Bun 版本和 `bun.lock` 缓存已安装依赖，恢复后仍执行冻结锁文件安装。缓存紧接安装保存，避免把 Android 编译中间文件带入依赖缓存。桌面 Release 另外缓存 Rust 依赖编译结果；Android 使用 Gradle 的依赖缓存与 `--build-cache`，并行执行可独立构建的模块。Linux 单文件包直接在对应的桌面 runner 上构建和验证，无需等待 macOS / Windows 打包完成。
+
+GitHub 的 tag 缓存不能跨 tag 复用，因此首次启用缓存，或升级 Rust / Android 原生依赖后，在 `main` 上运行上述 Release 试运行来预热；后续 tag 可读取 `main` 的缓存。首次构建仍需完整编译，runner 排队时间也不会被缓存消除。比较耗时时应分别查看排队、缓存恢复和实际构建步骤。
 
 **pi 版本**：Pier 不再编译、固定或随版本发布 pi。和 Claude Code、Codex 一样，pi 是用户自己的安装（pi 官方安装程序、npm、bun 等），用户用 `pi update` 自己更新；Host 在运行时从这份安装加载 pi 的 SDK（`packages/host/src/pi/sdk.ts`）。因此：
 

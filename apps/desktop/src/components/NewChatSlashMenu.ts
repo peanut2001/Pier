@@ -6,8 +6,11 @@ import { useSlashMenuState } from "./SlashMenu.tsx";
 
 const NO_RUNTIMES: AgentRuntimeInfo[] = [];
 
-/** Share the selected computer's runtime catalog between the agent picker and slash menu. */
-export function useNewChatRuntimes(workspaceId: string | undefined): AgentRuntimeInfo[] {
+/**
+ * The agent runtimes of a workspace's computer, shared by the agent pickers (new chat and session
+ * composers) and the new-chat slash menu.
+ */
+export function useAgentRuntimes(workspaceId: string | undefined): AgentRuntimeInfo[] {
 	const store = useStore();
 	const node = useAppState((s) => (workspaceId ? s.workspaceNodes[workspaceId] : undefined) ?? LOCAL_NODE);
 	const online = useAppState((s) => s.nodes[node]?.connection === "open");
@@ -52,10 +55,10 @@ export function useNewChatSlashMenu(
 	const capabilities = runtimes.find((entry) => entry.id === runtime && entry.available)?.capabilities;
 	const list = useMemo<CommandList>(
 		() => ({
-			// There is no history to compact or fork on the new-chat screen.
+			// There is no history to compact, fork or hand off on the new-chat screen.
 			commands: workspaceId
 				? builtinCommands(capabilities, runtime).filter(
-						(command) => command.name !== "compact" && command.name !== "fork",
+						(command) => command.name !== "compact" && command.name !== "fork" && command.name !== "handoff",
 					)
 				: [],
 			known: false,

@@ -51,6 +51,7 @@ import {
 	type GitStatus,
 	type GitWorktreeAddResult,
 	type GitWorktreeInfo,
+	type HandoffInfo,
 	type HostDirectoryListing,
 	type HostInfo,
 	type HostStats,
@@ -79,6 +80,7 @@ import {
 	type SessionCleanupResult,
 	type SessionCommandInfo,
 	type SessionContextInfo,
+	type SessionImage,
 	type SessionProgressState,
 	type SessionSnapshot,
 	type SessionSummary,
@@ -87,6 +89,7 @@ import {
 	type TerminalInfo,
 	type ThinkingLevel,
 	ThinkingLevelSchema,
+	type TranscriptPage,
 	UiResponseSchema,
 	type WorkspaceFileBytes,
 	type WorkspaceFileContent,
@@ -97,6 +100,12 @@ import {
 	type WorkspacePathTransferResult,
 	type WorkspaceUploadStart,
 } from "./domain.ts";
+import {
+	ImageStudioMethodSchemas,
+	type StudioImage,
+	type StudioModelOption,
+	type StudioProvider,
+} from "./image-studio.ts";
 import type { HostPorts, PortForward } from "./ports.ts";
 import type { HostProcesses } from "./processes.ts";
 import {
@@ -125,6 +134,8 @@ const GitBranchName = z
 /** Agent runtime id (1.22), e.g. `pi`, `claude-code`, `codex`. */
 const RuntimeId = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
 const SessionRef = { sessionId: Id };
+/** Recent transcript messages a snapshot needs at least (1.85). */
+const TranscriptTail = z.number().int().positive().max(10_000);
 const Text = z.string().max(1_000_000);
 const Images = z.array(ImageInputSchema).max(16).optional();
 /** Key path into a settings object; prototype keys are rejected. */
@@ -151,6 +162,7 @@ export const ClientInfoSchema = z.object({
 export const MethodParamsSchemas = {
 	...ResourceMethodSchemas,
 	...SpeechMethodSchemas,
+	...ImageStudioMethodSchemas,
 	"host.processes": z.object({}).optional(),
 	/** Signal one process, after verifying that its PID still has the listed start identity. */
 	"host.killProcess": z.object({
@@ -241,6 +253,11 @@ export const MethodParamsSchemas = {
 		token: z.string().max(512).optional(),
 		/** Merge streaming text deltas that arrive within this window (ms). 0 disables merging. */
 		coalesceMs: z.number().int().min(0).max(1000).optional(),
+		/**
+		 * Send larger images in transcript messages as references (1.85): `data` empty, `ref` set
+		 * (`ImageRef`), fetched with `session.image` when shown. Older hosts ignore it.
+		 */
+		imageRefs: z.boolean().optional(),
 	}),
 	"host.info": z.object({}).optional(),
 	/** Bounded, sanitized diagnostic output of this Host process (1.55). */
@@ -250,6 +267,8 @@ export const MethodParamsSchemas = {
 	 * a workspace on another computer. Omit `path` for the user's home directory.
 	 */
 	"host.listDirectories": z.object({ path: z.string().min(1).max(4096).optional() }).optional(),
+	/** Logical drive roots visible to the Windows host user (1.82). */
+	"host.listDrives": z.object({}).optional(),
 	/** Host file transfers outside registered workspaces (1.57). File paths are relative to directory. */
 	"host.files": z.object({ directory: z.string().min(1).max(4096).optional() }),
 	"host.readBytes": z.object({
@@ -605,6 +624,22 @@ export const MethodParamsSchemas = {
 	 * the message and everything after it leave the conversation, and the next prompt continues there.
 	 */
 	"session.rewind": z.object({ ...SessionRef, entryId: Id }),
+	/**
+	 * Continue a session with another agent (1.81): create a session of `runtime` (default pi) in the
+	 * workspace, named after the source, whose first message carries a record of the source session
+	 * and the state of the workspace. The source session must not be running.
+	 *
+	 * `mode` (1.87): `native` (the default where the runtime has `nativeHandoff`) gives the new session
+	 * the source's conversation in the runtime's own session format, and falls back to a record when
+	 * the conversation cannot be converted; `record` always uses a record. Older hosts ignore it.
+	 */
+	"session.handoff": z.object({
+		workspaceId: Id,
+		sessionId: Id,
+		runtime: RuntimeId.optional(),
+		name: z.string().min(1).max(200).optional(),
+		mode: z.enum(["native", "record"]).optional(),
+	}),
 	"session.rename": z.object({ ...SessionRef, name: z.string().min(1).max(200) }),
 	"session.subscribe": z.object({
 		...SessionRef,
@@ -613,6 +648,8 @@ export const MethodParamsSchemas = {
 		 * `session.open` would), which saves the client a round trip. Older hosts ignore it.
 		 */
 		workspaceId: Id.optional(),
+		/** Allow a read-only session.preview before the subscription response while opening (1.88). */
+		preview: z.boolean().optional(),
 		/** Last seq the client has applied. Only honored together with a matching `epoch`. */
 		sinceSeq: z.number().int().nonnegative().optional(),
 		/** Event-log epoch the `sinceSeq` belongs to (from a previous subscribe result or snapshot). */
@@ -623,9 +660,30 @@ export const MethodParamsSchemas = {
 		 * carries only the messages after it (`messagesFrom`).
 		 */
 		known: z.object({ count: z.number().int().positive(), fingerprint: z.string().min(1).max(64) }).optional(),
+		/**
+		 * Recent messages a snapshot needs at least (1.85): a longer transcript leaves out the
+		 * messages before them (`omittedMessages`), which `session.messages` reads. Older hosts
+		 * ignore it and send the whole transcript.
+		 */
+		tail: TranscriptTail.optional(),
 	}),
 	"session.unsubscribe": z.object(SessionRef),
-	"session.snapshot": z.object(SessionRef),
+	/** `tail` as in `session.subscribe` (1.85). */
+	"session.snapshot": z.object({ ...SessionRef, tail: TranscriptTail.optional() }),
+	/**
+	 * Messages of the transcript before index `before` (1.85), for a client whose snapshot left them
+	 * out: at most about `limit` of them (default 100), starting where no tool result is cut off from
+	 * its call. `fingerprint` is that of the message at `before` the client has (`messageFingerprint`);
+	 * when the transcript changed since, `CONFLICT`.
+	 */
+	"session.messages": z.object({
+		...SessionRef,
+		before: z.number().int().positive().max(10_000_000),
+		limit: z.number().int().positive().max(1000).optional(),
+		fingerprint: z.string().min(1).max(64).optional(),
+	}),
+	/** The data of an image a message carries as a reference (`ImageRef`, 1.85). */
+	"session.image": z.object({ ...SessionRef, ref: z.string().min(1).max(128) }),
 	/** Slash commands the session's agent runtime handles in `session.prompt` (1.5). */
 	"session.commands": z.object(SessionRef),
 	/** Reload extensions, skills, prompt templates, themes, and context files (1.5). */
@@ -678,6 +736,16 @@ export const MethodParamsSchemas = {
 		...SessionRef,
 		limit: z.number().int().positive().max(MAX_CONTEXT_LIMIT).nullable(),
 		asDefault: z.boolean().optional(),
+	}),
+	"session.setContextWindow": z.object({
+		...SessionRef,
+		contextWindow: z.number().int().positive().max(MAX_CONTEXT_LIMIT).nullable(),
+		asDefault: z.boolean().optional(),
+	}),
+	"model.setContextWindow": z.object({
+		provider: Id,
+		modelId: Id,
+		contextWindow: z.number().int().positive().max(MAX_CONTEXT_LIMIT),
 	}),
 	"model.setDefault": z.object({ provider: Id, modelId: Id }),
 
@@ -1031,12 +1099,20 @@ export function isMethodName(method: string): method is MethodName {
 
 /**
  * Methods that only the local desktop UI may call: managing who can reach this computer
- * (pairing, access configuration and changes to paired devices/computers). Read-only device,
+ * (access configuration and changes to paired devices/computers). Read-only device,
  * remote status and peer lists are available to paired devices since 1.55. A paired device is fully
  * trusted otherwise (1.10): it can manage workspaces and policies, edit files, and
- * configure models, providers, accounts, and extensions.
+ * configure models, providers, accounts, and extensions. Since 1.84 it may also generate a
+ * pairing code (`pairing.*`) and confirm the devices presenting that code; it could already do so
+ * by running `pier` here (in a terminal, or through an agent in a workspace it set to auto-approve).
  */
 export const LOCAL_ONLY_METHODS: ReadonlySet<MethodName> = new Set([
+	"imageStudio.listModels",
+	"imageStudio.providers",
+	"imageStudio.saveProvider",
+	"imageStudio.removeProvider",
+	"imageStudio.create",
+	"imageStudio.cancel",
 	"portForward.open",
 	"portForward.list",
 	"portForward.close",
@@ -1047,9 +1123,6 @@ export const LOCAL_ONLY_METHODS: ReadonlySet<MethodName> = new Set([
 	"browser.close",
 	"device.revoke",
 	"device.rename",
-	"pairing.start",
-	"pairing.cancel",
-	"pairing.respond",
 	"remote.configure",
 	"peer.pair",
 	"peer.update",
@@ -1084,6 +1157,12 @@ export interface SubscribeResult {
 }
 
 export interface MethodResults {
+	"imageStudio.listModels": StudioModelOption[];
+	"imageStudio.providers": StudioProvider[];
+	"imageStudio.saveProvider": StudioProvider[];
+	"imageStudio.removeProvider": StudioProvider[];
+	"imageStudio.create": StudioImage;
+	"imageStudio.cancel": { cancelled: boolean };
 	"speech.status": SpeechStatus;
 	"speech.configure": SpeechStatus;
 	"speech.transcribe": { text: string };
@@ -1139,6 +1218,7 @@ export interface MethodResults {
 	"host.info": HostInfo;
 	"host.logs": { lines: string[] };
 	"host.listDirectories": HostDirectoryListing;
+	"host.listDrives": { drives: string[] };
 	"host.files": WorkspaceFilesResult & { directory: string; parent?: string; separator: string };
 	"host.readBytes": WorkspaceFileBytes;
 	"host.uploadStart": WorkspaceUploadStart;
@@ -1212,10 +1292,17 @@ export interface MethodResults {
 	"session.forkPoints": { points: ForkPoint[] };
 	"session.fork": { session: SessionSummary; selectedText?: string };
 	"session.rewind": { session: SessionSummary };
+	"session.handoff": { session: SessionSummary; handoff: HandoffInfo };
 	"session.rename": { session: SessionSummary };
 	"session.subscribe": SubscribeResult;
 	"session.unsubscribe": { unsubscribed: boolean };
 	"session.snapshot": SessionSnapshot;
+	/**
+	 * Messages `start` to `before` of the transcript (1.85); `omittedUsage` sums up the messages
+	 * before `start` when there are any.
+	 */
+	"session.messages": TranscriptPage;
+	"session.image": SessionImage;
 	"session.commands": { commands: SessionCommandInfo[] };
 	"session.reload": { reloaded: true };
 	"session.prompt": { accepted: true };
@@ -1248,6 +1335,8 @@ export interface MethodResults {
 	"speed.set": { speed: CodexSpeed };
 	/** The session's context state after the change, and the runtime's default for new sessions. */
 	"contextLimit.set": { contextInfo: SessionContextInfo; defaultLimit?: number };
+	"session.setContextWindow": { contextInfo: SessionContextInfo; defaultWindow?: number };
+	"model.setContextWindow": { model: ModelInfo };
 	"model.setDefault": { defaultModel: DefaultModelRef };
 	"provider.list": ProviderListResult;
 	"provider.login": { flowId: string };

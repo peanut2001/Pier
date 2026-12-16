@@ -108,6 +108,11 @@
 	margin-top: 4px;
 }
 
+/* The agent picker sits next to the model picker on the right of the composer toolbar. */
+.dropdown-menu.up.agents {
+	width: 340px;
+}
+
 .dropdown-menu.up.workspaces {
 	left: 0;
 	right: auto;

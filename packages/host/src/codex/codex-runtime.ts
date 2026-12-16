@@ -1,24 +1,36 @@
-import { readFileSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
+	type AccountLine,
 	type AgentRuntimeInfo,
+	handoffDisplayText,
 	type ModelInfo,
 	PierProtocolError,
 	type ThinkingLevel,
 	type WorkspaceInfo,
 } from "@pier/protocol";
 import type { ManagedSession, ManagedSessionOptions } from "../managed-session.ts";
+import { codexRollout, rolloutName, uuidv7 } from "../native-handoff/codex.ts";
+import type { ImportConversation } from "../native-handoff/conversation.ts";
 import { findExecutable, probeVersion } from "../runtimes/executable.ts";
 import { AgentInstaller } from "../runtimes/installation.ts";
-import type { AgentRuntime, ForkResult, StoredSession, UsageRecord } from "../runtimes/types.ts";
+import type { AgentRuntime, ForkResult, SessionPreview, StoredSession, UsageRecord } from "../runtimes/types.ts";
 import { CodexAppServer } from "./app-server.ts";
-import { CODEX_CAPABILITIES, CodexSession, type CodexSessionHost, codexLimitConfig } from "./codex-session.ts";
-import { codexPolicy, convertTurns, storedSubagents, toModelInfo } from "./convert.ts";
-import { type CodexModelConfig, codexModelConfig, codexModelList, fetchProviderModels } from "./provider-models.ts";
+import { CODEX_CAPABILITIES, CodexSession, type CodexSessionHost, codexContextConfig } from "./codex-session.ts";
+import { codexPolicy, convertTurns, previewTurns, storedSubagents, toModelInfo } from "./convert.ts";
+import {
+	type CodexModelConfig,
+	codexGroupOverrides,
+	codexModelConfig,
+	codexModelList,
+	fetchProviderModels,
+	isYunlianGroup,
+} from "./provider-models.ts";
 import { CodexUsageReader } from "./usage.ts";
 
 export interface CodexRuntimeOptions {
+	accountLines?: readonly AccountLine[];
 	installationHome?: string;
 	managedDirectory?: string;
 	/** `codex` executable. Defaults to `PIER_CODEX_PATH`, then `codex` on `PATH`. */
@@ -177,7 +189,10 @@ export class CodexRuntime implements AgentRuntime {
 	private sessionHost(cwd: string): CodexSessionHost {
 		return {
 			server: () => this.server(),
+			configGeneration: () => this.modelsGeneration,
+			groupOverrides: (provider) => this.groupOverrides(cwd, provider),
 			model: (id) => this.models.get(cwd)?.list.find((m) => m.id === id),
+			selectableModel: async (id) => (await this.listModels(cwd)).find((m) => m.id === id),
 			defaultModel: () => this.models.get(cwd)?.list[0],
 			register: (session) => {
 				this.sessions.set(session.id, session);
@@ -195,6 +210,12 @@ export class CodexRuntime implements AgentRuntime {
 			version: async () => (await this.info()).version,
 			log: this.log,
 		};
+	}
+
+	private async groupOverrides(cwd: string, provider: unknown): Promise<Json> {
+		if (!isYunlianGroup(provider)) return {};
+		const { config } = await this.server().request<{ config: Json }>("config/read", { cwd });
+		return codexGroupOverrides(provider, config, this.options.accountLines);
 	}
 
 	/** Approximate number of prompts and replies in a rollout file (cached by size and mtime). */
@@ -227,6 +248,8 @@ export class CodexRuntime implements AgentRuntime {
 				limit: LIST_LIMIT,
 				sortKey: "updated_at",
 				sortDirection: "desc",
+				// An omitted filter hides conversations from groups used before the server started.
+				modelProviders: [],
 				sourceKinds: ["cli", "vscode", "exec", "appServer"],
 				...(cursor ? { cursor } : {}),
 			});
@@ -236,13 +259,14 @@ export class CodexRuntime implements AgentRuntime {
 				const name = typeof thread.name === "string" && thread.name ? thread.name : undefined;
 				sessions.push({
 					id: String(thread.id),
+					...(typeof thread.modelProvider === "string" ? { modelProvider: thread.modelProvider } : {}),
 					...(path ? { path } : {}),
 					...(name ? { name } : {}),
 					cwd: typeof thread.cwd === "string" ? thread.cwd : workspace.path,
 					created: new Date(Number(thread.createdAt ?? 0) * 1000),
 					modified: new Date(Number(thread.updatedAt ?? thread.createdAt ?? 0) * 1000),
 					messageCount: this.messageCount(path),
-					firstMessage: String(thread.preview ?? "").slice(0, 200),
+					firstMessage: handoffDisplayText(String(thread.preview ?? "")).slice(0, 200),
 					...(typeof thread.forkedFromId === "string" ? { parentSessionPath: thread.forkedFromId } : {}),
 				});
 			}
@@ -260,14 +284,16 @@ export class CodexRuntime implements AgentRuntime {
 		const workspace = options.workspace();
 		await this.listModels(workspace.path).catch(() => []);
 		const policy = codexPolicy(workspace.policy);
+		const generation = this.modelsGeneration;
 		const response = await this.server().request<Json>("thread/start", {
 			cwd: workspace.path,
 			approvalPolicy: policy.approvalPolicy,
 			sandbox: policy.sandbox,
-			...codexLimitConfig(options.contextLimit),
+			...codexContextConfig(options.contextLimit, options.contextWindow),
 		});
 		const model = this.threadModel(workspace.path, response.model);
 		return CodexSession.start(options, this.sessionHost(workspace.path), {
+			generation,
 			thread: (response.thread ?? {}) as Json,
 			...(model ? { model } : {}),
 			effort: (response.reasoningEffort as string | null | undefined) ?? null,
@@ -308,24 +334,47 @@ export class CodexRuntime implements AgentRuntime {
 		return { of: (threadId) => reports.get(threadId), stop };
 	}
 
-	async open(options: ManagedSessionOptions, stored: StoredSession): Promise<ManagedSession> {
+	async open(options: ManagedSessionOptions, stored: StoredSession, preview?: SessionPreview): Promise<ManagedSession> {
 		const workspace = options.workspace();
-		await this.listModels(workspace.path).catch(() => []);
 		const policy = codexPolicy(workspace.policy);
 		const usage = this.captureTokenUsage();
+		let opening = true;
 		try {
+			// Codex can read the recent text of indexed threads before it resumes them.
+			// Neither missing summaries nor a late answer should delay or replace the snapshot.
+			if (preview) {
+				void this.server()
+					.request<{ data?: Json[] }>("thread/turns/list", {
+						threadId: stored.id,
+						itemsView: "summary",
+						sortDirection: "desc",
+						limit: 3,
+					})
+					.then(({ data }) => {
+						if (!opening || !data?.length) return;
+						const messages = previewTurns(data);
+						if (messages.length) preview(messages);
+					})
+					.catch(() => {});
+			}
+			// Resume already reports the thread's model. Provider discovery is only needed
+			// for the model picker and must not hold up a stored conversation.
+			void this.listModels(workspace.path).catch(() => {});
+			const generation = this.modelsGeneration;
+			const overrides = await this.groupOverrides(workspace.path, stored.modelProvider);
 			const response = await this.server().request<Json>("thread/resume", {
 				threadId: stored.id,
 				cwd: workspace.path,
 				approvalPolicy: policy.approvalPolicy,
 				sandbox: policy.sandbox,
 				excludeTurns: true,
-				...codexLimitConfig(options.contextLimit),
+				...codexContextConfig(options.contextLimit, options.contextWindow, overrides),
 			});
 			const thread = (response.thread ?? {}) as Json;
 			const turns = await this.readTurns(stored.id);
 			const tokenUsage = usage.of(stored.id);
 			return CodexSession.start(options, this.sessionHost(workspace.path), {
+				generation,
 				thread: { ...thread, name: thread.name ?? stored.name },
 				...(typeof response.model === "string" ? { model: response.model } : {}),
 				effort: (response.reasoningEffort as string | null | undefined) ?? null,
@@ -335,7 +384,62 @@ export class CodexRuntime implements AgentRuntime {
 				...(tokenUsage ? { tokenUsage } : {}),
 			});
 		} finally {
+			opening = false;
 			usage.stop();
+		}
+	}
+
+	/**
+	 * A new Codex thread holding the conversation (1.87): its rollout is written where Codex keeps
+	 * its own, then the thread is resumed like a stored one, which also adds it to Codex's index.
+	 */
+	async importConversation(options: ManagedSessionOptions, conversation: ImportConversation): Promise<ManagedSession> {
+		const workspace = options.workspace();
+		const [info, config] = await Promise.all([
+			this.info(),
+			this.server()
+				.request<{ config?: Json }>("config/read", { cwd: workspace.path })
+				.catch(() => undefined),
+		]);
+		const modelProvider = typeof config?.config?.model_provider === "string" ? config.config.model_provider : undefined;
+		const now = new Date();
+		const threadId = uuidv7(now.getTime());
+		const name = rolloutName(threadId, now);
+		const path = join(codexHome(this.options.env ?? process.env), "sessions", ...name.dir, name.file);
+		const lines = codexRollout(conversation, {
+			threadId,
+			cliVersion: info.version ?? "0.0.0",
+			...(modelProvider ? { modelProvider } : {}),
+			now: now.getTime(),
+		});
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, `${lines.join("\n")}\n`, { flag: "wx", mode: 0o600 });
+		let session: ManagedSession | undefined;
+		try {
+			session = await this.open(options, {
+				id: threadId,
+				...(modelProvider ? { modelProvider } : {}),
+				path,
+				cwd: workspace.path,
+				created: now,
+				modified: now,
+				messageCount: 0,
+				firstMessage: "",
+			});
+			const prompts = session.snapshot().messages.filter((m) => (m as { role?: unknown }).role === "user").length;
+			if (prompts < conversation.turns.length) {
+				throw new Error(`Codex read ${prompts} of the ${conversation.turns.length} converted prompts`);
+			}
+			return session;
+		} catch (error) {
+			if (session) {
+				await session.dispose("closed").catch(() => {});
+				await this.server()
+					.request("thread/archive", { threadId })
+					.catch(() => {});
+			}
+			rmSync(path, { force: true });
+			throw error;
 		}
 	}
 
@@ -361,6 +465,7 @@ export class CodexRuntime implements AgentRuntime {
 		const usage = this.captureTokenUsage();
 		let session: CodexSession;
 		try {
+			const generation = this.modelsGeneration;
 			const response = await this.server().request<Json>("thread/fork", {
 				threadId: source.id,
 				lastTurnId,
@@ -368,12 +473,13 @@ export class CodexRuntime implements AgentRuntime {
 				approvalPolicy: policy.approvalPolicy,
 				sandbox: policy.sandbox,
 				excludeTurns: true,
-				...codexLimitConfig(options.contextLimit),
+				...codexContextConfig(options.contextLimit, options.contextWindow),
 			});
 			const thread = (response.thread ?? {}) as Json;
 			const turns = await this.readTurns(String(thread.id));
 			const tokenUsage = usage.of(String(thread.id));
 			session = CodexSession.start(options, this.sessionHost(workspace.path), {
+				generation,
 				thread,
 				...(typeof response.model === "string" ? { model: response.model } : {}),
 				effort: (response.reasoningEffort as string | null | undefined) ?? null,
@@ -406,9 +512,9 @@ export class CodexRuntime implements AgentRuntime {
 		let pending = this.modelsPending.get(key);
 		if (!pending) {
 			const generation = this.modelsGeneration;
-			pending = this.loadModels(cwd)
+			pending = this.loadModels(cwd, generation)
 				.then((entry) => {
-					if (generation === this.modelsGeneration) this.models.set(key, entry);
+					if (generation === this.modelsGeneration) this.rememberModels(key, entry);
 					return entry;
 				})
 				.finally(() => {
@@ -419,7 +525,14 @@ export class CodexRuntime implements AgentRuntime {
 		return (await pending).list;
 	}
 
-	private async loadModels(cwd: string | undefined): Promise<ModelsEntry> {
+	private rememberModels(key: string, entry: ModelsEntry): void {
+		this.models.set(key, entry);
+		for (const session of this.sessions.values()) {
+			if (session.workspacePath === key) session.modelsChanged();
+		}
+	}
+
+	private async loadModels(cwd: string | undefined, generation: number): Promise<ModelsEntry> {
 		const config = await this.modelConfig(cwd);
 		const catalog = await this.catalogModels(config.providerId).catch(async (error) => {
 			if (!config.providerId) throw error;
@@ -430,6 +543,12 @@ export class CodexRuntime implements AgentRuntime {
 		let providerModels: string[] | undefined;
 		let ttl = MODELS_TTL_MS;
 		if (config.provider) {
+			// Expose local descriptions for the resumed model immediately. With zero TTL
+			// listModels (including model.set) still waits for the provider's actual list.
+			const key = cwd ?? "";
+			if (generation === this.modelsGeneration && !this.models.has(key)) {
+				this.rememberModels(key, { list: codexModelList(catalog, config), expires: 0, fromProvider: false });
+			}
 			try {
 				providerModels = await fetchProviderModels(config.provider, AbortSignal.timeout(PROVIDER_MODELS_TIMEOUT_MS));
 			} catch (error) {

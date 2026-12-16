@@ -13,7 +13,11 @@ import {
 	type EventFrame,
 	type ExtensionReloadSummary,
 	type ExtensionScope,
+	type HandoffBlock,
+	type HandoffInfo,
+	type HandoffSource,
 	type HostInfo,
+	handoffDisplayText,
 	isMethodName,
 	isProtocolCompatible,
 	type KnownMessages,
@@ -27,6 +31,7 @@ import {
 	PierProtocolError,
 	PROTOCOL_VERSION,
 	parseClientFrame,
+	parseHandoffPrompt,
 	type ResourceRuntime,
 	type ResponseFrame,
 	type WorkspaceInfo,
@@ -50,13 +55,21 @@ import {
 import { ContextLimitStore } from "./context-limits.ts";
 import { DiagnosticLog } from "./diagnostic-log.ts";
 import { GitService, samePath } from "./git.ts";
+import { buildHandoffRecord, buildNativeHandoffNote } from "./handoff.ts";
 import { HermesRuntime, type HermesRuntimeOptions } from "./hermes/hermes-runtime.ts";
-import { absoluteHostDirectory, listHostDirectories } from "./host-directories.ts";
+import { absoluteHostDirectory, listHostDirectories, listHostDrives } from "./host-directories.ts";
 import { hostFileTarget } from "./host-files.ts";
 import { HostProcessManager } from "./host-processes.ts";
 import { HostStatsSampler } from "./host-stats.ts";
-import { errorMessage, type ManagedSession } from "./managed-session.ts";
+import { ImageStudioService } from "./image-studio.ts";
+import { errorMessage, type ManagedSession, runtimeName } from "./managed-session.ts";
 import { ModelPriceSync } from "./model-price-sync.ts";
+import {
+	buildConversation,
+	closeTurns,
+	conversationCharacters,
+	fitConversation,
+} from "./native-handoff/conversation.ts";
 import { LoopbackRelays } from "./oauth-loopback.ts";
 import { OpenCodeRuntime, type OpenCodeRuntimeOptions, opencodeConfigDir } from "./opencode/opencode-runtime.ts";
 import { detectPackageManagers } from "./package-managers.ts";
@@ -85,11 +98,12 @@ import { PiRuntime } from "./pi/pi-runtime.ts";
 import { ProviderManager } from "./pi/providers.ts";
 import { PI_PATH_OVERRIDE, PiLoader } from "./pi/sdk.ts";
 import { PiSettingsFiles } from "./pi/settings-files.ts";
+import { setStreamIdleTimeoutLog } from "./pi/stream-idle-timeout.ts";
 import { LocalPortForwards } from "./ports/forwards.ts";
 import { HostPortSampler } from "./ports/listening.ts";
 import { ProgressStore } from "./progress-store.ts";
 import { realPathSync } from "./real-path.ts";
-import { RemoteAccess, type RemoteAccessOptions } from "./remote/remote-access.ts";
+import { type PairingCaller, RemoteAccess, type RemoteAccessOptions } from "./remote/remote-access.ts";
 import { AgentConfigFiles } from "./runtimes/agent-config.ts";
 import { ClaudePlugins } from "./runtimes/claude-plugins.ts";
 import { AgentInstaller, type AgentInstallerOptions, type InstallableRuntime } from "./runtimes/installation.ts";
@@ -97,6 +111,7 @@ import { configureInstallationPath } from "./runtimes/installation-path.ts";
 import { McpManager } from "./runtimes/mcp.ts";
 import { testMcp } from "./runtimes/mcp-client.ts";
 import { SkillManager } from "./runtimes/skills.ts";
+import type { AgentRuntime } from "./runtimes/types.ts";
 import { ScheduledTasks } from "./scheduled-tasks.ts";
 import { SessionArchiveStore } from "./session-archive.ts";
 import { SessionPool } from "./session-pool.ts";
@@ -121,7 +136,14 @@ import {
 import { transferWorkspacePath } from "./workspace-path-transfers.ts";
 import { WorkspaceUploads } from "./workspace-uploads.ts";
 
-export const PIER_HOST_VERSION = "0.3.20";
+export const PIER_HOST_VERSION = "0.3.34";
+
+/**
+ * With `deferPiLoad`, how long the Host waits for a request that needs pi before loading it
+ * unasked. Clients ask right after connecting (the desktop app with `provider.list`), so this
+ * mostly matters to hosts nobody uses yet; it leaves a slow desktop window time to connect.
+ */
+const PI_LOAD_DELAY_MS = 5000;
 
 /** Methods that need the pi SDK: model providers, the default model and pi packages. */
 const PI_METHODS: ReadonlySet<MethodName> = new Set<MethodName>([
@@ -133,6 +155,7 @@ const PI_METHODS: ReadonlySet<MethodName> = new Set<MethodName>([
 	"provider.saveCustom",
 	"provider.removeCustom",
 	"provider.probeModels",
+	"model.setContextWindow",
 	"model.setDefault",
 	"extension.list",
 	"extension.install",
@@ -164,17 +187,52 @@ function pierUserAgent(): string {
 	return `Pier/${PIER_HOST_VERSION}${system ? ` (${system})` : ""}`;
 }
 
+/** The source a handoff record names (1.81). */
+function handoffSourceOf(block: HandoffBlock): HandoffSource {
+	return {
+		sessionId: block.sessionId ?? "",
+		runtime: block.runtime,
+		...(block.title ? { title: block.title } : {}),
+		...(block.mode ? { mode: block.mode } : {}),
+	};
+}
+
+/** Context window assumed for a native handoff (1.87) when the target's default model does not say. */
+const DEFAULT_HANDOFF_WINDOW = 200_000;
+/** Bounds of the tokens a converted conversation may take. */
+const MIN_HANDOFF_BUDGET = 16_000;
+const MAX_HANDOFF_BUDGET = 160_000;
+/** Longest record of the turns of a converted conversation that did not fit. */
+const EARLIER_RECORD_CHARS = 24_000;
+
 /** Unauthenticated connections are closed after this long without a successful `host.hello`. */
 export const HELLO_TIMEOUT_MS = 10_000;
+
+/** Messages `session.messages` returns when the client does not say how many (1.85). */
+const DEFAULT_TRANSCRIPT_PAGE = 100;
+
+/**
+ * How long `session.abort` waits for the run to stop. Past it the request fails with `TIMEOUT`, so
+ * that the client says the agent did not stop instead of waiting until its own request times out.
+ */
+export const ABORT_WAIT_MS = 20_000;
 
 export interface PierHostOptions {
 	pierDir?: string;
 	/** A ready environment, or options to create one. */
 	env?: PiEnvironment | PiEnvironmentOptions;
+	/**
+	 * Do not wait for pi in `create` (the sidecar): load it when a request needs it, or
+	 * `PI_LOAD_DELAY_MS` later, so the Host listens and answers what needs no pi first.
+	 * Requests that need pi wait for it (see `PiEnvironment.deferLoad`).
+	 */
+	deferPiLoad?: boolean;
 	/** Token local clients must present in `host.hello`. Required for local connections. */
 	localToken: string;
 	uiTimeoutMs?: number;
 	idleTimeoutMs?: number;
+	/** How long `session.abort` waits for the run to stop (default {@link ABORT_WAIT_MS}). */
+	abortWaitMs?: number;
 	eventLogCapacity?: number;
 	sweepIntervalMs?: number;
 	/** Remote access overrides (tests, CLI flags). Saved settings live in config.json. */
@@ -276,6 +334,7 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"session.cleanup",
 	"session.fork",
 	"session.rewind",
+	"session.handoff",
 	"session.rename",
 	"session.prompt",
 	"session.steer",
@@ -289,6 +348,7 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"fast.set",
 	"speed.set",
 	"contextLimit.set",
+	"session.setContextWindow",
 	"ui.respond",
 	// Managing the computer (open to paired devices since 1.10).
 	"workspace.add",
@@ -309,6 +369,7 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"host.deletePath",
 	"host.transferPath",
 	"workspace.uploadFinish",
+	"model.setContextWindow",
 	"model.setDefault",
 	"provider.login",
 	"provider.logout",
@@ -355,10 +416,19 @@ const AUDITED_METHODS = new Set<MethodName>([
 	"git.pruneWorktrees",
 	// Opening a shell on this computer (1.18); what is typed into it is not recorded.
 	"terminal.open",
+	// Pairing new devices on behalf of this computer (1.84).
+	"pairing.start",
+	"pairing.cancel",
+	"pairing.respond",
 ]);
 
 /** `browser.remoteControl` operations recorded in the audit log (1.67). */
 const AUDITED_BROWSER_CONTROLS = new Set(["navigate", "newTab", "pick", "capture"]);
+
+/** The paired device behind a remote connection calling `pairing.*` (1.84); local windows are none. */
+function pairingCaller(connection: Connection): PairingCaller | undefined {
+	return connection.kind === "remote" && connection.device ? { connection, device: connection.device } : undefined;
+}
 
 function auditDetail(method: MethodName, params: Record<string, unknown>): Record<string, unknown> | undefined {
 	switch (method) {
@@ -398,6 +468,8 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 			return { taskId: params.taskId };
 		case "task.readRun":
 			return { runId: params.runId };
+		case "pairing.respond":
+			return { requestId: params.requestId, accept: params.accept };
 		case "runtime.install":
 			return { runtime: params.runtime, ...(params.source ? { source: params.source } : {}) };
 		case "runtime.setAutoUpdate":
@@ -435,6 +507,8 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 			return { speed: params.speed };
 		case "fast.set":
 			return { enabled: params.enabled };
+		case "session.setContextWindow":
+			return { contextWindow: params.contextWindow, ...(params.asDefault ? { asDefault: true } : {}) };
 		case "contextLimit.set":
 			return { limit: params.limit, ...(params.asDefault ? { asDefault: true } : {}) };
 		case "workspace.add":
@@ -443,6 +517,8 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 			return { workspaceId: params.workspaceId };
 		case "session.archive":
 			return { workspaceId: params.workspaceId, archived: params.archived };
+		case "session.handoff":
+			return { workspaceId: params.workspaceId, source: params.sessionId, runtime: params.runtime ?? "pi" };
 		case "session.cleanup":
 			return {
 				workspaceId: params.workspaceId,
@@ -506,6 +582,8 @@ function auditDetail(method: MethodName, params: Record<string, unknown>): Recor
 			};
 		case "workspace.uploadFinish":
 			return { uploadId: params.uploadId };
+		case "model.setContextWindow":
+			return { provider: params.provider, modelId: params.modelId, contextWindow: params.contextWindow };
 		case "model.setDefault":
 			return { provider: params.provider, modelId: params.modelId };
 		case "provider.login":
@@ -621,6 +699,7 @@ function toProtocolError(error: unknown): PierProtocolError {
  * to any number of connections, independent of the transport.
  */
 export class PierHost implements RequestHandler {
+	readonly imageStudio: ImageStudioService;
 	readonly speech: SpeechService;
 	readonly pierDir: string;
 	readonly config: ConfigStore;
@@ -666,9 +745,11 @@ export class PierHost implements RequestHandler {
 	private readonly uploads: WorkspaceUploads;
 	private readonly git = new GitService();
 	private readonly offUpdaterStatus: (() => void) | undefined;
+	private readonly offStreamIdleLog: () => void;
 	/** Running `peer.sshAdd` operations by `<connectionId>:<operationId>`. */
 	private readonly sshOperations = new Map<string, AbortController>();
 	private readonly sshAddOptions: PierHostOptions["sshAdd"];
+	private readonly abortWaitMs: number;
 	private shuttingDown = false;
 
 	private constructor(options: PierHostOptions, env: PiEnvironment) {
@@ -678,6 +759,7 @@ export class PierHost implements RequestHandler {
 		this.pierDir = options.pierDir ?? defaultPierDir();
 		mkdirSync(this.pierDir, { recursive: true, mode: 0o700 });
 		this.config = new ConfigStore(configPath(this.pierDir));
+		this.imageStudio = new ImageStudioService(join(this.pierDir, "image-studio.json"));
 		this.speech = new SpeechService(join(this.pierDir, "speech.json"));
 		this.env = env;
 		this.localToken = options.localToken;
@@ -686,9 +768,14 @@ export class PierHost implements RequestHandler {
 			options.log?.(message);
 		};
 		this.log = log;
+		this.abortWaitMs = options.abortWaitMs ?? ABORT_WAIT_MS;
+		this.offStreamIdleLog = setStreamIdleTimeoutLog(log);
 		this.sessionTitles = options.sessionTitles !== false;
 		this.progress = new ProgressStore(progressDir(this.pierDir), log);
 		const agents = options.agents ?? {};
+		const accountLines =
+			options.accountLines ??
+			(options.accountSite ? [{ id: "custom", name: "自定义站点", url: options.accountSite }] : YUNLIAN_LINES);
 		const managedDirectory = join(this.pierDir, "agents");
 		const installationHome = options.agentInstaller?.homeDirectory;
 		const nativeRuntimes = {
@@ -699,7 +786,7 @@ export class PierHost implements RequestHandler {
 			codex:
 				agents.codex === false
 					? undefined
-					: new CodexRuntime({ log, managedDirectory, installationHome, ...agents.codex }),
+					: new CodexRuntime({ log, managedDirectory, installationHome, accountLines, ...agents.codex }),
 		};
 		const opencode =
 			agents.opencode === false ? undefined : new OpenCodeRuntime({ installationHome, ...agents.opencode });
@@ -718,6 +805,7 @@ export class PierHost implements RequestHandler {
 			trashDir: sessionTrashDir(this.pierDir),
 			archive: new SessionArchiveStore(archivedSessionsPath(this.pierDir), log),
 			contextLimits: new ContextLimitStore(contextLimitsPath(this.pierDir), log),
+			contextWindows: new ContextLimitStore(join(this.pierDir, "context-windows.json"), log),
 			progress: this.progress,
 			...(options.uiTimeoutMs === undefined ? {} : { uiTimeoutMs: options.uiTimeoutMs }),
 			...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
@@ -815,6 +903,10 @@ export class PierHost implements RequestHandler {
 					this.broadcast({ type: "provider.changed" });
 				});
 		});
+		// Clients that connected meanwhile saw `piLoading`: tell them it failed too (`host.info`).
+		env.onDeferredLoadEnded((loaded) => {
+			if (!loaded && !this.shuttingDown) this.broadcast({ type: "runtime.changed", runtime: "pi" });
+		});
 		this.packageCatalog = new PackageCatalog({ userAgent: pierUserAgent(), log, ...options.packageCatalog });
 		this.settings = new PiSettingsFiles(env.agentDir);
 		this.agentConfig = new AgentConfigFiles({
@@ -857,9 +949,7 @@ export class PierHost implements RequestHandler {
 			authorizeCallback: options.authorizeCallback,
 		});
 		this.account = new AccountManager(this.newapi, {
-			lines:
-				options.accountLines ??
-				(options.accountSite ? [{ id: "custom", name: "自定义站点", url: options.accountSite }] : YUNLIAN_LINES),
+			lines: accountLines,
 			file: accountPath(this.pierDir),
 			log,
 		});
@@ -921,9 +1011,13 @@ export class PierHost implements RequestHandler {
 		const env =
 			options.env instanceof PiEnvironment
 				? options.env
-				: await PiEnvironment.create({ loader: new PiLoader({ log: options.log }), ...options.env });
+				: options.deferPiLoad
+					? PiEnvironment.unloaded({ loader: new PiLoader({ log: options.log }), ...options.env })
+					: await PiEnvironment.create({ loader: new PiLoader({ log: options.log }), ...options.env });
 		const host = new PierHost(options, env);
-		await host.providers.fillCapabilities().catch(() => 0);
+		// A pi loaded later fills them in when it loads (`env.onLoaded`).
+		if (env.loaded) await host.providers.fillCapabilities().catch(() => 0);
+		if (options.deferPiLoad) host.loadPiSoon();
 		host.pool.startSweeper();
 		await host.remote.apply();
 		host.tasks.start();
@@ -931,6 +1025,14 @@ export class PierHost implements RequestHandler {
 		host.piInstaller.startAutoUpdates();
 		if (options.agents?.codex !== false) void host.agentInstaller.repairInstallations();
 		return host;
+	}
+
+	/**
+	 * Load pi when a request needs it, or `PI_LOAD_DELAY_MS` from now (see `deferPiLoad`); no-op
+	 * when it is loaded, loading or not installed. Also after the PATH changed: pi may be in it now.
+	 */
+	loadPiSoon(): void {
+		if (!this.shuttingDown) this.env.deferLoad(PI_LOAD_DELAY_MS);
 	}
 
 	info(): HostInfo {
@@ -941,6 +1043,7 @@ export class PierHost implements RequestHandler {
 			protocolVersion: PROTOCOL_VERSION,
 			platform: platform(),
 			piVersion: this.env.version ?? "",
+			...(this.env.loading ? { piLoading: true } : {}),
 			agentDir: this.env.agentDir,
 			...(this.terminals.supported ? { terminals: true } : {}),
 		};
@@ -1004,6 +1107,7 @@ export class PierHost implements RequestHandler {
 	}
 
 	disconnected(connection: Connection): void {
+		this.imageStudio.cancel(connection.connectionId);
 		this.speech.cancel(connection.connectionId);
 		this.portForwards.connectionClosed(connection);
 		this.browsers.connectionClosed(connection);
@@ -1011,6 +1115,7 @@ export class PierHost implements RequestHandler {
 		this.browserControllers.connectionClosed(connection);
 		this.tunnels.connectionClosed(connection);
 		this.connections.delete(connection);
+		this.remote.connectionClosed(connection);
 		this.providers.connectionClosed(connection.connectionId);
 		this.newapi.connectionClosed(connection.connectionId);
 		this.loopback.connectionClosed(connection.connectionId);
@@ -1113,6 +1218,175 @@ export class PierHost implements RequestHandler {
 		const workspace = this.config.getWorkspace(workspaceId);
 		if (!workspace) throw new PierProtocolError("NOT_FOUND", `Workspace ${workspaceId} not found`);
 		return workspace;
+	}
+
+	/**
+	 * `session.handoff` (1.81): a new session of `runtime` that continues `sessionId`. With
+	 * `mode: "native"` (1.87, the default for runtimes with `nativeHandoff`) the new session holds the
+	 * source's conversation in its own format and its first message carries a short note; when the
+	 * conversation cannot be converted, or with `mode: "record"`, its first message carries a record of
+	 * the source session and of the workspace instead.
+	 */
+	private async handoffSession(
+		params: ParsedMethodParams<"session.handoff">,
+	): Promise<{ session: ManagedSession; handoff: HandoffInfo }> {
+		const workspace = this.requireWorkspace(params.workspaceId);
+		const source = await this.pool.open(workspace, { sessionId: params.sessionId });
+		if (source.busy) {
+			throw new PierProtocolError(
+				"CONFLICT",
+				"The session is still running or waiting for an answer; let it finish or stop it before handing it off",
+			);
+		}
+		const target = this.pool.runtime(params.runtime);
+		const snapshot = source.snapshot();
+		const title = (snapshot.session.name?.trim() || snapshot.session.firstMessage.trim()).slice(0, 200) || undefined;
+		const [git, commits] = await Promise.all([
+			this.git.status(workspace.path).catch(() => undefined),
+			this.git
+				.log(workspace.path, 5)
+				.then((result) => result.commits)
+				.catch(() => undefined),
+		]);
+		const agent = runtimeName(source.runtimeId);
+		const from: HandoffSource = { sessionId: source.id, runtime: source.runtimeId, ...(title ? { title } : {}) };
+		const name = params.name ?? `接续：${(title ?? "未命名会话").replace(/^(?:接续：)+/, "")}`.slice(0, 200);
+		let fallbackReason: string | undefined;
+		const nativeSupported = !!target.capabilities.nativeHandoff && !!target.importConversation;
+		if (params.mode === "native" && !nativeSupported) {
+			fallbackReason = `${target.name} cannot take a conversation in its own format`;
+		}
+		if (params.mode !== "record" && nativeSupported) {
+			const info = await target.info();
+			if (!info.available) {
+				throw new PierProtocolError("CONFLICT", info.reason ?? `${target.name} is not available on this computer`);
+			}
+			const conversation = buildConversation({
+				messages: snapshot.messages,
+				source: { runtime: source.runtimeId, agent, sessionId: source.id, ...(title ? { title } : {}) },
+				cwd: workspace.path,
+			});
+			if (conversation.turns.length) {
+				try {
+					fitConversation(conversation, {
+						budget: await this.handoffBudget(target, workspace.path),
+						record: (messages) => {
+							const record = buildHandoffRecord({
+								agent,
+								sessionId: source.id,
+								...(title ? { title } : {}),
+								messages,
+								workspacePath: workspace.path,
+								scope: "earlier",
+								maxChars: EARLIER_RECORD_CHARS,
+							});
+							return { body: record.body, omittedTurns: record.omittedTurns };
+						},
+					});
+					closeTurns(conversation);
+					const session = await this.pool.importConversation(workspace, target.id, conversation, name);
+					const native: HandoffSource = { ...from, mode: "native" };
+					session.setPendingHandoff(native, {
+						runtime: source.runtimeId,
+						sessionId: source.id,
+						...(title ? { title } : {}),
+						mode: "native",
+						body: buildNativeHandoffNote({
+							agent,
+							sessionId: source.id,
+							...(title ? { title } : {}),
+							workspacePath: workspace.path,
+							...(git ? { git } : {}),
+							...(commits?.length ? { commits } : {}),
+							summarizedTurns: conversation.summarizedTurns,
+						}),
+					});
+					return {
+						session,
+						handoff: {
+							source: native,
+							mode: "native",
+							turns: conversation.totalTurns,
+							nativeTurns: conversation.turns.length,
+							shortenedTurns: conversation.summarizedTurns,
+							omittedTurns: conversation.omittedTurns,
+							characters: conversationCharacters(conversation),
+						},
+					};
+				} catch (error) {
+					fallbackReason = errorMessage(error);
+					this.log(`handing ${source.id} to ${target.id} in its own format failed: ${fallbackReason}`);
+				}
+			}
+		}
+		const record = buildHandoffRecord({
+			agent,
+			sessionId: source.id,
+			...(title ? { title } : {}),
+			messages: snapshot.messages,
+			...(snapshot.errorMessage ? { errorMessage: snapshot.errorMessage } : {}),
+			workspacePath: workspace.path,
+			...(git ? { git } : {}),
+			...(commits?.length ? { commits } : {}),
+		});
+		const session = await this.pool.create(workspace, name, params.runtime);
+		session.setPendingHandoff(from, {
+			runtime: source.runtimeId,
+			sessionId: source.id,
+			...(title ? { title } : {}),
+			body: record.body,
+		});
+		return {
+			session,
+			handoff: {
+				source: from,
+				mode: "record",
+				turns: record.turns,
+				shortenedTurns: record.shortenedTurns,
+				omittedTurns: record.omittedTurns,
+				characters: record.body.length,
+				...(fallbackReason ? { fallbackReason } : {}),
+			},
+		};
+	}
+
+	/**
+	 * Tokens a converted conversation may take in `runtime`'s context (1.87): half the window of the
+	 * model its new sessions start with, so that the work that follows has room.
+	 */
+	private async handoffBudget(runtime: AgentRuntime, cwd: string): Promise<number> {
+		const defaults = await runtime.newSessionDefaults(cwd).catch(() => undefined);
+		const window = defaults?.model?.contextWindow ?? DEFAULT_HANDOFF_WINDOW;
+		return Math.max(MIN_HANDOFF_BUDGET, Math.min(MAX_HANDOFF_BUDGET, Math.floor(window / 2)));
+	}
+
+	/**
+	 * Stop a session's run and wait for it, but no longer than `abortWaitMs`: an agent that does not
+	 * stop by then (a step its runtime cannot interrupt) keeps stopping in the background, and the
+	 * request fails with `TIMEOUT` instead of leaving the client waiting without an answer.
+	 */
+	private async abortSession(session: ManagedSession): Promise<void> {
+		const stopping = session.abort();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const late = new Promise<"late">((resolve) => {
+			timer = setTimeout(() => resolve("late"), this.abortWaitMs);
+		});
+		try {
+			if ((await Promise.race([stopping, late])) !== "late") return;
+		} finally {
+			clearTimeout(timer);
+		}
+		const seconds = Math.round(this.abortWaitMs / 100) / 10;
+		this.log(`session ${session.id} (${session.runtimeId}): still ${session.state} ${seconds} s after a stop request`);
+		const id = session.id;
+		stopping.then(
+			() => this.log(`session ${id} (${session.runtimeId}): stopped late, now ${session.state}`),
+			(error: unknown) => this.log(`session ${id} (${session.runtimeId}): stopping failed: ${errorMessage(error)}`),
+		);
+		throw new PierProtocolError(
+			"TIMEOUT",
+			`已请求停止，但 Agent 在 ${seconds} 秒内没有停下。它停下后会话会自动更新；一直停不下时，可以重启会话所在电脑上的 Pier Host。`,
+		);
 	}
 
 	/**
@@ -1228,8 +1502,9 @@ export class PierHost implements RequestHandler {
 		sinceSeq?: number,
 		epoch?: string,
 		known?: KnownMessages,
+		tail?: number,
 	) {
-		const pending = session.subscribe(ctx.connection, sinceSeq, epoch, known);
+		const pending = session.subscribe(ctx.connection, sinceSeq, epoch, known, tail);
 		ctx.connection.subscriptions.add(session);
 		ctx.after(pending.start);
 		return pending.result;
@@ -1424,6 +1699,7 @@ export class PierHost implements RequestHandler {
 				ctx.connection.authenticated = true;
 				ctx.connection.client = params.client;
 				ctx.connection.setCoalesceWindow(params.coalesceMs ?? 0);
+				ctx.connection.imageRefs = params.imageRefs === true;
 				return {
 					protocolVersion: PROTOCOL_VERSION,
 					host: this.info(),
@@ -1434,6 +1710,7 @@ export class PierHost implements RequestHandler {
 			"host.info": () => this.info(),
 			"host.logs": () => ({ lines: this.diagnostics.read() }),
 			"host.listDirectories": (_ctx, params) => listHostDirectories(params?.path),
+			"host.listDrives": () => listHostDrives(),
 			"host.files": async (_ctx, params) => {
 				const target = hostFileTarget(params.directory);
 				const { directory } = target;
@@ -1821,21 +2098,38 @@ export class PierHost implements RequestHandler {
 				return result;
 			},
 			"session.forkPoints": async (_ctx, params) => ({
-				points: await this.pool.require(params.sessionId).forkPoints(),
+				// A handoff record is context, not what the user wrote (1.81).
+				points: (await this.pool.require(params.sessionId).forkPoints()).map((point) => ({
+					...point,
+					text: handoffDisplayText(point.text),
+				})),
 			}),
 			"session.fork": async (_ctx, params) => {
 				const source = this.pool.require(params.sessionId);
 				const { session, selectedText } = await this.pool.fork(source, params.entryId, params.position ?? "before");
+				// Forking before a message that carried a handoff record keeps the record for the fork's
+				// first message (1.81).
+				const parsed = selectedText === undefined ? undefined : parseHandoffPrompt(selectedText);
+				if (parsed?.handoff) session.setPendingHandoff(handoffSourceOf(parsed.handoff), parsed.handoff);
 				this.broadcast({ type: "session.listChanged", workspaceId: session.workspaceId });
-				return selectedText === undefined
+				return parsed === undefined
 					? { session: session.summary() }
-					: { session: session.summary(), selectedText };
+					: { session: session.summary(), selectedText: parsed.text };
 			},
 			"session.rewind": async (_ctx, params) => {
 				const session = this.pool.require(params.sessionId);
+				const points = await (async () => session.forkPoints())().catch(() => []);
+				const handoff = parseHandoffPrompt(points.find((p) => p.entryId === params.entryId)?.text ?? "").handoff;
 				await session.rewind(params.entryId);
+				// Going back before the message that carried a handoff record sends it again with the next one.
+				if (handoff) session.setPendingHandoff(handoffSourceOf(handoff), handoff);
 				this.broadcast({ type: "session.listChanged", workspaceId: session.workspaceId });
 				return { session: session.summary() };
+			},
+			"session.handoff": async (_ctx, params) => {
+				const { session, handoff } = await this.handoffSession(params);
+				this.broadcast({ type: "session.listChanged", workspaceId: session.workspaceId });
+				return { session: session.summary(), handoff };
 			},
 			"session.rename": async (_ctx, params) => {
 				const summary = await this.pool.require(params.sessionId).rename(params.name);
@@ -1846,16 +2140,35 @@ export class PierHost implements RequestHandler {
 				let session = this.pool.get(params.sessionId);
 				if (!session && params.workspaceId) {
 					// Opening and subscribing in one request saves the client a round trip (1.63).
-					session = await this.pool.open(this.requireWorkspace(params.workspaceId), { sessionId: params.sessionId });
 					const device = ctx.connection.device;
-					if (device) {
+					let recorded = false;
+					const recordOpen = () => {
+						if (!device || recorded) return;
+						recorded = true;
 						this.remote.record({
 							event: "session.open",
 							deviceId: device.id,
 							deviceName: device.name,
 							sessionId: params.sessionId,
 						});
-					}
+					};
+					const preview =
+						params.preview && !params.known && !params.epoch
+							? (messages: unknown[]) => {
+									recordOpen();
+									ctx.connection.send({
+										type: "evt",
+										sessionId: params.sessionId,
+										event: { type: "session.preview", messages },
+									});
+								}
+							: undefined;
+					session = await this.pool.open(
+						this.requireWorkspace(params.workspaceId),
+						{ sessionId: params.sessionId },
+						preview,
+					);
+					recordOpen();
 				}
 				return this.subscribeConnection(
 					ctx,
@@ -1863,6 +2176,7 @@ export class PierHost implements RequestHandler {
 					params.sinceSeq,
 					params.epoch,
 					params.known,
+					params.tail,
 				);
 			},
 			"session.unsubscribe": (ctx, params) => {
@@ -1871,7 +2185,21 @@ export class PierHost implements RequestHandler {
 				ctx.connection.subscriptions.delete(session);
 				return { unsubscribed: session.unsubscribe(ctx.connection.connectionId) };
 			},
-			"session.snapshot": (_ctx, params) => this.pool.require(params.sessionId).snapshot(),
+			"session.snapshot": (ctx, params) =>
+				this.pool.require(params.sessionId).snapshot(undefined, {
+					...(params.tail ? { tail: params.tail } : {}),
+					...(ctx.connection.imageRefs ? { imageRefs: true } : {}),
+				}),
+			"session.messages": (ctx, params) =>
+				this.pool
+					.require(params.sessionId)
+					.messagesBefore(
+						params.before,
+						params.limit ?? DEFAULT_TRANSCRIPT_PAGE,
+						params.fingerprint,
+						ctx.connection.imageRefs,
+					),
+			"session.image": (_ctx, params) => this.pool.require(params.sessionId).image(params.ref),
 			"session.commands": async (_ctx, params) => ({
 				commands: await this.pool.require(params.sessionId).commands(),
 			}),
@@ -1883,7 +2211,9 @@ export class PierHost implements RequestHandler {
 			"session.prompt": async (_ctx, params) => {
 				const session = this.pool.require(params.sessionId);
 				const { name, firstMessage } = session.summary();
-				await session.prompt(params.text, params.images, params.streamingBehavior);
+				const prompt = session.withPendingHandoff(params.text);
+				await session.prompt(prompt.text, params.images, params.streamingBehavior);
+				prompt.sent();
 				if (this.sessionTitles && !name && !firstMessage && needsTitle(params.text)) {
 					this.titleSession(session, params.text);
 				}
@@ -1898,12 +2228,14 @@ export class PierHost implements RequestHandler {
 			"session.abort": async (_ctx, params) => {
 				const session = this.pool.require(params.sessionId);
 				this.tasks.sessionAborting(session);
-				await session.abort();
+				await this.abortSession(session);
 				return { aborted: true as const };
 			},
 			"session.compact": (_ctx, params) => this.pool.require(params.sessionId).compact(params.instructions),
-			"session.subagentTranscript": (_ctx, params) =>
-				this.pool.require(params.sessionId).subagentTranscript(params.subagentId, params.from ?? 0),
+			"session.subagentTranscript": (ctx, params) =>
+				this.pool
+					.require(params.sessionId)
+					.subagentTranscript(params.subagentId, params.from ?? 0, ctx.connection.imageRefs),
 			"session.subagentStop": async (_ctx, params) => ({
 				stopped: await this.pool.require(params.sessionId).stopSubagents(params.subagentId),
 			}),
@@ -1941,12 +2273,25 @@ export class PierHost implements RequestHandler {
 			"speed.set": async (_ctx, params) => ({
 				speed: await this.pool.require(params.sessionId).setSpeed(params.speed),
 			}),
+			"session.setContextWindow": (_ctx, params) =>
+				this.pool.setContextWindow(params.sessionId, params.contextWindow ?? undefined, params.asDefault),
 			"contextLimit.set": (_ctx, params) =>
 				this.pool.setContextLimit(params.sessionId, params.limit ?? undefined, params.asDefault ?? false),
+			"model.setContextWindow": async (_ctx, params) => ({
+				model: await this.providers.setContextWindow(params.provider, params.modelId, params.contextWindow),
+			}),
 			"model.setDefault": async (_ctx, params) => ({
 				defaultModel: await this.providers.setDefault(params.provider, params.modelId),
 			}),
 
+			"imageStudio.listModels": (_ctx, params) => this.imageStudio.listModels(params),
+			"imageStudio.providers": () => this.imageStudio.providers(),
+			"imageStudio.saveProvider": (_ctx, params) => this.imageStudio.saveProvider(params),
+			"imageStudio.removeProvider": (_ctx, params) => this.imageStudio.removeProvider(params.id),
+			"imageStudio.create": (ctx, params) => this.imageStudio.create(ctx.connection.connectionId, params),
+			"imageStudio.cancel": (ctx, params) => ({
+				cancelled: this.imageStudio.cancel(ctx.connection.connectionId, params.id),
+			}),
 			"speech.status": () => this.speech.status(),
 			"speech.configure": (_ctx, params) => this.speech.configure(params),
 			"speech.transcribe": (ctx, params) => this.speech.transcribe(ctx.connection.connectionId, params),
@@ -2159,9 +2504,11 @@ export class PierHost implements RequestHandler {
 			"device.list": () => ({ devices: this.remote.listDevices() }),
 			"device.revoke": (_ctx, params) => ({ revoked: this.remote.revoke(params.deviceId) }),
 			"device.rename": (_ctx, params) => ({ device: this.remote.rename(params.deviceId, params.name) }),
-			"pairing.start": () => this.remote.startPairing(),
-			"pairing.cancel": () => ({ cancelled: this.remote.cancelPairing() }),
-			"pairing.respond": (_ctx, params) => ({ accepted: this.remote.respondPairing(params.requestId, params.accept) }),
+			"pairing.start": (ctx) => this.remote.startPairing(pairingCaller(ctx.connection)),
+			"pairing.cancel": (ctx) => ({ cancelled: this.remote.cancelPairing(pairingCaller(ctx.connection)) }),
+			"pairing.respond": (ctx, params) => ({
+				accepted: this.remote.respondPairing(params.requestId, params.accept, pairingCaller(ctx.connection)),
+			}),
 
 			"remote.status": () => this.remote.status(),
 			"remote.configure": (_ctx, params) => this.remote.configure(params),
@@ -2209,6 +2556,8 @@ export class PierHost implements RequestHandler {
 	async shutdown(): Promise<void> {
 		if (this.shuttingDown) return;
 		this.shuttingDown = true;
+		this.env.cancelDeferredLoad();
+		this.imageStudio.shutdown();
 		this.speech.shutdown();
 		this.portForwards.shutdown();
 		await this.browsers.shutdown();
@@ -2216,6 +2565,7 @@ export class PierHost implements RequestHandler {
 		this.browserControllers.shutdown();
 		this.tunnels.shutdown();
 		this.offUpdaterStatus?.();
+		this.offStreamIdleLog();
 		if (this.updater !== this.shell) this.updater?.close();
 		await this.tasks.shutdown();
 		this.broadcast({ type: "host.notice", level: "warning", message: "Pier host is shutting down" });

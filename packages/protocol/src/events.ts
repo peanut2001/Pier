@@ -66,8 +66,10 @@ export interface PiEvent {
 	[key: string]: unknown;
 }
 
-/** Pier-specific session events. All of these carry a `seq` except `session.snapshot`. */
+/** Pier-specific session events. All carry a `seq` except `session.snapshot` and `session.preview`. */
 export type PierSessionEvent =
+	/** Recent text only, replaced by the first snapshot. Never part of the replay log (1.88). */
+	| { type: "session.preview"; messages: unknown[] }
 	| { type: "session.snapshot"; snapshot: SessionSnapshot }
 	| { type: "session.status"; state: SessionRunState }
 	| { type: "session.replaced"; previousSessionId: string; session: SessionSummary }
@@ -146,7 +148,8 @@ export type PierHostEvent =
 			done: number;
 			total: number;
 	  }
-	// The following are only sent to local (desktop) connections.
+	// The following are only sent to local (desktop) connections; `pairing.*` also to the remote
+	// connection that generated the pairing code (1.84).
 	| { type: "remote.changed"; status: RemoteAccessStatus }
 	| { type: "device.changed" }
 	| { type: "pairing.request"; request: PairingRequest }
@@ -218,7 +221,10 @@ export type PierHostEvent =
 			defaultModel?: DefaultModelRef;
 	  };
 
-/** Host events delivered only to local connections (who can reach this computer). */
+/**
+ * Host events delivered only to local connections (who can reach this computer). The pairing
+ * events of a code a paired device generated also reach that device's connection (1.84).
+ */
 export const LOCAL_ONLY_EVENTS: ReadonlySet<string> = new Set([
 	"remote.changed",
 	"device.changed",

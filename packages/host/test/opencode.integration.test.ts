@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
@@ -6,9 +6,12 @@ import type { PierClient } from "@pier/client";
 import type { WorkspaceInfo } from "@pier/protocol";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { OpenCodeRuntime } from "../src/opencode/opencode-runtime.ts";
+import { OpenCodeServer } from "../src/opencode/server.ts";
+import { samplePiSession } from "./handoff-fixtures.ts";
 import { Recorder, startTestHost, type TestHost } from "./helpers.ts";
 
 let host: TestHost;
+let makeSdk: (window?: number) => ReturnType<typeof createOpencodeClient>;
 let client: PierClient;
 let workspace: WorkspaceInfo;
 let controller: ReadableStreamDefaultController<Uint8Array>;
@@ -17,6 +20,8 @@ let aborts: number;
 let rules: unknown[];
 let prompt: Record<string, unknown>;
 let configDir: string;
+/** Where the fake `opencode import` leaves the file it was given. */
+let imported: string;
 /** Input tokens of the reply in `reply` mode; `approval` asks for a bash command instead. */
 let flow: { mode: "approval" } | { mode: "reply"; input: number };
 let summaries: Array<Record<string, unknown>>;
@@ -36,6 +41,7 @@ function event(type: string, properties: unknown) {
 
 beforeEach(async () => {
 	configDir = mkdtempSync(join(tmpdir(), "pier-opencode-config-"));
+	imported = join(configDir, "imported.json");
 	host = await startTestHost({
 		agents: { opencode: { executable: process.execPath } },
 		agentConfigDirs: { opencode: configDir },
@@ -50,9 +56,9 @@ beforeEach(async () => {
 	summaries = [];
 	configBody = {};
 	scratch = { created: [], prompts: [], deleted: 0 };
-	const sdk = createOpencodeClient({
+	const sdkOptions = {
 		baseUrl: "http://opencode.test",
-		fetch: async (input) => {
+		fetch: async (input: RequestInfo | URL) => {
 			const request = input instanceof Request ? input : new Request(input);
 			const path = new URL(request.url).pathname;
 			if (path === "/event") {
@@ -81,7 +87,12 @@ beforeEach(async () => {
 				scratch.prompts.push(await request.json());
 				const time = Date.now();
 				return Response.json({
-					info: { id: "msg_s", sessionID: "ses_scratch", role: "assistant", time: { created: time, completed: time } },
+					info: {
+						id: "msg_s",
+						sessionID: "ses_scratch",
+						role: "assistant",
+						time: { created: time, completed: time },
+					},
 					parts: [{ id: "prt_s", sessionID: "ses_scratch", messageID: "msg_s", type: "text", text: "Run the tests" }],
 				});
 			}
@@ -106,6 +117,32 @@ beforeEach(async () => {
 					{ name: "build", permission: [{ permission: "read", pattern: ".env", action: "deny" }] },
 				]);
 			if (path === "/config") return Response.json(configBody);
+			if (path === "/path")
+				return Response.json({
+					home: tmpdir(),
+					state: "",
+					config: "",
+					worktree: workspace.path,
+					directory: workspace.path,
+				});
+			if (path === `/session/${id}/message` && request.method === "GET")
+				return Response.json(existsSync(imported) ? JSON.parse(readFileSync(imported, "utf8")).messages : []);
+			if (path === "/config/providers")
+				return Response.json({
+					providers: [
+						{
+							id: "prov",
+							models: {
+								"model-a": {
+									name: "Local",
+									capabilities: { reasoning: false, input: { image: false } },
+									limit: { context: Number(request.headers.get("x-test-model-window")), output: 4096 },
+								},
+							},
+						},
+					],
+					default: { prov: "model-a" },
+				});
 			if (path === `/session/${id}/summarize`) {
 				summaries.push(await request.json());
 				return Response.json(true);
@@ -165,9 +202,14 @@ beforeEach(async () => {
 			}
 			throw new Error(`Unexpected OpenCode request: ${request.method} ${path}`);
 		},
-	});
+	};
+	makeSdk = (window = 128_000) =>
+		createOpencodeClient({
+			...sdkOptions,
+			headers: { "x-test-model-window": String(window) },
+		});
 	const runtime = host.host.pool.runtime("opencode") as OpenCodeRuntime;
-	vi.spyOn(runtime.server, "client").mockResolvedValue(sdk);
+	vi.spyOn(runtime.server, "client").mockResolvedValue(makeSdk());
 });
 afterEach(async () => {
 	await host.close();
@@ -280,6 +322,39 @@ it("restarts the OpenCode server after its configuration changes, once no turn r
 	await vi.waitFor(() => expect(restart).toHaveBeenCalledTimes(2));
 });
 
+it("uses the session window for prompts and compaction and restores the shared OpenCode server on reset", async () => {
+	const runtime = host.host.pool.runtime("opencode") as OpenCodeRuntime;
+	const scoped = vi.spyOn(runtime.server, "withModelWindows").mockImplementation((_targets, size) => {
+		const server = new OpenCodeServer(() => undefined);
+		vi.spyOn(server, "client").mockResolvedValue(makeSdk(size));
+		return server;
+	});
+	await client.request("session.create", { workspaceId: workspace.id, runtime: "opencode" });
+	await client.request("model.set", { sessionId: id, provider: "prov", modelId: "model-a" });
+	const rec = new Recorder();
+	await client.subscribe(id, rec.handler);
+	flow = { mode: "reply", input: 1000 };
+	for (const size of [1_000_000, 80_000, null]) {
+		await client.request("session.setContextWindow", { sessionId: id, contextWindow: size });
+		const from = rec.mark();
+		await client.request("session.prompt", { sessionId: id, text: "hello" });
+		await rec.waitForType("agent_settled", from);
+		expect((await client.request("session.snapshot", { sessionId: id })).contextInfo?.contextWindow).toBe(
+			size ?? 128_000,
+		);
+		if (size !== null) {
+			expect(scoped).toHaveBeenLastCalledWith(
+				[{ provider: "prov", id: "model-a", limit: { context: 128_000, output: 4096 } }],
+				size,
+			);
+			await client.request("session.compact", { sessionId: id });
+		}
+	}
+	expect(scoped).toHaveBeenCalledTimes(4);
+	expect(summaries).toHaveLength(2);
+	expect((await runtime.listModels(workspace.path))[0]?.contextWindow).toBe(128_000);
+});
+
 it("compacts with OpenCode's summary once a turn ends past the context limit (1.64)", async () => {
 	const { runtimes } = await client.request("runtime.list", {});
 	expect(runtimes.find((r) => r.id === "opencode")?.capabilities).toMatchObject({
@@ -370,3 +445,43 @@ it("shows OpenCode's stored compactions as compaction markers", async () => {
 	expect(transcript.messages.map((m) => m.role)).toEqual(["user", "compactionSummary"]);
 	expect(transcript.messages[1]).toMatchObject({ summary: "## Summary", timestamp: 6 });
 });
+
+it.skipIf(process.platform === "win32")(
+	"takes a conversation in OpenCode's own format through `opencode import` (1.87)",
+	async () => {
+		configBody = { model: "prov/model-a" };
+		const runtime = host.host.pool.runtime("opencode") as OpenCodeRuntime;
+		const script = join(configDir, "opencode");
+		writeFileSync(
+			script,
+			`#!${process.execPath}\nconst fs = require("node:fs");\nif (process.argv[2] !== "import") process.exit(2);\nfs.copyFileSync(process.argv[3], ${JSON.stringify(imported)});\nconsole.log("Imported session: ses_pier");\n`,
+		);
+		chmodSync(script, 0o755);
+		vi.spyOn(runtime, "executable").mockReturnValue(script);
+		const source = await samplePiSession(host, workspace);
+		const { session, handoff } = await client.request("session.handoff", {
+			workspaceId: workspace.id,
+			sessionId: source.id,
+			runtime: "opencode",
+		});
+		expect(handoff).toMatchObject({ mode: "native", turns: 2, nativeTurns: 2 });
+		expect(session).toMatchObject({ id, runtime: "opencode", pendingHandoff: { mode: "native", runtime: "pi" } });
+		const file = JSON.parse(readFileSync(imported, "utf8")) as {
+			info: { id: string };
+			messages: Array<{ info: { role: string; model?: unknown }; parts: Array<Record<string, unknown>> }>;
+		};
+		expect(file.info.id).toBe(id);
+		expect(file.messages.filter((m) => m.info.role === "user").map((m) => m.info.model)).toEqual([
+			{ providerID: "prov", modelID: "model-a" },
+			{ providerID: "prov", modelID: "model-a" },
+		]);
+		const tools = file.messages.flatMap((m) => m.parts.filter((p) => p.type === "tool").map((p) => p.tool));
+		expect(tools).toEqual(["read", "edit", "bash", "grep"]);
+		const snapshot = await client.request("session.snapshot", { sessionId: id });
+		const calls = snapshot.messages.flatMap((m) => {
+			const message = m as { role: string; content?: Array<{ type: string; name?: string }> };
+			return message.role === "assistant" ? (message.content ?? []).filter((p) => p.type === "toolCall") : [];
+		});
+		expect(calls.map((c) => c.name)).toEqual(["read", "edit", "bash", "grep"]);
+	},
+);

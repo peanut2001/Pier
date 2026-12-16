@@ -1,4 +1,11 @@
-import { hasVisibleText, type SubagentInfo, splitThinkingTags } from "@pier/protocol";
+import {
+	type HandoffBlock,
+	hasVisibleText,
+	parseHandoffPrompt,
+	type SubagentInfo,
+	splitThinkingTags,
+	transcriptUsage,
+} from "@pier/protocol";
 import {
 	type AnyMessage,
 	type AssistantMessage,
@@ -40,7 +47,16 @@ export type AssistantBlock =
 	| ToolBlock;
 
 export type TranscriptItem =
-	| { kind: "user"; key: string; text: string; images: ImagePart[]; timestamp: number }
+	| {
+			kind: "user";
+			key: string;
+			/** What the user wrote, without a handoff record. */
+			text: string;
+			images: ImagePart[];
+			timestamp: number;
+			/** The record of another session this message carried (`session.handoff`, 1.81). */
+			handoff?: HandoffBlock;
+	  }
 	| {
 			kind: "assistant";
 			key: string;
@@ -128,18 +144,23 @@ export function buildTranscript(state: ChatState): TranscriptItem[] {
 	}
 
 	const items: TranscriptItem[] = [];
+	// Keys count from the start of the transcript, so they stay when earlier messages are loaded.
+	const offset = state.omittedMessages ?? 0;
 	for (const [i, message] of state.messages.entries()) {
-		const key = `m${i}`;
+		const key = `m${offset + i}`;
 		switch (message.role) {
-			case "user":
+			case "user": {
+				const { handoff, text } = parseHandoffPrompt(userText((message as { content: unknown }).content));
 				items.push({
 					kind: "user",
 					key,
-					text: userText((message as { content: unknown }).content),
+					text,
 					images: contentImages((message as { content: unknown }).content),
 					timestamp: Number(message.timestamp ?? 0),
+					...(handoff ? { handoff } : {}),
 				});
 				break;
+			}
 			case "assistant": {
 				const assistant = message as AssistantMessage;
 				items.push({
@@ -179,7 +200,7 @@ export function buildTranscript(state: ChatState): TranscriptItem[] {
 	if (state.streaming) {
 		items.push({
 			kind: "assistant",
-			key: `m${state.messages.length}`,
+			key: `m${offset + state.messages.length}`,
 			message: state.streaming,
 			blocks: assistantBlocks(state.streaming, true, results, state),
 			streaming: true,
@@ -299,38 +320,13 @@ export interface SessionUsage {
 	lastContext: number;
 }
 
-/** Aggregate token usage and cost of the assistant messages in the transcript. */
+/**
+ * Aggregate token usage and cost of the assistant messages in the transcript, including the
+ * omitted ones the state does not hold (1.85, `omittedUsage`).
+ */
 export function sessionUsage(state: ChatState): SessionUsage {
-	let input = 0;
-	let output = 0;
-	let cacheRead = 0;
-	let cacheWrite = 0;
-	let cost = 0;
-	let lastContext = 0;
-	/** When the latest compaction ran: replies before it measured the conversation it replaced. */
-	let compactedAt: number | undefined;
-	for (const message of state.messages) {
-		if (message.role === "compactionSummary") {
-			const at = (message as CompactionSummaryMessage).timestamp;
-			compactedAt = Math.max(compactedAt ?? 0, typeof at === "number" ? at : 0);
-			lastContext = 0;
-			continue;
-		}
-		if (message.role !== "assistant") continue;
-		const usage = (message as AssistantMessage).usage;
-		if (!usage) continue;
-		const read = usage.cacheRead ?? 0;
-		const write = usage.cacheWrite ?? 0;
-		input += (usage.input ?? 0) + read + write;
-		cacheRead += read;
-		cacheWrite += write;
-		output += usage.output ?? 0;
-		cost += usage.cost?.total ?? 0;
-		// pi keeps the latest turns after the summary; their usage still counts the old conversation.
-		const at = (message as AssistantMessage).timestamp;
-		const stale = compactedAt !== undefined && typeof at === "number" && at <= compactedAt;
-		if (usage.totalTokens && !stale) lastContext = usage.totalTokens;
-	}
+	const { input, output, cacheRead, cacheWrite, cost, ...rest } = transcriptUsage(state.messages, state.omittedUsage);
+	let { lastContext } = rest;
 	const cacheHitRate = input > 0 ? cacheRead / input : undefined;
 	if (state.contextInfo?.contextTokens) lastContext = state.contextInfo.contextTokens;
 	return { input, output, cacheRead, cacheWrite, cacheHitRate, cost, lastContext };
@@ -373,6 +369,49 @@ export const CONTEXT_LIMIT_PRESETS: readonly number[] = [64_000, 100_000, 128_00
  */
 export function contextLimitPresets(min: number, window?: number): number[] {
 	return CONTEXT_LIMIT_PRESETS.filter((limit) => limit >= min && (!window || limit < window));
+}
+
+/** When a requested native model window takes effect in the open conversation. */
+export function sessionWindowNote(runtime: string | undefined): string {
+	if (runtime === "claude-code")
+		return "本会话在空闲后切换窗口。1M 需要模型和账号支持，实际大小以 Claude Code 返回值为准。";
+	if (runtime === "codex") return "在本轮结束后应用到当前线程。底栏显示 Codex 扣除预留后的可用窗口，最大值由模型决定。";
+	return "下一轮使用此窗口，模型的输入和输出额度由服务商决定。";
+}
+
+/** Settings offered by the context editor for this session and host version. */
+export function contextEditor(state: ChatState) {
+	const model = state.contextInfo?.canSetModelWindow ? state.model : undefined;
+	const support = state.capabilities?.contextLimit;
+	const sessionWindow = state.capabilities?.sessionContextWindow;
+	if (!model && !support && !sessionWindow) return undefined;
+	const window = state.contextInfo?.contextWindow ?? state.model?.contextWindow;
+	const nativeWindow = !!(sessionWindow || model);
+	const min = nativeWindow ? 1 : (support?.min ?? 1);
+	const current = model
+		? window
+		: sessionWindow
+			? state.contextInfo?.requestedContextWindow
+			: state.contextInfo?.contextLimit;
+	const custom = !Array.isArray(sessionWindow);
+	const presets = Array.isArray(sessionWindow)
+		? [...sessionWindow]
+		: nativeWindow
+			? [...CONTEXT_LIMIT_PRESETS, 1_000_000]
+			: contextLimitPresets(min, window);
+	if (current !== undefined && !presets.includes(current)) presets.push(current);
+	presets.sort((a, b) => a - b);
+	return {
+		model,
+		sessionWindow,
+		custom,
+		support,
+		window,
+		min,
+		current,
+		presets,
+		title: nativeWindow ? "模型上下文窗口" : "上下文上限",
+	};
 }
 
 /** Tools that delegate work to subagents: Claude Code `Agent` / `Task`, Codex `spawn_agent`, pi-subagents. */

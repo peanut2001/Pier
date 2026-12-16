@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -20,10 +20,11 @@ import {
 	waitingForModelLabel,
 } from "@pier/chat-state";
 import type { PierClient } from "@pier/client";
-import type { SessionSummary, WorkspaceInfo } from "@pier/protocol";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { AccountLine, SessionSummary, WorkspaceInfo } from "@pier/protocol";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexRuntime } from "../src/codex/codex-runtime.ts";
-import { Recorder, startTestHost, type TestHost } from "./helpers.ts";
+import { messageText, samplePiSession } from "./handoff-fixtures.ts";
+import { deferred, fauxAssistantMessage, Recorder, startTestHost, type TestHost } from "./helpers.ts";
 
 const FAKE_SERVER = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-codex-app-server.mjs");
 
@@ -32,16 +33,19 @@ describe("Codex runtime", () => {
 	let client: PierClient;
 	let workspace: WorkspaceInfo;
 	let codexDir: string;
+	let accountLines: AccountLine[];
 
 	beforeEach(async () => {
 		codexDir = mkdtempSync(join(tmpdir(), "pier-codex-"));
+		accountLines = [{ id: "test", name: "test", url: "http://127.0.0.1" }];
 		t = await startTestHost({
+			accountLines,
 			agents: {
 				claudeCode: false,
 				codex: {
 					executable: process.execPath,
 					args: [FAKE_SERVER],
-					env: { ...process.env, FAKE_CODEX_DIR: codexDir },
+					env: { ...process.env, FAKE_CODEX_DIR: codexDir, CODEX_HOME: codexDir },
 				},
 			},
 		});
@@ -230,6 +234,187 @@ describe("Codex runtime", () => {
 		await expect(client.request("fast.set", { sessionId: session.id })).rejects.toMatchObject({ code: "UNSUPPORTED" });
 	});
 
+	it("hands sessions off between pi and Codex (1.81)", async () => {
+		const piTexts: string[] = [];
+		const userText = (context: { messages: unknown[] }) => {
+			const message = (context.messages as Array<{ role: string; content: unknown }>)
+				.filter((m) => m.role === "user")
+				.at(-1);
+			return typeof message?.content === "string"
+				? message.content
+				: ((message?.content ?? []) as Array<{ text?: string }>).map((part) => part.text ?? "").join("");
+		};
+		t.faux.setResponses([
+			fauxAssistantMessage("The parser draft is in src/parse.ts."),
+			(context) => {
+				piTexts.push(userText(context));
+				return fauxAssistantMessage("back on pi");
+			},
+		]);
+		const { session: piSession } = await client.request("session.create", { workspaceId: workspace.id });
+		const piOpen = await open(piSession);
+		await client.request("session.prompt", { sessionId: piSession.id, text: "draft the parser" });
+		await piOpen.rec.waitForType("agent_settled");
+
+		// pi → Codex: Codex gets the record in front of the first message.
+		const toCodex = await client.request("session.handoff", {
+			workspaceId: workspace.id,
+			sessionId: piSession.id,
+			runtime: "codex",
+			mode: "record",
+		});
+		expect(toCodex.session).toMatchObject({ runtime: "codex", name: "接续：draft the parser" });
+		const codexOpen = await open(toCodex.session);
+		await client.request("session.prompt", { sessionId: toCodex.session.id, text: "finish it" });
+		await codexOpen.rec.waitForType("agent_settled");
+		const turn = (await runtime().server().request("fake/lastTurn", { threadId: toCodex.session.id })) as {
+			input: Array<{ type: string; text?: string }>;
+		};
+		const sent = turn.input.find((i) => i.type === "text")?.text ?? "";
+		expect(sent).toMatch(/^<pier-handoff from="pi" session="[^"]+" title="draft the parser">\n/);
+		expect(sent).toContain("你将接手 pi 在这个工作区中的工作");
+		expect(sent).toContain("**pi**：The parser draft is in src/parse.ts.");
+		expect(sent.endsWith("\n\nfinish it")).toBe(true);
+		// Clients show what the user wrote, with the record folded.
+		const items = buildTranscript(codexOpen.state());
+		const first = items.find((item) => item.kind === "user");
+		expect(first).toMatchObject({
+			kind: "user",
+			text: "finish it",
+			handoff: { runtime: "pi", title: "draft the parser" },
+		});
+		const listed = (await client.request("session.list", { workspaceId: workspace.id })).sessions;
+		expect(listed.find((s) => s.id === toCodex.session.id)).toMatchObject({ name: "接续：draft the parser" });
+		expect(listed.find((s) => s.id === toCodex.session.id)?.firstMessage).not.toContain("pier-handoff");
+
+		// Codex → pi: the earlier record comes along.
+		const toPi = await client.request("session.handoff", {
+			workspaceId: workspace.id,
+			sessionId: toCodex.session.id,
+			runtime: "pi",
+			mode: "record",
+		});
+		expect(toPi.session.name).toBe("接续：draft the parser");
+		const back = await open(toPi.session);
+		await client.request("session.prompt", { sessionId: toPi.session.id, text: "wrap up" });
+		await back.rec.waitForType("agent_settled");
+		const piText = piTexts[0] ?? "";
+		expect(piText).toMatch(/^<pier-handoff from="codex"/);
+		expect(piText).toContain("你将接手 Codex 在这个工作区中的工作");
+		expect(piText).toContain("更早一次交接的记录（来自 PI 的会话「draft the parser」）");
+		expect(piText).toContain("**用户**：finish it");
+		expect(piText.endsWith("\n\nwrap up")).toBe(true);
+	});
+
+	// Codex runs commands in PowerShell on Windows, so the converted commands differ there.
+	it.skipIf(process.platform === "win32")(
+		"hands sessions to Codex and back in each agent's own format (1.87)",
+		async () => {
+			writeFileSync(join(t.workspaceDir, "greeting.txt"), "hi world\n");
+			const source = await samplePiSession(t, workspace);
+			const toCodex = await client.request("session.handoff", {
+				workspaceId: workspace.id,
+				sessionId: source.id,
+				runtime: "codex",
+			});
+			expect(toCodex.handoff).toMatchObject({ mode: "native", turns: 2, nativeTurns: 2 });
+			expect(toCodex.session).toMatchObject({
+				runtime: "codex",
+				name: "接续：Fix greeting",
+				pendingHandoff: { sessionId: source.id, runtime: "pi", mode: "native" },
+			});
+			// Codex stores the conversation in its own rollout and shows it as its own turns.
+			const rollouts = readdirSync(join(codexDir, "sessions"), { recursive: true }).map(String);
+			expect(rollouts.some((file) => file.endsWith(`-${toCodex.session.id}.jsonl`))).toBe(true);
+			const codexOpen = await open(toCodex.session);
+			const blocks = buildTranscript(codexOpen.state()).flatMap((item) =>
+				item.kind === "assistant" ? item.blocks : [],
+			);
+			const tools = blocks.flatMap((block) => (block.kind === "tool" ? [block.call] : []));
+			expect(tools.map((call) => call.name)).toEqual(["bash", "edit", "bash", "bash"]);
+			expect(tools[0]?.arguments.command).toBe("/bin/bash -lc 'cat greeting.txt'");
+			expect(blocks.some((block) => block.kind === "text" && block.text.includes("`TodoWrite`"))).toBe(true);
+			const history = (await runtime().server().request("fake/history", { threadId: toCodex.session.id })) as Array<{
+				type: string;
+				name?: string;
+				arguments?: string;
+				input?: string;
+			}>;
+			expect(
+				history.filter((item) => item.type === "function_call").map((item) => JSON.parse(item.arguments ?? "{}").cmd),
+			).toEqual(["cat greeting.txt", "npm test", "rg -n -- hello ."]);
+			expect(history.find((item) => item.type === "custom_tool_call")).toMatchObject({
+				name: "apply_patch",
+				input: "*** Begin Patch\n*** Update File: greeting.txt\n@@\n-hello world\n+hi world\n*** End Patch\n",
+			});
+
+			await client.request("session.prompt", { sessionId: toCodex.session.id, text: "finish it" });
+			await codexOpen.rec.waitForType("agent_settled");
+			const turn = (await runtime().server().request("fake/lastTurn", { threadId: toCodex.session.id })) as {
+				input: Array<{ type: string; text?: string }>;
+			};
+			const sent = turn.input.find((i) => i.type === "text")?.text ?? "";
+			expect(sent).toMatch(/^<pier-handoff from="pi" session="[^"]+" title="Fix greeting" mode="native">\n/);
+			expect(sent).toContain("上面的对话来自 pi 在这个工作区中的会话");
+			expect(sent.endsWith("\n\nfinish it")).toBe(true);
+
+			// Codex → pi: pi's own tools replace Codex's commands and patches.
+			const contexts: Array<Array<{ role: string; content?: unknown }>> = [];
+			t.faux.setResponses([
+				(context) => {
+					contexts.push(context.messages as Array<{ role: string; content?: unknown }>);
+					return fauxAssistantMessage("back on pi");
+				},
+			]);
+			const toPi = await client.request("session.handoff", {
+				workspaceId: workspace.id,
+				sessionId: toCodex.session.id,
+				runtime: "pi",
+			});
+			expect(toPi.handoff).toMatchObject({ mode: "native", turns: 3, nativeTurns: 3 });
+			const back = await open(toPi.session);
+			await client.request("session.prompt", { sessionId: toPi.session.id, text: "wrap up" });
+			await back.rec.waitForType("agent_settled");
+			const seen = (contexts[0] ?? []).filter((m) => m.role !== "system");
+			const piCalls = seen.flatMap((m) =>
+				m.role === "assistant"
+					? ((m.content ?? []) as Array<{ type: string; name?: string; arguments?: Record<string, unknown> }>).filter(
+							(p) => p.type === "toolCall",
+						)
+					: [],
+			);
+			expect(piCalls.map((c) => [c.name, c.arguments?.command ?? c.arguments?.path])).toEqual([
+				["bash", "cat greeting.txt"],
+				["edit", join(t.workspaceDir, "greeting.txt")],
+				["bash", "npm test"],
+				["bash", "rg -n -- hello ."],
+			]);
+			expect(piCalls[1]?.arguments?.edits).toEqual([{ oldText: "hello world", newText: "hi world" }]);
+			// The note of the first handoff stays with the message it went with.
+			const prompts = seen.filter((m) => m.role === "user").map(messageText);
+			expect(prompts[2]).toMatch(/^<pier-handoff from="pi"[^>]*mode="native">[\s\S]*finish it$/);
+			expect(prompts.at(-1)).toMatch(/^<pier-handoff from="codex"[^>]*mode="native">[\s\S]*wrap up$/);
+		},
+	);
+
+	it("hands off with a record when Codex cannot take the conversation (1.87)", async () => {
+		const source = await samplePiSession(t, workspace);
+		await runtime().server().request("fake/rejectRollouts", {});
+		const { session, handoff } = await client.request("session.handoff", {
+			workspaceId: workspace.id,
+			sessionId: source.id,
+			runtime: "codex",
+		});
+		expect(handoff).toMatchObject({ mode: "record", turns: 2 });
+		expect(handoff.fallbackReason).toContain("no rollout found");
+		expect(session.pendingHandoff).toMatchObject({ sessionId: source.id, runtime: "pi" });
+		expect(session.pendingHandoff?.mode).toBeUndefined();
+		// Nothing of the conversion is left in Codex's sessions.
+		const sessions = join(codexDir, "sessions");
+		const rollouts = existsSync(sessions) ? readdirSync(sessions, { recursive: true }).map(String) : [];
+		expect(rollouts.filter((file) => file.endsWith(".jsonl"))).toEqual([]);
+	});
+
 	it("serializes Fast toggles from multiple clients", async () => {
 		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
 		expect(
@@ -255,6 +440,116 @@ describe("Codex runtime", () => {
 		await rec.waitForType("session.snapshot");
 		return { rec, state: () => state };
 	}
+
+	async function storedThread(turns = 1) {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec } = await open(session);
+		for (let i = 1; i <= turns; i++) {
+			const from = rec.mark();
+			await client.request("session.prompt", {
+				sessionId: session.id,
+				text: `question ${i}`,
+				images: [{ type: "image", mimeType: "image/png", data: "YWJj" }],
+			});
+			await rec.waitForType("agent_settled", from);
+		}
+		await client.request("session.close", { sessionId: session.id });
+		return session;
+	}
+
+	it("previews only recent text before resume, then replaces it with a pageable snapshot", async () => {
+		const session = await storedThread(4);
+		const server = runtime().server();
+		const request = server.request.bind(server);
+		const resume = deferred<void>();
+		vi.spyOn(server, "request").mockImplementation(async (method, params) => {
+			if (method === "thread/resume") await resume.promise;
+			return request(method, params);
+		});
+		const desktop = await t.connect();
+		const rec = new Recorder();
+		desktop.onEvent(rec.handler);
+		const controller = new ChatController(
+			desktop,
+			session,
+			{
+				onChange() {},
+				onReplaced() {},
+				onSettled() {},
+				onError() {},
+			},
+			undefined,
+			{ preview: true, tail: 2 },
+		);
+		const starting = controller.start();
+		try {
+			const frame = await rec.waitForType("session.preview");
+			expect(frame.seq).toBeUndefined();
+			expect(controller.getView().preview).toMatchObject(
+				[2, 3, 4].flatMap((i) => [
+					{ role: "user", content: `question ${i}` },
+					{ role: "assistant", content: [{ type: "text", text: `Reply to question ${i}` }] },
+				]),
+			);
+			expect(JSON.stringify(frame)).not.toMatch(/YWJj|Thinking|entryId/);
+			expect(controller.chat).toMatchObject({ loaded: false, messages: [], seq: 0 });
+			expect(await controller.loadEarlier()).toBe(false);
+		} finally {
+			resume.resolve();
+		}
+		await starting;
+		await rec.waitForType("session.snapshot");
+		expect(controller.getView().preview).toBeUndefined();
+		expect(controller.chat).toMatchObject({ loaded: true, omittedMessages: 6 });
+		expect(controller.chat.messages).toHaveLength(2);
+		expect(await controller.loadEarlier()).toBe(true);
+		expect(controller.chat.messages).toHaveLength(8);
+		expect(controller.chat.messages).toEqual(
+			(await desktop.request("session.snapshot", { sessionId: session.id })).messages,
+		);
+		expect(JSON.stringify(controller.chat.messages)).toContain("YWJj");
+		controller.dispose();
+	});
+
+	it("does not wait for a slow summary or deliver it after the snapshot", async () => {
+		const session = await storedThread();
+		const server = runtime().server();
+		const request = server.request.bind(server);
+		const summary = deferred<void>();
+		vi.spyOn(server, "request").mockImplementation(async (method, params) => {
+			if (method === "thread/turns/list" && (params as { itemsView: string }).itemsView === "summary") {
+				await summary.promise;
+			}
+			return request(method, params);
+		});
+		const desktop = await t.connect();
+		const rec = new Recorder();
+		await desktop.subscribe(session.id, rec.handler, { workspaceId: workspace.id, preview: true });
+		await rec.waitForType("session.snapshot");
+		summary.resolve();
+		await server.request("thread/read", { threadId: session.id });
+		await desktop.request("session.rename", { sessionId: session.id, name: "after" });
+		await rec.waitForType("session_info_changed");
+		expect(rec.types()).not.toContain("session.preview");
+	});
+
+	it("still opens when the CLI cannot read summaries before resume", async () => {
+		const session = await storedThread();
+		const server = runtime().server();
+		const request = server.request.bind(server);
+		vi.spyOn(server, "request").mockImplementation(async (method, params) => {
+			if (method === "thread/turns/list" && (params as { itemsView: string }).itemsView === "summary") {
+				throw new Error("thread not loaded");
+			}
+			return request(method, params);
+		});
+		const desktop = await t.connect();
+		const rec = new Recorder();
+		await desktop.subscribe(session.id, rec.handler, { workspaceId: workspace.id, preview: true });
+		const snapshot = await rec.waitForType("session.snapshot");
+		expect(rec.types()).not.toContain("session.preview");
+		expect(JSON.stringify(snapshot)).toContain("Reply to question 1");
+	});
 
 	it("reports the context window returned with token usage", async () => {
 		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
@@ -284,11 +579,12 @@ describe("Codex runtime", () => {
 		expect(reply.usage).toMatchObject({ input: 15, cacheRead: 5, cacheWrite: 0, output: 10, totalTokens: 30 });
 	});
 
+	const loadedConfig = (threadId: string) =>
+		runtime()
+			.server()
+			.request<{ loaded: boolean; config: Record<string, unknown> | null }>("fake/loadedConfig", { threadId });
+
 	it("loads threads with the context limit and reloads them when it changes (1.64)", async () => {
-		const loadedConfig = (threadId: string) =>
-			runtime()
-				.server()
-				.request<{ loaded: boolean; config: Record<string, unknown> | null }>("fake/loadedConfig", { threadId });
 		const { runtimes } = await client.request("runtime.list", {});
 		expect(runtimes.find((r) => r.id === "codex")?.capabilities.contextLimit).toEqual({
 			min: 64_000,
@@ -296,7 +592,7 @@ describe("Codex runtime", () => {
 		});
 		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
 		const { rec, state } = await open(session);
-		expect(await loadedConfig(session.id)).toEqual({ loaded: true, config: null });
+		expect(await loadedConfig(session.id)).toEqual({ loaded: true, config: { thread_unload_delay_secs: 0 } });
 
 		// Idle: the thread is unloaded and resumed with the limit right away.
 		const set = await client.request("contextLimit.set", {
@@ -311,7 +607,7 @@ describe("Codex runtime", () => {
 		});
 		expect(await loadedConfig(session.id)).toEqual({
 			loaded: true,
-			config: { model_auto_compact_token_limit: 80_000 },
+			config: { thread_unload_delay_secs: 0, model_auto_compact_token_limit: 80_000 },
 		});
 		await client.request("session.prompt", { sessionId: session.id, text: "hello" });
 		await rec.waitForType("agent_settled");
@@ -321,7 +617,10 @@ describe("Codex runtime", () => {
 		await client.request("session.prompt", { sessionId: session.id, text: "wait here" });
 		await expect.poll(() => state().runState).toBe("streaming");
 		await client.request("contextLimit.set", { sessionId: session.id, limit: 120_000 });
-		expect((await loadedConfig(session.id)).config).toEqual({ model_auto_compact_token_limit: 80_000 });
+		expect((await loadedConfig(session.id)).config).toEqual({
+			thread_unload_delay_secs: 0,
+			model_auto_compact_token_limit: 80_000,
+		});
 		await client.request("session.followUp", { sessionId: session.id, text: "later" });
 		await client.request("session.steer", { sessionId: session.id, text: "now" });
 		await rec.waitFor(
@@ -330,26 +629,73 @@ describe("Codex runtime", () => {
 		);
 		expect(await loadedConfig(session.id)).toEqual({
 			loaded: true,
-			config: { model_auto_compact_token_limit: 120_000 },
+			config: { thread_unload_delay_secs: 0, model_auto_compact_token_limit: 120_000 },
 		});
 		expect(rec.types(from)).not.toContain("ui.notify");
 
 		// New threads start with the default; reopened ones with their own limit.
 		const { session: fresh } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
-		expect((await loadedConfig(fresh.id)).config).toEqual({ model_auto_compact_token_limit: 80_000 });
+		expect((await loadedConfig(fresh.id)).config).toEqual({
+			thread_unload_delay_secs: 0,
+			model_auto_compact_token_limit: 80_000,
+		});
 		await rec.waitFor((f) => f.event.type === "session.status" && f.event.state === "idle", from);
 		await client.request("session.close", { sessionId: session.id });
 		from = rec.mark();
 		await client.request("session.open", { workspaceId: workspace.id, sessionId: session.id });
 		expect(await loadedConfig(session.id)).toEqual({
 			loaded: true,
-			config: { model_auto_compact_token_limit: 120_000 },
+			config: { thread_unload_delay_secs: 0, model_auto_compact_token_limit: 120_000 },
 		});
 		expect((await client.request("session.snapshot", { sessionId: session.id })).contextInfo?.contextLimit).toBe(
 			120_000,
 		);
 	});
 
+	it("changes the native window on the same Codex thread, independently of its effective size and legacy limit", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec, state } = await open(session);
+		const sessionId = session.id;
+		await client.request("contextLimit.set", { sessionId, limit: 80_000 });
+		const set = await client.request("session.setContextWindow", {
+			sessionId,
+			contextWindow: 1_000_000,
+			asDefault: true,
+		});
+		expect(set.contextInfo.contextLimit).toBeUndefined();
+		expect(set.defaultWindow).toBe(1_000_000);
+		await client.request("session.prompt", { sessionId, text: "hello" });
+		await rec.waitForType("agent_settled");
+		expect(state().contextInfo).toMatchObject({
+			requestedContextWindow: 1_000_000,
+			contextWindow: 828_400,
+			autoCompaction: "runtime",
+		});
+		const { session: fresh } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		expect(
+			(await client.request("session.snapshot", { sessionId: fresh.id })).contextInfo?.requestedContextWindow,
+		).toBe(1_000_000);
+
+		const from = rec.mark();
+		await client.request("session.prompt", { sessionId, text: "wait here" });
+		await expect.poll(() => state().runState).toBe("streaming");
+		await client.request("session.setContextWindow", { sessionId, contextWindow: 128_000 });
+		expect(state().contextInfo?.contextWindow).toBe(828_400);
+		await client.request("session.followUp", { sessionId, text: "later" });
+		await client.request("session.steer", { sessionId, text: "now" });
+		await rec.waitFor(
+			(f) => f.event.type === "message_end" && JSON.stringify(f.event.message).includes("Reply to later"),
+			from,
+		);
+		expect(state().contextInfo?.contextWindow).toBe(121_600);
+		await rec.waitFor((f) => f.event.type === "session.status" && f.event.state === "idle", from);
+		await client.request("session.close", { sessionId });
+		await client.request("session.open", { workspaceId: workspace.id, sessionId });
+		expect((await client.request("session.snapshot", { sessionId })).contextInfo?.requestedContextWindow).toBe(128_000);
+		const reset = await client.request("session.setContextWindow", { sessionId, contextWindow: null, asDefault: true });
+		expect(reset.contextInfo.requestedContextWindow).toBeUndefined();
+		expect(reset.defaultWindow).toBeUndefined();
+	});
 	it("restores the context size when a session is reopened or forked", async () => {
 		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
 		const { rec } = await open(session);
@@ -794,6 +1140,73 @@ describe("Codex runtime", () => {
 		expect(state().runState).toBe("idle");
 	});
 
+	it("stops a turn that already ended in a Codex that does not answer the interrupt", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec, state } = await open(session);
+		await client.request("session.prompt", { sessionId: session.id, text: "vanish deaf" });
+		await expect.poll(() => rec.text()).toContain("Reply to vanish deaf");
+		expect(state().runState).not.toBe("idle");
+		const started = Date.now();
+		await client.request("session.abort", { sessionId: session.id });
+		// Answered once the run ended here, long before the unanswered request would time out.
+		expect(Date.now() - started).toBeLessThan(10_000);
+		await rec.waitFor((frame) => frame.event.type === "session.status" && frame.event.state === "idle");
+		expect(state().runState).toBe("idle");
+	});
+
+	it("stops the turn Codex runs when it is not the turn Pier saw start", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec, state } = await open(session);
+		await client.request("session.prompt", { sessionId: session.id, text: "switch wait" });
+		await rec.waitForType("agent_start");
+		await expect.poll(() => runtime().server().request("fake/lastTurn", { threadId: session.id })).not.toBeNull();
+		await client.request("session.abort", { sessionId: session.id });
+		await rec.waitFor((frame) => frame.event.type === "session.status" && frame.event.state === "idle");
+		// Codex really stopped, and its run does not show up again afterwards.
+		await expect
+			.poll(async () => {
+				const read = await runtime().server().request<{ thread: { status: { type: string } } }>("thread/read", {
+					threadId: session.id,
+				});
+				return read.thread.status.type;
+			})
+			.toBe("idle");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(rec.types().filter((type) => type === "agent_start")).toHaveLength(1);
+		expect(state().runState).toBe("idle");
+	});
+
+	it("stays idle when a background command ends many turns after the turn that started it", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec, state } = await open(session);
+		await client.request("session.prompt", { sessionId: session.id, text: "background" });
+		await rec.waitFor((frame) => frame.event.type === "session.status" && frame.event.state === "idle");
+		for (let turn = 0; turn < 40; turn++) {
+			const from = rec.mark();
+			await client.request("session.prompt", { sessionId: session.id, text: `again ${turn}` });
+			await rec.waitFor((frame) => frame.event.type === "session.status" && frame.event.state === "idle", from);
+		}
+		const from = rec.mark();
+		await runtime().server().request("fake/finishBackground", {});
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(rec.types(from)).not.toContain("agent_start");
+		expect(state().runState).toBe("idle");
+		const snapshot = await client.request("session.snapshot", { sessionId: session.id });
+		expect(JSON.stringify(snapshot.messages)).not.toContain("late output");
+	}, 30_000);
+
+	it("ends a run that a late event of a turn Pier never saw began", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec, state } = await open(session);
+		await client.request("session.prompt", { sessionId: session.id, text: "hello" });
+		await rec.waitFor((frame) => frame.event.type === "session.status" && frame.event.state === "idle");
+		const from = rec.mark();
+		await runtime().server().request("fake/ghostItem", { threadId: session.id });
+		await rec.waitForType("agent_start", from);
+		await rec.waitFor((frame) => frame.event.type === "session.status" && frame.event.state === "idle", from);
+		expect(state().runState).toBe("idle");
+	});
+
 	describe("with a custom provider", () => {
 		let provider: Server;
 		let requests: Array<{ url: string | undefined; authorization: string | undefined }>;
@@ -817,6 +1230,7 @@ describe("Codex runtime", () => {
 			});
 			await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
 			baseUrl = `http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`;
+			accountLines[0] = { id: "test", name: "test", url: new URL(baseUrl).origin };
 		});
 		afterEach(() => new Promise<void>((resolve) => provider.close(() => resolve())));
 
@@ -840,6 +1254,128 @@ describe("Codex runtime", () => {
 			);
 			runtime().configChanged();
 		}
+
+		function group(name: string) {
+			return { name, base_url: baseUrl, wire_api: "responses", experimental_bearer_token: `test-${name}` };
+		}
+
+		it("can resume and prompt while provider discovery is blocked, but only selects provider models", async () => {
+			const { id: sessionId } = await storedThread();
+			// Keep the in-memory fake server alive through the configuration change.
+			await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+			configure({ model: "gpt-test" });
+			const requested = deferred<void>();
+			const release = deferred<void>();
+			provider.removeAllListeners("request");
+			provider.on("request", async (_req, res) => {
+				requested.resolve();
+				await release.promise;
+				res.end(JSON.stringify({ data: [{ id: "deepseek-flash" }] }));
+			});
+			const desktop = await t.connect();
+			const rec = new Recorder();
+			const subscribing = desktop.subscribe(sessionId, rec.handler, { workspaceId: workspace.id });
+			try {
+				await requested.promise;
+				await rec.waitForType("session.snapshot");
+				expect(rec.types()).not.toContain("session.preview");
+				expect(await desktop.request("session.snapshot", { sessionId })).toMatchObject({
+					model: { id: "gpt-test", supportsUltrafast: true },
+					thinkingLevel: "medium",
+					contextInfo: { contextTokens: 30 },
+				});
+				await desktop.request("thinking.set", { sessionId, level: "high" });
+				await desktop.request("session.prompt", { sessionId, text: "another turn" });
+				await rec.waitForType("agent_settled");
+				expect(await runtime().server().request("fake/lastTurn", { threadId: sessionId })).toMatchObject({
+					model: "gpt-test",
+					effort: "high",
+				});
+				const from = rec.mark();
+				const changing = desktop.request("model.set", { sessionId, provider: "codex", modelId: "gpt-mini" });
+				// A subsequent response proves the host got the selection request before discovery finished.
+				await desktop.request("session.snapshot", { sessionId });
+				release.resolve();
+				await expect(changing).rejects.toThrow("Unknown model");
+				const changed = await rec.waitForType("session.model", from);
+				expect(changed.event).toMatchObject({ model: { id: "gpt-test" }, thinkingLevel: "high" });
+				expect((await desktop.request("model.list", { sessionId })).models.map((m) => m.id)).toEqual([
+					"gpt-test",
+					"deepseek-flash",
+				]);
+			} finally {
+				release.resolve();
+				await subscribing;
+			}
+		});
+
+		it("follows the active Yunlian group between turns, including when the old group still exists", async () => {
+			const old = "yunlian-default";
+			const next = "yunlian-vip";
+			const providers = { [old]: group(old), [next]: group(next) };
+			configure({ model_provider: old, model_providers: providers });
+			const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+			const sessionId = session.id;
+			const { rec, state } = await open(session);
+			await client.request("session.prompt", { sessionId, text: "wait here" });
+			await expect.poll(() => state().runState).toBe("streaming");
+			configure({ model_provider: next, model_providers: providers });
+			expect((await loadedConfig(sessionId)).config).not.toHaveProperty("model_providers");
+			await client.request("session.followUp", { sessionId, text: "later" });
+			await client.request("session.steer", { sessionId, text: "now" });
+			await rec.waitFor(
+				(f) => f.event.type === "message_end" && JSON.stringify(f.event.message).includes("Reply to later"),
+			);
+			expect((await loadedConfig(sessionId)).config?.model_providers).toEqual({ [old]: group(next) });
+			await expect.poll(() => state().runState).toBe("idle");
+			configure({ model_provider: old, model_providers: providers });
+			await client.request("session.prompt", { sessionId, text: "back" });
+			expect((await loadedConfig(sessionId)).config).not.toHaveProperty("model_providers");
+		});
+
+		it("keeps the original thread and window after removing its group and reopening it", async () => {
+			const old = "yunlian-default";
+			const next = "yunlian-fast.1";
+			configure({ model_provider: old, model_providers: { [old]: group(old) } });
+			const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+			const sessionId = session.id;
+			await promptModel(session);
+			configure({ model_provider: next, model_providers: { [next]: { ...group(next), auth: null } } });
+			await client.request("session.setContextWindow", { sessionId, contextWindow: 1_000_000 });
+			const expected = {
+				thread_unload_delay_secs: 0,
+				model_context_window: 1_000_000,
+				model_providers: { [old]: group(next) },
+			};
+			expect((await loadedConfig(sessionId)).config).toEqual(expected);
+			await client.request("session.close", { sessionId });
+			expect(await runtime().listSessions(workspace)).toContainEqual(
+				expect.objectContaining({ id: sessionId, modelProvider: old }),
+			);
+			await client.request("session.open", { workspaceId: workspace.id, sessionId });
+			expect((await loadedConfig(sessionId)).config).toEqual(expected);
+			const snapshot = await client.request("session.snapshot", { sessionId });
+			expect(snapshot.messages.length).toBeGreaterThanOrEqual(2);
+			expect(JSON.stringify(snapshot)).not.toContain(`test-${next}`);
+			await client.request("session.setContextWindow", { sessionId, contextWindow: null });
+			expect((await loadedConfig(sessionId)).config?.model_providers).toEqual({ [old]: group(next) });
+		});
+
+		it("keeps the loaded thread intact when the last group is removed and recovers after binding", async () => {
+			const old = "yunlian-default";
+			const next = "yunlian-vip";
+			configure({ model_provider: old, model_providers: { [old]: group(old) } });
+			const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+			const sessionId = session.id;
+			configure({ model_provider: "openai", model_providers: {} });
+			await expect(client.request("session.setContextWindow", { sessionId, contextWindow: 128_000 })).rejects.toThrow(
+				"个人中心",
+			);
+			expect((await loadedConfig(sessionId)).loaded).toBe(true);
+			configure({ model_provider: next, model_providers: { [next]: group(next) } });
+			await promptModel(session);
+			expect((await loadedConfig(sessionId)).config?.model_providers).toEqual({ [old]: group(next) });
+		});
 
 		/** The model a prompt in the session runs with. */
 		async function promptModel(session: SessionSummary): Promise<unknown> {

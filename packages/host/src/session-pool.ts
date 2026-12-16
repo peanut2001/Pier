@@ -5,6 +5,7 @@ import {
 	type AgentRuntimeId,
 	type AgentRuntimeInfo,
 	DEFAULT_AGENT_RUNTIME,
+	handoffDisplayText,
 	PierProtocolError,
 	type ProgressSettings,
 	type SessionCleanupResult,
@@ -16,8 +17,9 @@ import {
 import type { ConfigStore } from "./config.ts";
 import type { ContextLimitStore } from "./context-limits.ts";
 import type { ManagedSession, ManagedSessionOptions } from "./managed-session.ts";
+import type { ImportConversation } from "./native-handoff/conversation.ts";
 import type { ProgressStore } from "./progress-store.ts";
-import type { AgentRuntime, StoredSession } from "./runtimes/types.ts";
+import type { AgentRuntime, SessionPreview, StoredSession } from "./runtimes/types.ts";
 import type { SessionArchiveStore } from "./session-archive.ts";
 import { SessionLock } from "./session-lock.ts";
 
@@ -44,6 +46,7 @@ export interface SessionPoolOptions {
 	archive: SessionArchiveStore;
 	/** Context limits of sessions and the defaults of each runtime (1.64). */
 	contextLimits?: ContextLimitStore;
+	contextWindows?: ContextLimitStore;
 	/** Progress updates of sessions (1.78). */
 	progress?: ProgressStore;
 	uiTimeoutMs?: number;
@@ -108,7 +111,14 @@ export class SessionPool {
 			this.options.runtimes.map(async (r) => {
 				const info = await r.info();
 				const limit = info.capabilities.contextLimit ? limits?.defaultFor(r.id) : undefined;
-				return limit === undefined ? info : { ...info, contextLimitDefault: limit };
+				const window = info.capabilities.sessionContextWindow
+					? this.options.contextWindows?.defaultFor(r.id)
+					: undefined;
+				return {
+					...info,
+					...(limit === undefined ? {} : { contextLimitDefault: limit }),
+					...(window === undefined ? {} : { contextWindowDefault: window }),
+				};
 			}),
 		);
 	}
@@ -177,14 +187,21 @@ export class SessionPool {
 		};
 	}
 
-	private sessionOptions(workspace: WorkspaceInfo, contextLimit?: number): ManagedSessionOptions {
+	private sessionOptions(
+		workspace: WorkspaceInfo,
+		contextLimit?: number,
+		contextWindow?: number,
+	): ManagedSessionOptions {
 		return {
 			workspace: this.workspaceAccessor(workspace),
 			locksDir: this.options.locksDir,
 			...(this.options.uiTimeoutMs === undefined ? {} : { uiTimeoutMs: this.options.uiTimeoutMs }),
 			...(this.options.eventLogCapacity === undefined ? {} : { eventLogCapacity: this.options.eventLogCapacity }),
 			...(contextLimit === undefined ? {} : { contextLimit }),
+			...(contextWindow === undefined ? {} : { contextWindow }),
 			onReplaced: (session, previousId) => {
+				// The record of a handoff belongs to the conversation that was replaced.
+				session.setPendingHandoff(undefined);
 				this.sessions.delete(previousId);
 				this.sessions.set(session.id, session);
 				// The new session (pi's `/new`, `/fork`, ...) keeps the limit the old one had.
@@ -221,6 +238,8 @@ export class SessionPool {
 	/** Store the session's context limit under its (possibly new) id. */
 	private rememberLimit(session: ManagedSession): void {
 		if (session.limit !== undefined) this.options.contextLimits?.set(session.runtimeId, session.id, session.limit);
+		if (session.windowOverride !== undefined)
+			this.options.contextWindows?.set(session.runtimeId, session.id, session.windowOverride);
 	}
 
 	/** The context limit a stored session of `runtime` has (1.64). */
@@ -247,6 +266,20 @@ export class SessionPool {
 		return defaultLimit === undefined ? { contextInfo } : { contextInfo, defaultLimit };
 	}
 
+	async setContextWindow(sessionId: string, window: number | undefined, asDefault = false) {
+		const session = this.require(sessionId);
+		const contextInfo = await session.setContextWindow(window);
+		const { contextLimits, contextWindows } = this.options;
+		contextWindows?.set(session.runtimeId, session.id, window);
+		contextLimits?.set(session.runtimeId, session.id, undefined);
+		if (asDefault) {
+			contextWindows?.setDefault(session.runtimeId, window);
+			contextLimits?.setDefault(session.runtimeId, undefined);
+		}
+		const defaultWindow = contextWindows?.defaultFor(session.runtimeId);
+		return { contextInfo, ...(defaultWindow === undefined ? {} : { defaultWindow }) };
+	}
+
 	async create(workspace: WorkspaceInfo, name?: string, runtimeId?: AgentRuntimeId): Promise<ManagedSession> {
 		const runtime = this.runtime(runtimeId);
 		const info = await runtime.info();
@@ -254,13 +287,53 @@ export class SessionPool {
 			throw new PierProtocolError("CONFLICT", info.reason ?? `${runtime.name} is not available on this computer`);
 		}
 		const limit = runtime.capabilities.contextLimit ? this.options.contextLimits?.defaultFor(runtime.id) : undefined;
-		const session = this.add(await runtime.create(this.sessionOptions(workspace, limit)));
+		const window = runtime.capabilities.sessionContextWindow
+			? this.options.contextWindows?.defaultFor(runtime.id)
+			: undefined;
+		const session = this.add(await runtime.create(this.sessionOptions(workspace, limit, window)));
 		this.rememberLimit(session);
 		if (name) {
 			try {
 				await session.rename(name);
 			} catch (error) {
 				this.options.log?.(`naming the new session failed: ${error instanceof Error ? error.message : error}`);
+			}
+		}
+		return session;
+	}
+
+	/**
+	 * A new session of `runtimeId` holding `conversation` in the runtime's own format (`session.handoff`,
+	 * 1.87). Throws `UNSUPPORTED` for runtimes that cannot, and whatever the runtime throws.
+	 */
+	async importConversation(
+		workspace: WorkspaceInfo,
+		runtimeId: AgentRuntimeId,
+		conversation: ImportConversation,
+		name?: string,
+	): Promise<ManagedSession> {
+		const runtime = this.runtime(runtimeId);
+		if (!runtime.importConversation || !runtime.capabilities.nativeHandoff) {
+			throw new PierProtocolError("UNSUPPORTED", `${runtime.name} cannot take a conversation in its own format`);
+		}
+		const info = await runtime.info();
+		if (!info.available) {
+			throw new PierProtocolError("CONFLICT", info.reason ?? `${runtime.name} is not available on this computer`);
+		}
+		const limit = runtime.capabilities.contextLimit ? this.options.contextLimits?.defaultFor(runtime.id) : undefined;
+		const window = runtime.capabilities.sessionContextWindow
+			? this.options.contextWindows?.defaultFor(runtime.id)
+			: undefined;
+		const session = this.add(
+			await runtime.importConversation(this.sessionOptions(workspace, limit, window), conversation),
+		);
+		this.rememberLimit(session);
+		this.storedLists.delete(workspace.id);
+		if (name) {
+			try {
+				await session.rename(name);
+			} catch (error) {
+				this.options.log?.(`naming the converted session failed: ${error instanceof Error ? error.message : error}`);
 			}
 		}
 		return session;
@@ -274,7 +347,7 @@ export class SessionPool {
 	 * Open a session that belongs to `workspace`. Paths must come from the workspace's
 	 * session list, so clients cannot make the host parse arbitrary files.
 	 */
-	async open(workspace: WorkspaceInfo, target: OpenTarget): Promise<ManagedSession> {
+	async open(workspace: WorkspaceInfo, target: OpenTarget, preview?: SessionPreview): Promise<ManagedSession> {
 		if ("sessionId" in target) {
 			const active = this.sessions.get(target.sessionId);
 			if (active) {
@@ -285,7 +358,7 @@ export class SessionPool {
 		const recent = this.recentStored(workspace, target);
 		if (recent) {
 			try {
-				return await this.openStored(workspace, recent);
+				return await this.openStored(workspace, recent, preview);
 			} catch (error) {
 				// Listed a while ago: when it is gone since, say so instead of how opening it failed.
 				this.storedLists.delete(workspace.id);
@@ -298,10 +371,14 @@ export class SessionPool {
 		}
 		const entry = findEntry(await this.listStored(workspace), target);
 		if (!entry) throw new PierProtocolError("NOT_FOUND", "Session not found in this workspace");
-		return this.openStored(workspace, entry);
+		return this.openStored(workspace, entry, preview);
 	}
 
-	private async openStored(workspace: WorkspaceInfo, entry: StoredEntry): Promise<ManagedSession> {
+	private async openStored(
+		workspace: WorkspaceInfo,
+		entry: StoredEntry,
+		preview?: SessionPreview,
+	): Promise<ManagedSession> {
 		const { runtime, stored } = entry;
 		const active = (stored.path ? this.findActiveByPath(stored.path) : undefined) ?? this.sessions.get(stored.id);
 		if (active) return active;
@@ -311,7 +388,11 @@ export class SessionPool {
 		const pending = this.opening.get(key);
 		if (pending) return pending;
 		const limit = this.storedLimit(runtime, stored.id);
-		const promise = (async () => this.add(await runtime.open(this.sessionOptions(workspace, limit), stored)))();
+		const window = runtime.capabilities.sessionContextWindow
+			? this.options.contextWindows?.get(runtime.id, stored.id)
+			: undefined;
+		const promise = (async () =>
+			this.add(await runtime.open(this.sessionOptions(workspace, limit, window), stored, preview)))();
 		this.opening.set(key, promise);
 		try {
 			return await promise;
@@ -330,7 +411,12 @@ export class SessionPool {
 		if (!source.capabilities.fork) throw new PierProtocolError("UNSUPPORTED", "This session cannot be forked");
 		const runtime = this.runtime(source.runtimeId);
 		// A fork continues the same conversation, so it keeps the limit.
-		const forked = await runtime.fork(source, entryId, position, this.sessionOptions(workspace, source.limit));
+		const forked = await runtime.fork(
+			source,
+			entryId,
+			position,
+			this.sessionOptions(workspace, source.limit, source.windowOverride),
+		);
 		this.add(forked.session);
 		this.rememberLimit(forked.session);
 		return forked;
@@ -349,7 +435,7 @@ export class SessionPool {
 				createdAt: info.created.toISOString(),
 				modifiedAt: info.modified.toISOString(),
 				messageCount: info.messageCount,
-				firstMessage: stripTrailingImageHints(info.firstMessage).slice(0, 200),
+				firstMessage: handoffDisplayText(stripTrailingImageHints(info.firstMessage)).slice(0, 200),
 				...(info.parentSessionPath ? { parentSessionPath: info.parentSessionPath } : {}),
 				active: false,
 				state: "inactive",
@@ -389,6 +475,7 @@ export class SessionPool {
 		const forget = () => {
 			this.options.archive.set([sessionId], false);
 			this.options.contextLimits?.set(runtimeId, sessionId, undefined);
+			this.options.contextWindows?.set(runtimeId, sessionId, undefined);
 			this.options.progress?.delete(sessionId);
 		};
 		if (key) this.deleting.add(key);

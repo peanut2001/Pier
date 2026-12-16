@@ -16,7 +16,8 @@ import type { SessionSummary, WorkspaceInfo } from "@pier/protocol";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { claudeProjectKey } from "../src/claude/claude-runtime.ts";
 import { FakeClaude, streamText } from "./fake-claude.ts";
-import { Recorder, startTestHost, type TestHost } from "./helpers.ts";
+import { messageText, samplePiSession } from "./handoff-fixtures.ts";
+import { fauxAssistantMessage, Recorder, startTestHost, type TestHost } from "./helpers.ts";
 
 const MODELS = [
 	{
@@ -124,6 +125,147 @@ describe("Claude Code runtime", () => {
 		const models = await client.request("model.list", { workspaceId: workspace.id, runtime: "claude-code" });
 		expect(models.models.map((m) => m.id)).toEqual(["default", "haiku"]);
 		expect(models.current?.id).toBe("default");
+	});
+
+	it("hands sessions off between pi and Claude Code (1.81)", async () => {
+		const claudeTexts: string[] = [];
+		fake.responder = async function* (ctx) {
+			claudeTexts.push(ctx.text);
+			yield {
+				type: "assistant",
+				message: { id: "msg_handoff", content: [{ type: "text", text: "Login form updated; tests left." }] },
+			};
+		};
+		const piTexts: string[] = [];
+		t.faux.setResponses([
+			fauxAssistantMessage("Started the login form."),
+			(context) => {
+				const user = (context.messages as Array<{ role: string; content: unknown }>).filter((m) => m.role === "user");
+				const content = user.at(-1)?.content;
+				piTexts.push(
+					typeof content === "string"
+						? content
+						: ((content ?? []) as Array<{ text?: string }>).map((part) => part.text ?? "").join(""),
+				);
+				return fauxAssistantMessage("done");
+			},
+		]);
+		const { session: piSession } = await client.request("session.create", { workspaceId: workspace.id });
+		const pi = await open(piSession);
+		await client.request("session.prompt", { sessionId: piSession.id, text: "build the login form" });
+		await pi.rec.waitForType("agent_settled");
+
+		const toClaude = await client.request("session.handoff", {
+			workspaceId: workspace.id,
+			sessionId: piSession.id,
+			runtime: "claude-code",
+			mode: "record",
+		});
+		expect(toClaude.session).toMatchObject({ runtime: "claude-code", name: "接续：build the login form" });
+		const claude = await open(toClaude.session);
+		await client.request("session.prompt", { sessionId: toClaude.session.id, text: "add the tests" });
+		await claude.rec.waitForType("agent_settled");
+		expect(claudeTexts[0]).toMatch(/^<pier-handoff from="pi" session="[^"]+" title="build the login form">\n/);
+		expect(claudeTexts[0]).toContain("**pi**：Started the login form.");
+		expect(claudeTexts[0]?.endsWith("\n\nadd the tests")).toBe(true);
+		const first = buildTranscript(claude.state()).find((item) => item.kind === "user");
+		expect(first).toMatchObject({ text: "add the tests", handoff: { runtime: "pi" } });
+
+		// Reopened from Claude Code's own file, the record is still there and the title is the name.
+		await client.request("session.close", { sessionId: toClaude.session.id });
+		const listed = (await client.request("session.list", { workspaceId: workspace.id })).sessions.find(
+			(s) => s.id === toClaude.session.id,
+		);
+		expect(listed?.firstMessage).toBe("add the tests");
+		const toPi = await client.request("session.handoff", {
+			workspaceId: workspace.id,
+			sessionId: toClaude.session.id,
+			mode: "record",
+		});
+		expect(toPi.session.runtime).toBe("pi");
+		const back = await open(toPi.session);
+		await client.request("session.prompt", { sessionId: toPi.session.id, text: "review it" });
+		await back.rec.waitForType("agent_settled");
+		expect(piTexts[0]).toMatch(/^<pier-handoff from="claude-code"/);
+		expect(piTexts[0]).toContain("**Claude Code**：Login form updated; tests left.");
+		expect(piTexts[0]).toContain("更早一次交接的记录（来自 PI 的会话「build the login form」）");
+	});
+
+	it("hands sessions to Claude Code and back in each agent's own format (1.87)", async () => {
+		const seen: Array<{ text: string; history: Array<{ type: string; message: unknown }> }> = [];
+		fake.responder = async function* (ctx) {
+			seen.push({ text: ctx.text, history: ctx.history });
+			yield {
+				type: "assistant",
+				message: { id: "msg_native", content: [{ type: "text", text: "Added the test script." }] },
+			};
+		};
+		const source = await samplePiSession(t, workspace);
+		const toClaude = await client.request("session.handoff", {
+			workspaceId: workspace.id,
+			sessionId: source.id,
+			runtime: "claude-code",
+		});
+		expect(toClaude.handoff).toMatchObject({ mode: "native", turns: 2, nativeTurns: 2 });
+		expect(toClaude.session).toMatchObject({
+			runtime: "claude-code",
+			name: "接续：Fix greeting",
+			pendingHandoff: { sessionId: source.id, runtime: "pi", mode: "native" },
+		});
+		// The conversation is a Claude Code session file in Claude Code's project directory.
+		const file = join(configDir, "projects", claudeProjectKey(t.workspaceDir), `${toClaude.session.id}.jsonl`);
+		expect(existsSync(file)).toBe(true);
+		const claude = await open(toClaude.session);
+		const tools = buildTranscript(claude.state())
+			.flatMap((item) => (item.kind === "assistant" ? item.blocks : []))
+			.flatMap((block) => (block.kind === "tool" ? [block.call.name] : []));
+		expect(tools).toEqual(["read", "edit", "bash", "grep"]);
+
+		await client.request("session.prompt", { sessionId: toClaude.session.id, text: "add the test script" });
+		await claude.rec.waitForType("agent_settled");
+		const turn = seen[0];
+		expect(turn?.text).toMatch(/^<pier-handoff from="pi" session="[^"]+" title="Fix greeting" mode="native">\n/);
+		expect(turn?.text.endsWith("\n\nadd the test script")).toBe(true);
+		const blocks = (turn?.history ?? []).flatMap((entry) => {
+			const content = (entry.message as { content?: unknown }).content;
+			return Array.isArray(content) ? (content as Array<{ type: string; name?: string; input?: unknown }>) : [];
+		});
+		expect(blocks.filter((b) => b.type === "tool_use").map((b) => b.name)).toEqual(["Read", "Edit", "Bash", "Grep"]);
+		expect(blocks.filter((b) => b.type === "tool_result")).toHaveLength(4);
+		expect(blocks.find((b) => b.name === "Edit")?.input).toEqual({
+			file_path: join(t.workspaceDir, "greeting.txt"),
+			old_string: "hello",
+			new_string: "hi",
+		});
+
+		// Claude Code → pi, reopened from Claude Code's own file.
+		await client.request("session.close", { sessionId: toClaude.session.id });
+		const contexts: Array<Array<{ role: string; content?: unknown }>> = [];
+		t.faux.setResponses([
+			(context) => {
+				contexts.push(context.messages as Array<{ role: string; content?: unknown }>);
+				return fauxAssistantMessage("reviewed");
+			},
+		]);
+		const toPi = await client.request("session.handoff", {
+			workspaceId: workspace.id,
+			sessionId: toClaude.session.id,
+		});
+		expect(toPi.handoff).toMatchObject({ mode: "native", turns: 3, nativeTurns: 3 });
+		const back = await open(toPi.session);
+		await client.request("session.prompt", { sessionId: toPi.session.id, text: "review it" });
+		await back.rec.waitForType("agent_settled");
+		const messages = (contexts[0] ?? []).filter((m) => m.role !== "system");
+		const piTools = messages.flatMap((m) =>
+			m.role === "assistant"
+				? ((m.content ?? []) as Array<{ type: string; name?: string }>).filter((p) => p.type === "toolCall")
+				: [],
+		);
+		expect(piTools.map((c) => c.name)).toEqual(["read", "edit", "bash", "grep"]);
+		expect(messages.filter((m) => m.role === "assistant").map(messageText)).toContain("Added the test script.");
+		expect(messageText(messages.at(-1))).toMatch(
+			/^<pier-handoff from="claude-code"[^>]*mode="native">[\s\S]*review it$/,
+		);
 	});
 
 	it("streams a reply, asks for approval, and stores the session", async () => {
@@ -500,6 +642,28 @@ describe("Claude Code runtime", () => {
 		expect(state().contextInfo).not.toHaveProperty("contextLimit");
 	});
 
+	it("resumes the same Claude conversation with its native standard and long context modes", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "claude-code" });
+		const { rec } = await open(session);
+		const sessionId = session.id;
+		await expect(
+			client.request("session.setContextWindow", { sessionId, contextWindow: 350_000 }),
+		).rejects.toMatchObject({ code: "BAD_REQUEST" });
+		for (const window of [200_000, 1_000_000, null]) {
+			await client.request("session.setContextWindow", { sessionId, contextWindow: window });
+			const from = rec.mark();
+			await client.request("session.prompt", { sessionId, text: "hello" });
+			await rec.waitForType("agent_settled", from);
+			const options = fake.options.at(-1);
+			const env = options?.env as NodeJS.ProcessEnv | undefined;
+			expect(env?.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe(
+				window === null ? process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT : window === 200_000 ? "1" : "0",
+			);
+			expect(options?.betas).toEqual(window === 1_000_000 ? ["context-1m-2025-08-07"] : undefined);
+			expect(options?.settings).toBeUndefined();
+			expect(options?.resume ?? options?.sessionId).toBe(sessionId);
+		}
+	});
 	it("lets Claude Code predict the next prompt and restarts it when the setting changes (1.76)", async () => {
 		fake.responder = async function* (ctx) {
 			yield* streamText(`msg_${ctx.text}`, `reply to ${ctx.text}`);

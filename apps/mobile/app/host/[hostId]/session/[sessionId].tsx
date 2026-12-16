@@ -4,20 +4,22 @@ import {
 	type ChatState,
 	clampThinking,
 	contextBudget,
-	contextLimitPresets,
+	contextEditor,
 	isRole,
 	parseContextLimit,
 	sessionUsage,
+	sessionWindowNote,
 	supportedThinkingLevels,
 	userText,
 } from "@pier/chat-state";
-import type {
-	AgentRuntimeInfo,
-	ApprovalPolicy,
-	ForkPoint,
-	ModelInfo,
-	SessionContextInfo,
-	SessionSummary,
+import {
+	type AgentRuntimeInfo,
+	type ApprovalPolicy,
+	type ForkPoint,
+	handoffDisplayText,
+	type ModelInfo,
+	type SessionContextInfo,
+	type SessionSummary,
 } from "@pier/protocol";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
@@ -33,15 +35,18 @@ import {
 	View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { AgentPicker } from "../../../../src/components/AgentPicker.tsx";
 import { Composer } from "../../../../src/components/Composer.tsx";
 import { KeyboardAvoider } from "../../../../src/components/KeyboardAvoider.tsx";
 import { PendingRequests } from "../../../../src/components/PendingRequests.tsx";
+import { SpeechSettings } from "../../../../src/components/SpeechSettings.tsx";
+import { SpeedPicker } from "../../../../src/components/SpeedPicker.tsx";
 import { ThinkingSlider } from "../../../../src/components/ThinkingSlider.tsx";
 import { Transcript } from "../../../../src/components/Transcript.tsx";
 import {
 	confirmDestructive,
-	HeaderAction,
 	Icon,
+	IconButton,
 	type IconName,
 	Muted,
 	PromptSheet,
@@ -182,8 +187,8 @@ function PolicySheet({ workspaceId, onClose }: { workspaceId: string; onClose: (
 }
 
 /**
- * The composer's model sheet, as on the desktop: the thinking-level slider on top, then the
- * models to switch to.
+ * The composer's model sheet, as on the desktop: the thinking-level slider on top, Codex's speed
+ * when the session supports Fast mode, then the models to switch to.
  */
 function ModelSheet({ chat, onClose }: { chat: ChatController; onClose: () => void }) {
 	const p = usePalette();
@@ -231,6 +236,17 @@ function ModelSheet({ chat, onClose }: { chat: ChatController; onClose: () => vo
 							<Muted>这个模型不支持调节思考程度</Muted>
 						)}
 					</View>
+				) : null}
+				{state.capabilities?.fastMode ? (
+					<MenuSection icon="flash-outline" title="速度">
+						<SpeedPicker
+							value={state.speed ?? "standard"}
+							supportsUltrafast={current?.supportsUltrafast}
+							disabled={!!state.closed}
+							onChange={(speed) => chat.setSpeed(speed)}
+						/>
+						<Muted style={styles.policyNote}>从下一轮请求生效</Muted>
+					</MenuSection>
 				) : null}
 				<MenuSection icon="sparkles-outline" title="模型">
 					{!models ? <ActivityIndicator color={p.accent} /> : null}
@@ -323,8 +339,9 @@ function UsageCard({ chat, onLimit }: { chat: ChatState; onLimit?: () => void })
 	const p = usePalette();
 	const usage = sessionUsage(chat);
 	const context = contextShare(chat);
-	const limit = chat.contextInfo?.contextLimit;
-	const canLimit = !!onLimit && !!chat.capabilities?.contextLimit;
+	const editor = contextEditor(chat);
+	const limit = editor?.current;
+	const canLimit = !!onLimit && !!editor;
 	if (!usage.lastContext && !usage.input && !usage.output && !context.window && !canLimit) return null;
 	const stats: [string, string][] = [];
 	if (usage.input || usage.output) {
@@ -366,7 +383,7 @@ function UsageCard({ chat, onLimit }: { chat: ChatState; onLimit?: () => void })
 					onPress={onLimit}
 					style={({ pressed }) => [styles.limitRow, { borderColor: p.border }, pressed && styles.pressed]}
 				>
-					<Text style={[styles.usageLabel, styles.flex, { color: p.muted }]}>上下文上限</Text>
+					<Text style={[styles.usageLabel, styles.flex, { color: p.muted }]}>{editor.title}</Text>
 					<Text style={[styles.usageValue, { color: limit !== undefined ? p.accent : p.text }]}>
 						{limit !== undefined ? formatTokens(limit) : "跟随模型"}
 					</Text>
@@ -457,17 +474,14 @@ function ForkSheet({
 	);
 }
 
-/**
- * Limit the session's context (1.64): the agent compacts before the context grows past the limit.
- * Presets below the model's window, a typed value, and whether new sessions of the agent start
- * with it too.
- */
+/** Edit the pi provider window or the session limit advertised by the host. */
 function ContextLimitSheet({ chat, onClose }: { chat: ChatController; onClose: () => void }) {
 	const store = useStore();
 	const p = usePalette();
 	const view = useChatView(chat);
 	const state = view?.chat ?? chat.chat;
-	const support = state.capabilities?.contextLimit;
+	const editor = contextEditor(state);
+	const model = editor?.model;
 	const runtimeId = state.session?.runtime;
 	const [runtime, setRuntime] = useState<AgentRuntimeInfo>();
 	const [asDefault, setAsDefault] = useState(false);
@@ -475,6 +489,7 @@ function ContextLimitSheet({ chat, onClose }: { chat: ChatController; onClose: (
 	const [error, setError] = useState<string>();
 	const [saving, setSaving] = useState<number | null | "custom">();
 	useEffect(() => {
+		if (model) return;
 		let alive = true;
 		void store.availableRuntimes().then((runtimes) => {
 			if (alive) setRuntime(runtimes.find((r) => r.id === (runtimeId ?? "pi")));
@@ -482,32 +497,36 @@ function ContextLimitSheet({ chat, onClose }: { chat: ChatController; onClose: (
 		return () => {
 			alive = false;
 		};
-	}, [store, runtimeId]);
-	if (!support) return null;
-	const modelWindow = state.contextInfo?.contextWindow ?? state.model?.contextWindow;
-	const current = state.contextInfo?.contextLimit;
-	const presets = contextLimitPresets(support.min, modelWindow);
-	if (current !== undefined && !presets.includes(current)) presets.push(current);
-	presets.sort((a, b) => a - b);
+	}, [store, runtimeId, model]);
+	if (!editor) return null;
+	const { current, presets, min, window: modelWindow, support } = editor;
 	const agent = runtime?.name ?? agentRuntimeLabel(runtimeId);
-	const defaultLimit = runtime?.contextLimitDefault;
+	const defaultLimit = editor.sessionWindow
+		? runtime?.contextWindowDefault
+		: model
+			? undefined
+			: runtime?.contextLimitDefault;
 
 	const apply = async (limit: number | null, key: number | null | "custom" = limit) => {
-		if (limit !== null && limit < support.min) {
-			setError(`${agent} 的上下文上限至少为 ${formatTokens(support.min)}`);
+		if (limit !== null && limit < min) {
+			setError(`${agent} 的上下文上限至少为 ${formatTokens(min)}`);
 			return;
 		}
 		setSaving(key);
-		const result = await chat.setContextLimit(limit, asDefault);
+		const result = await chat.setContextSize(limit, asDefault);
 		setSaving(undefined);
 		if (result) onClose();
 	};
 	const options: Array<{ limit: number | null; label: string; detail?: string }> = [
-		{
-			limit: null,
-			label: "跟随模型",
-			detail: modelWindow ? `模型窗口 ${formatTokens(modelWindow)}` : "使用模型的上下文窗口",
-		},
+		...(model
+			? []
+			: [
+					{
+						limit: null,
+						label: "跟随模型",
+						detail: modelWindow ? `最近可用 ${formatTokens(modelWindow)}` : "使用模型的上下文窗口",
+					},
+				]),
 		...presets.map((limit) => ({
 			limit,
 			label: formatTokens(limit),
@@ -517,7 +536,7 @@ function ContextLimitSheet({ chat, onClose }: { chat: ChatController; onClose: (
 	return (
 		<Sheet onClose={onClose}>
 			<ScrollView contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
-				<MenuSection icon="layers-outline" title="上下文上限">
+				<MenuSection icon="layers-outline" title={editor.title}>
 					<View style={[styles.group, { backgroundColor: p.bg }]}>
 						{options.map((option, index) => {
 							const selected = option.limit === null ? current === undefined : current === option.limit;
@@ -548,66 +567,142 @@ function ContextLimitSheet({ chat, onClose }: { chat: ChatController; onClose: (
 							);
 						})}
 					</View>
-					<View style={[styles.limitCustom, { backgroundColor: p.bg }]}>
-						<TextInput
-							testID="context-limit-custom"
-							value={custom}
-							onChangeText={(text) => {
-								setCustom(text);
-								setError(undefined);
-							}}
-							placeholder={`自定义，如 ${formatTokens(Math.max(support.min, 150_000))}`}
-							placeholderTextColor={p.faint}
-							autoCapitalize="none"
-							autoCorrect={false}
-							returnKeyType="done"
-							onSubmitEditing={() => {
-								const limit = parseContextLimit(custom);
-								if (limit === undefined) setError("请输入 token 数，例如 200k、150000 或 1.5m");
-								else void apply(limit, "custom");
-							}}
-							style={[styles.limitInput, { color: p.text }]}
-						/>
-						<Pressable
-							accessibilityRole="button"
-							disabled={!custom.trim() || saving !== undefined}
-							onPress={() => {
-								const limit = parseContextLimit(custom);
-								if (limit === undefined) setError("请输入 token 数，例如 200k、150000 或 1.5m");
-								else void apply(limit, "custom");
-							}}
-							style={({ pressed }) => [pressed && styles.pressed, !custom.trim() && styles.disabled]}
-						>
-							{saving === "custom" ? (
-								<ActivityIndicator size="small" color={p.accent} />
-							) : (
-								<Text style={[styles.limitSet, { color: p.accent }]}>设置</Text>
-							)}
-						</Pressable>
-					</View>
-					{error ? <Text style={[styles.policyNote, { color: p.danger }]}>{error}</Text> : null}
-					<View style={[styles.limitDefault, { backgroundColor: p.bg }]}>
-						<View style={styles.flex}>
-							<Text style={[styles.limitDefaultText, { color: p.text }]}>同时作为 {agent} 新会话的默认上限</Text>
-							{defaultLimit !== undefined ? (
-								<Muted style={styles.optionText}>当前默认：{formatTokens(defaultLimit)}</Muted>
-							) : null}
+					{editor.custom && (
+						<View style={[styles.limitCustom, { backgroundColor: p.bg }]}>
+							<TextInput
+								testID="context-limit-custom"
+								value={custom}
+								onChangeText={(text) => {
+									setCustom(text);
+									setError(undefined);
+								}}
+								placeholder={`自定义，如 ${formatTokens(Math.max(min, 150_000))}`}
+								placeholderTextColor={p.faint}
+								autoCapitalize="none"
+								autoCorrect={false}
+								returnKeyType="done"
+								onSubmitEditing={() => {
+									const limit = parseContextLimit(custom);
+									if (limit === undefined) setError("请输入 token 数，例如 200k、150000 或 1.5m");
+									else void apply(limit, "custom");
+								}}
+								style={[styles.limitInput, { color: p.text }]}
+							/>
+							<Pressable
+								accessibilityRole="button"
+								disabled={!custom.trim() || saving !== undefined}
+								onPress={() => {
+									const limit = parseContextLimit(custom);
+									if (limit === undefined) setError("请输入 token 数，例如 200k、150000 或 1.5m");
+									else void apply(limit, "custom");
+								}}
+								style={({ pressed }) => [pressed && styles.pressed, !custom.trim() && styles.disabled]}
+							>
+								{saving === "custom" ? (
+									<ActivityIndicator size="small" color={p.accent} />
+								) : (
+									<Text style={[styles.limitSet, { color: p.accent }]}>设置</Text>
+								)}
+							</Pressable>
 						</View>
-						<Switch value={asDefault} onValueChange={setAsDefault} disabled={saving !== undefined} />
-					</View>
-					<Muted style={styles.policyNote}>
-						{support.enforcement === "turn"
-							? "每轮结束后检查，超过上限就压缩上下文；一轮之内仍可能暂时超过上限。"
-							: "上下文接近上限时自动压缩；正在运行时修改，最迟在这一轮结束后生效。"}
-						上限不会超过模型窗口，最小 {formatTokens(support.min)}。
-					</Muted>
+					)}
+					{error ? <Text style={[styles.policyNote, { color: p.danger }]}>{error}</Text> : null}
+					{!model && (
+						<View style={[styles.limitDefault, { backgroundColor: p.bg }]}>
+							<View style={styles.flex}>
+								<Text style={[styles.limitDefaultText, { color: p.text }]}>
+									同时作为 {agent} 新会话的默认{editor.sessionWindow ? "窗口" : "上限"}
+								</Text>
+								{defaultLimit !== undefined ? (
+									<Muted style={styles.optionText}>当前默认：{formatTokens(defaultLimit)}</Muted>
+								) : null}
+							</View>
+							<Switch value={asDefault} onValueChange={setAsDefault} disabled={saving !== undefined} />
+						</View>
+					)}
+					{model ? (
+						<Muted style={styles.policyNote}>
+							保存到 {model.providerName ?? model.provider} 的 {model.id} 配置，使用该模型的所有 pi 会话都会生效。
+						</Muted>
+					) : editor.sessionWindow ? (
+						<Muted style={styles.policyNote}>{sessionWindowNote(runtimeId)}</Muted>
+					) : (
+						<Muted style={styles.policyNote}>
+							{support?.enforcement === "turn"
+								? "每轮结束后检查，超过上限就压缩上下文；一轮之内仍可能暂时超过上限。"
+								: "上下文接近上限时自动压缩；正在运行时修改，最迟在这一轮结束后生效。"}
+							上限不会超过模型窗口，最小 {formatTokens(min)}。
+						</Muted>
+					)}
 				</MenuSection>
 			</ScrollView>
 		</Sheet>
 	);
 }
 
-type SubSheet = "rename" | "compact" | "fork" | "contextLimit";
+type SubSheet = "rename" | "compact" | "fork" | "contextLimit" | "handoff" | "speech";
+
+/**
+ * Pick the agent that takes over the session (1.81): a conversation continues in a new session
+ * with a record of this one, a session with nothing in it yet is replaced. The draft goes along.
+ */
+function AgentSheet({ chat, hostId, onClose }: { chat: ChatController; hostId: string; onClose: () => void }) {
+	const store = useStore();
+	const router = useRouter();
+	const p = usePalette();
+	const [runtimes, setRuntimes] = useState<AgentRuntimeInfo[]>();
+	const state = chat.chat;
+	const source = state.session;
+	useEffect(() => {
+		let alive = true;
+		void store.availableRuntimes().then((list) => {
+			if (alive) setRuntimes(list);
+		});
+		return () => {
+			alive = false;
+		};
+	}, [store]);
+	if (!runtimes) {
+		return (
+			<Sheet onClose={onClose}>
+				<ActivityIndicator style={styles.loading} color={p.accent} />
+			</Sheet>
+		);
+	}
+	const current = source?.runtime ?? "pi";
+	const empty = state.loaded && !state.messages.some((m) => m.role === "user" || m.role === "assistant");
+	// A native handoff (1.87) that has not continued is replaced like an empty session.
+	const pending = empty || source?.pendingHandoff?.mode === "native" ? source?.pendingHandoff : undefined;
+	const native = runtimes.some((r) => r.capabilities?.nativeHandoff);
+	return (
+		<AgentPicker
+			runtimes={runtimes.filter((r) => r.id !== current)}
+			title={empty && !pending ? "由哪个 Agent 来做？" : "交给哪个 Agent 继续？"}
+			subtitle={
+				pending
+					? `选择 ${agentRuntimeLabel(pending.runtime)} 回到原会话，或换一个 Agent 接续`
+					: empty
+						? "这个会话还没有内容：换成所选的 Agent 重新开始"
+						: native
+							? `所选的 Agent 在新会话中接着做“${source ? sessionTitle(source) : "这个会话"}”：Pier 把对话转换成它自己的会话格式，转换不了时改用交接记录；原会话保持不变`
+							: `所选的 Agent 在新会话中接着做“${source ? sessionTitle(source) : "这个会话"}”，带上它的对话、改动过的文件和工作区状态；原会话保持不变`
+			}
+			{...(pending ? { current: pending.runtime } : {})}
+			onPick={async (runtime) => {
+				const summary = store.findSession(chat.sessionId) ?? source;
+				if (!summary) return;
+				const next = await store.switchAgent(summary, runtime, store.draft(chat.sessionId));
+				if (!next) return;
+				onClose();
+				router.replace({
+					pathname: "/host/[hostId]/session/[sessionId]",
+					params: { hostId, sessionId: next.id, workspaceId: next.workspaceId },
+				});
+			}}
+			onClose={onClose}
+		/>
+	);
+}
 
 interface ActionItem {
 	key: string;
@@ -660,6 +755,21 @@ function ActionsSheet({
 	if (caps?.fork !== false) {
 		items.push({ key: "fork", label: "从历史消息分叉", icon: "git-branch-outline", onPress: () => onOpen("fork") });
 	}
+	if (caps?.handoff) {
+		items.push({
+			key: "handoff",
+			label: "切换 Agent",
+			icon: "swap-horizontal-outline",
+			disabled: running,
+			onPress: () => onOpen("handoff"),
+		});
+	}
+	items.push({
+		key: "speech",
+		label: "语音设置",
+		icon: "mic-outline",
+		onPress: () => onOpen("speech"),
+	});
 	if (workspace && store.canBrowseFiles()) {
 		items.push({
 			key: "files",
@@ -809,29 +919,37 @@ export default function SessionScreen() {
 		? sessionTitle({
 				name: state.session.name,
 				firstMessage:
-					state.session.firstMessage || (firstUser && isRole(firstUser, "user") ? userText(firstUser.content) : ""),
+					state.session.firstMessage ||
+					(firstUser && isRole(firstUser, "user") ? handoffDisplayText(userText(firstUser.content)) : ""),
 			})
 		: "会话";
+	// The list is refreshed after `session.rewind`, which may bring the record back (1.81).
+	const pendingHandoff =
+		useMobileState((s) => s.host.sessions[sessionWorkspaceId ?? ""]?.find((x) => x.id === sessionId)?.pendingHandoff) ??
+		state?.session?.pendingHandoff;
 	const running = !!state && isBusy(state.runState);
-	const statusColor = revoked ? p.danger : connection !== "open" ? p.warning : running ? p.accent : p.ok;
+	const statusColor = revoked ? p.danger : connection !== "open" ? p.warning : running ? p.ok : p.faint;
 	const levels = supportedThinkingLevels(state?.model);
 	const thinkingLevel = state && levels.length > 1 ? clampThinking(state.thinkingLevel, levels) : undefined;
 	const context = state ? contextShare(state) : undefined;
+	const contextLabel = context?.ratio !== undefined ? formatPercent(context.ratio) : formatTokens(context?.used ?? 0);
 	const router = useRouter();
 
 	return (
-		<KeyboardAvoider style={[styles.flex, { backgroundColor: p.bg }]} topOffset={insets.top + 44} contentInsetsBottom>
+		<KeyboardAvoider style={[styles.flex, { backgroundColor: p.card }]} topOffset={insets.top + 44} contentInsetsBottom>
 			<Stack.Screen
 				options={{
 					title,
+					headerTitleAlign: "center",
+					headerStyle: { backgroundColor: p.card },
 					headerRight: () =>
 						chat ? (
-							<HeaderAction label="会话选项" icon="ellipsis-horizontal" onPress={() => setSheet("actions")} />
+							<IconButton label="会话选项" icon="ellipsis-horizontal" onPress={() => setSheet("actions")} />
 						) : null,
 				}}
 			/>
 			<View style={[styles.statusBar, { borderColor: p.border }]}>
-				<View style={[styles.chip, styles.chipShrink, { backgroundColor: p.elevated }]}>
+				<View style={[styles.statusItem, styles.connection]}>
 					{running && connection === "open" ? (
 						<PulseDot size={7} color={statusColor} />
 					) : (
@@ -851,16 +969,17 @@ export default function SessionScreen() {
 					<Pressable
 						testID="session-context-chip"
 						onPress={() => chat && setSheet("actions")}
-						style={({ pressed }) => [styles.chip, { backgroundColor: p.elevated }, pressed && styles.pressed]}
-						accessibilityLabel="上下文用量，点按查看详情"
+						style={({ pressed }) => [styles.statusItem, pressed && styles.pressed]}
+						accessibilityRole="button"
+						accessibilityLabel={`上下文用量 ${contextLabel}，点按查看详情`}
 					>
 						<Icon
 							name="layers-outline"
 							size={13}
 							color={context.ratio !== undefined ? contextColor(p, context.ratio) : p.muted}
 						/>
-						<Text style={[styles.statusText, { color: p.text }]} numberOfLines={1}>
-							{context.ratio !== undefined ? formatPercent(context.ratio) : formatTokens(context.used)}
+						<Text style={[styles.statusText, { color: p.muted }]} numberOfLines={1}>
+							上下文 {contextLabel}
 						</Text>
 					</Pressable>
 				) : null}
@@ -868,11 +987,8 @@ export default function SessionScreen() {
 					<Pressable
 						testID="session-policy-chip"
 						onPress={() => chat && setSheet("policy")}
-						style={({ pressed }) => [
-							styles.chip,
-							{ backgroundColor: policy === "auto" ? p.warningSoft : p.elevated },
-							pressed && styles.pressed,
-						]}
+						accessibilityRole="button"
+						style={({ pressed }) => [styles.statusItem, styles.policy, pressed && styles.pressed]}
 						accessibilityLabel={`审批模式：${POLICY_LABEL[policy]}，点按切换`}
 					>
 						<Icon name={POLICY_ICON[policy]} size={13} color={policy === "auto" ? p.warning : p.muted} />
@@ -905,6 +1021,15 @@ export default function SessionScreen() {
 			{chat && state ? (
 				<>
 					<PendingRequests requests={state.pendingUi} respond={(id, response) => void chat.respond(id, response)} />
+					{pendingHandoff && pendingHandoff.mode !== "native" && !state.messages.some((m) => m.role === "user") ? (
+						<View style={[styles.queue, { backgroundColor: p.accentSoft }]}>
+							<Icon name="swap-horizontal-outline" size={14} color={p.accentText} />
+							<Text style={[styles.queueText, { color: p.accentText }]} numberOfLines={3}>
+								接续 {agentRuntimeLabel(pendingHandoff.runtime)} 的会话“{pendingHandoff.title || "未命名会话"}
+								”：发送的第一条消息会带上它的交接记录
+							</Text>
+						</View>
+					) : null}
 					{state.queue.steering.length || state.queue.followUp.length ? (
 						<View style={[styles.queue, { backgroundColor: p.elevated }]}>
 							<Icon name="time-outline" size={14} color={p.muted} />
@@ -918,15 +1043,20 @@ export default function SessionScreen() {
 						<Composer
 							chat={chat}
 							runState={state.runState}
-							model={state.model?.name}
+							model={state.model?.name || state.model?.id}
 							thinkingLevel={thinkingLevel}
 							onModelPress={() => setSheet("model")}
+							agent={state.session?.runtime ?? "pi"}
+							{...(state.capabilities?.handoff ? { onHandoff: () => setSheet("handoff") } : {})}
 						/>
 					</View>
 				</>
 			) : null}
 			{chat && sheet === "policy" ? (
 				<PolicySheet workspaceId={chat.workspaceId} onClose={() => setSheet(undefined)} />
+			) : null}
+			{chat && sheet === "speech" ? (
+				<SpeechSettings client={store.activeClient} onClose={() => setSheet(undefined)} />
 			) : null}
 			{chat && sheet === "model" ? <ModelSheet chat={chat} onClose={() => setSheet(undefined)} /> : null}
 			{chat && sheet === "actions" ? (
@@ -971,6 +1101,9 @@ export default function SessionScreen() {
 				/>
 			) : null}
 			{chat && sheet === "contextLimit" ? <ContextLimitSheet chat={chat} onClose={() => setSheet(undefined)} /> : null}
+			{chat && sheet === "handoff" ? (
+				<AgentSheet chat={chat} hostId={hostId} onClose={() => setSheet(undefined)} />
+			) : null}
 			{chat && sheet === "fork" ? (
 				<ForkSheet
 					chat={chat}
@@ -996,22 +1129,19 @@ const styles = StyleSheet.create({
 		flexDirection: "row",
 		flexWrap: "wrap",
 		alignItems: "center",
-		gap: 8,
-		paddingHorizontal: 14,
-		paddingVertical: 8,
+		columnGap: 16,
+		paddingHorizontal: 18,
 		borderBottomWidth: StyleSheet.hairlineWidth,
 	},
-	chip: {
+	statusItem: {
 		flexDirection: "row",
 		alignItems: "center",
-		gap: 6,
-		paddingHorizontal: 10,
-		height: 28,
-		borderRadius: RADIUS.pill,
-		maxWidth: "65%",
+		gap: 5,
+		minHeight: 40,
 	},
-	chipShrink: { flexShrink: 1 },
-	statusText: { fontSize: 12.5, fontWeight: "600", flexShrink: 1 },
+	connection: { flexShrink: 1, gap: 7 },
+	policy: { marginLeft: "auto" },
+	statusText: { fontSize: 12.5, fontWeight: "500", flexShrink: 1, fontVariant: ["tabular-nums"] },
 	pressed: { opacity: 0.7 },
 	loading: { marginTop: 40 },
 	error: { flexDirection: "row", gap: 8, margin: 16, padding: 14, borderRadius: RADIUS.md },

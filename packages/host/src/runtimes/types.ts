@@ -7,10 +7,13 @@ import type {
 	WorkspaceInfo,
 } from "@pier/protocol";
 import type { ManagedSession, ManagedSessionOptions } from "../managed-session.ts";
+import type { ImportConversation } from "../native-handoff/conversation.ts";
 
 /** A session a runtime stored for a workspace, as shown in `session.list`. */
 export interface StoredSession {
 	id: string;
+	/** Provider pinned in the stored thread, when the runtime requires it on resume. */
+	modelProvider?: string;
 	/** Session file, when the runtime stores sessions in files. */
 	path?: string;
 	name?: string;
@@ -54,6 +57,9 @@ export interface ForkResult {
 	selectedText?: string;
 }
 
+/** Send recent text to the client waiting for a stored session to open (1.88). */
+export type SessionPreview = (messages: unknown[]) => void;
+
 /**
  * An agent runtime (pi, Claude Code, Codex, ...). The session pool asks every runtime for its
  * sessions and routes session operations to the runtime that owns them. Each runtime's
@@ -69,13 +75,20 @@ export interface AgentRuntime {
 	listSessions(workspace: WorkspaceInfo): Promise<StoredSession[]>;
 	create(options: ManagedSessionOptions): Promise<ManagedSession>;
 	/** Open a stored session returned by {@link listSessions}. */
-	open(options: ManagedSessionOptions, stored: StoredSession): Promise<ManagedSession>;
+	open(options: ManagedSessionOptions, stored: StoredSession, preview?: SessionPreview): Promise<ManagedSession>;
 	fork(
 		source: ManagedSession,
 		entryId: string,
 		position: "before" | "at",
 		options: ManagedSessionOptions,
 	): Promise<ForkResult>;
+	/**
+	 * Create a session that holds `conversation` in the runtime's own session format, as if this
+	 * agent had held it (`session.handoff` with `mode: "native"`, 1.87). Runtimes with
+	 * `capabilities.nativeHandoff` have it; it throws when the conversation cannot be stored, and
+	 * the host then hands off with a record instead. Nothing it stored is left behind on failure.
+	 */
+	importConversation?(options: ManagedSessionOptions, conversation: ImportConversation): Promise<ManagedSession>;
 	/**
 	 * Remove a stored session that is not open. Runtimes without their own way return false and
 	 * the pool moves the session file to Pier's trash.

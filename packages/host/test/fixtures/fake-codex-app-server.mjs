@@ -1,6 +1,6 @@
 // A small stand-in for `codex app-server` (newline-delimited JSON-RPC over stdio) used by the
 // Codex runtime tests. State lives in memory; rollout files are created in FAKE_CODEX_DIR.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -34,6 +34,11 @@ function load(thread, config) {
 	if (loaded.has(thread.id)) return;
 	loaded.add(thread.id);
 	thread.loadedConfig = config ?? null;
+}
+
+function effectiveWindow(thread) {
+	const window = thread.loadedConfig?.model_context_window;
+	return window ? Math.floor(Math.min(872_000, window) * 0.95) : 100_000;
 }
 
 /** Notifications to send right after the response to the current request. */
@@ -76,6 +81,88 @@ function newThread(cwd, extra = {}) {
 	return thread;
 }
 
+/** Rollout files under `CODEX_HOME/sessions`, like Codex finds a thread it does not know yet. */
+function findRollout(threadId, root = join(process.env.CODEX_HOME ?? dir, "sessions")) {
+	if (!existsSync(root)) return undefined;
+	for (const entry of readdirSync(root, { withFileTypes: true })) {
+		const path = join(root, entry.name);
+		if (entry.isDirectory()) {
+			const found = findRollout(threadId, path);
+			if (found) return found;
+		} else if (entry.name.endsWith(`-${threadId}.jsonl`)) return path;
+	}
+	return undefined;
+}
+
+const shellJoin = (argv) =>
+	argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)).join(" ");
+
+/**
+ * A thread from a rollout written for it (a native handoff): its turns from the `item_completed`
+ * events, as Codex shows them, and the model-visible `response_item`s as its history.
+ */
+let rejectRollouts = false;
+function adoptRollout(threadId) {
+	const path = findRollout(threadId);
+	if (!path) return undefined;
+	if (rejectRollouts) throw new Error(`no rollout found for thread id ${threadId}`);
+	const lines = readFileSync(path, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
+	const meta = lines.find((line) => line.type === "session_meta")?.payload;
+	if (meta?.history_mode !== "paginated") throw new Error("unsupported rollout");
+	const turns = [];
+	const history = [];
+	let turn;
+	for (const { type, payload } of lines) {
+		if (type === "response_item") history.push(payload);
+		if (type !== "event_msg") continue;
+		if (payload.type === "task_started") {
+			turn = { id: payload.turn_id, items: [], status: "completed", error: null, startedAt: payload.started_at };
+			turns.push(turn);
+		} else if (payload.type === "item_completed" && turn) {
+			const item = payload.item;
+			if (item.type === "UserMessage")
+				turn.items.push({
+					type: "userMessage",
+					id: item.id,
+					content: item.content.map((c) => (c.type === "image" ? { type: "image", url: c.image_url } : c)),
+				});
+			else if (item.type === "AgentMessage")
+				turn.items.push({ type: "agentMessage", id: item.id, text: item.content.map((c) => c.text).join("") });
+			else if (item.type === "CommandExecution")
+				turn.items.push({
+					type: "commandExecution",
+					id: item.id,
+					command: shellJoin(item.command),
+					cwd: item.cwd.replace(/^file:\/\//, ""),
+					status: item.status,
+					aggregatedOutput: item.aggregated_output,
+					exitCode: item.exit_code ?? null,
+				});
+			else if (item.type === "FileChange")
+				turn.items.push({
+					type: "fileChange",
+					id: item.id,
+					status: item.status,
+					changes: Object.entries(item.changes).map(([file, change]) => ({
+						path: file,
+						kind: { type: change.type },
+						diff: change.type === "add" ? change.content : change.unified_diff,
+					})),
+				});
+		}
+	}
+	const preview = turns[0]?.items.find((i) => i.type === "userMessage")?.content?.[0]?.text ?? "";
+	const thread = newThread(meta.cwd, { path, turns, history, preview, modelProvider: meta.model_provider ?? null });
+	threads.delete(thread.id);
+	thread.id = threadId;
+	thread.sessionId = threadId;
+	threads.set(threadId, thread);
+	return thread;
+}
+
 const MODELS = [
 	{
 		id: "gpt-test",
@@ -108,6 +195,8 @@ const MODELS = [
 ];
 
 const active = new Map();
+/** Commands left running in background terminals: `{ threadId, turnId, item }`. */
+const background = [];
 /** Ids of the prediction forks (`experimentalPredictionMode`), oldest first. */
 const predictions = [];
 
@@ -266,13 +355,31 @@ function spawnOne(thread, turn, text, complete, index, pause) {
 
 async function runTurn(thread, turn, text) {
 	const threadId = thread.id;
-	const turnId = turn.id;
+	// With "switch" Codex runs the turn under another id than `turn/start` answered, without
+	// `turn/started`: Pier does not see the turn it runs start.
+	const turnId = active.get(threadId)?.turnId ?? turn.id;
 	const cancelled = () => active.get(threadId)?.interrupted === true;
 	const complete = (item) => {
 		turn.items.push(item);
 		notify("item/completed", { threadId, turnId, item, completedAtMs: Date.now() });
 	};
-	notify("turn/started", { threadId, turn: { ...turn, items: [] } });
+	if (!text.includes("switch")) notify("turn/started", { threadId, turn: { ...turn, items: [] } });
+	if (text.includes("background")) {
+		// A command left running in a background terminal: it ends after the turn (`fake/finishBackground`).
+		const item = {
+			type: "commandExecution",
+			id: id("cmd"),
+			command: "sleep 600; echo bg done",
+			cwd: thread.cwd,
+			status: "inProgress",
+			commandActions: [],
+			aggregatedOutput: null,
+			exitCode: null,
+			durationMs: null,
+		};
+		notify("item/started", { threadId, turnId, item, startedAtMs: Date.now() });
+		background.push({ threadId, turnId, item });
+	}
 	if (text.includes("delegate")) await spawnChild(thread, turn, text, complete);
 	if (text.includes("run")) {
 		const item = {
@@ -335,7 +442,7 @@ async function runTurn(thread, turn, text) {
 					outputTokens: 34,
 					reasoningOutputTokens: 0,
 				},
-				modelContextWindow: 100000,
+				modelContextWindow: effectiveWindow(thread),
 			},
 		});
 		await sleep(50);
@@ -413,7 +520,7 @@ async function runTurn(thread, turn, text) {
 		thread.tokenUsage = {
 			total: { totalTokens: 30, inputTokens: 20, cachedInputTokens: 5, outputTokens: 10, reasoningOutputTokens: 0 },
 			last: { totalTokens: 30, inputTokens: 20, cachedInputTokens: 5, outputTokens: 10, reasoningOutputTokens: 0 },
-			modelContextWindow: 100000,
+			modelContextWindow: effectiveWindow(thread),
 		};
 		notify("thread/tokenUsage/updated", { threadId, turnId, tokenUsage: thread.tokenUsage });
 		turn.status = "completed";
@@ -429,7 +536,7 @@ async function runTurn(thread, turn, text) {
 		turn.status = "failed";
 		turn.error = { message: "exceeded retry limit, last status: 429 Too Many Requests" };
 	}
-	notify("turn/completed", { threadId, turn });
+	notify("turn/completed", { threadId, turn: { ...turn, id: turnId } });
 	if (text.includes("stale-tail")) {
 		// A tool call of the failed turn completes after `turn/completed`, without a start event.
 		const item = {
@@ -474,15 +581,27 @@ const handlers = {
 			serviceTier: thread.serviceTier,
 		};
 	},
-	"thread/list": (params) => ({
-		data: [...threads.values()]
-			.filter((t) => !t.archived && !t.parentThreadId && t.cwd === params.cwd && t.turns.length > 0)
-			.map((t) => threadView(t)),
-		nextCursor: null,
-	}),
+	"thread/list": (params) => {
+		const providers = params.modelProviders ?? [config().model_provider ?? "openai"];
+		return {
+			data: [...threads.values()]
+				.filter((t) => !t.archived && !t.parentThreadId && t.cwd === params.cwd && t.turns.length > 0)
+				.filter((t) => !providers.length || providers.includes(t.modelProvider))
+				.map((t) => threadView(t)),
+			nextCursor: null,
+		};
+	},
 	"thread/resume": (params) => {
-		const thread = threads.get(params.threadId);
+		const thread = threads.get(params.threadId) ?? adoptRollout(params.threadId);
 		if (!thread) throw new Error("no such thread");
+		const provider = thread.modelProvider;
+		if (params.modelProvider && params.modelProvider !== provider) throw new Error("Cannot change provider on resume");
+		if (
+			provider?.startsWith("yunlian-") &&
+			!config().model_providers?.[provider] &&
+			!params.config?.model_providers?.[provider]
+		)
+			throw new Error("This chat uses a model provider which is no longer configured");
 		load(thread, params.config);
 		replayTokenUsage(thread);
 		return {
@@ -492,7 +611,13 @@ const handlers = {
 			serviceTier: thread.serviceTier,
 		};
 	},
-	"thread/turns/list": (params) => ({ data: threads.get(params.threadId)?.turns ?? [], nextCursor: null }),
+	"thread/turns/list": (params) => {
+		const turns = threads.get(params.threadId)?.turns ?? [];
+		const data = params.sortDirection === "desc" ? turns.toReversed() : turns;
+		const start = Number(params.cursor ?? 0);
+		const end = start + (params.limit ?? data.length);
+		return { data: data.slice(start, end), nextCursor: end < data.length ? String(end) : null };
+	},
 	"thread/read": (params) => {
 		const thread = threads.get(params.threadId);
 		if (!thread) throw new Error("no such thread");
@@ -564,6 +689,7 @@ const handlers = {
 		threads.get(params.threadId).archived = true;
 		return {};
 	},
+	"thread/loaded/list": () => ({ data: [...loaded], nextCursor: null }),
 	"thread/unsubscribe": (params) => {
 		if (!loaded.delete(params.threadId)) return { status: "notLoaded" };
 		afterResponse.push(() =>
@@ -590,7 +716,10 @@ const handlers = {
 		thread.turns.push(turn);
 		thread.lastTurnParams = params;
 		if (params.serviceTier !== undefined) thread.serviceTier = params.serviceTier ?? "default";
-		active.set(thread.id, { turnId: turn.id, steered: [] });
+		// With "deaf" the thread behaves like an older Codex that never answers an interrupt of a turn
+		// that already ended.
+		if (text.includes("deaf")) thread.deaf = true;
+		active.set(thread.id, { turnId: text.includes("switch") ? id("turn") : turn.id, steered: [] });
 		setTimeout(() => {
 			notify("item/started", { threadId: thread.id, turnId: turn.id, item: userItem, startedAtMs: Date.now() });
 			void runTurn(thread, turn, text);
@@ -605,8 +734,43 @@ const handlers = {
 		return { turnId: run.turnId };
 	},
 	"turn/interrupt": (params) => {
+		// Like Codex: fails for a turn it does not run.
 		const run = active.get(params.threadId);
-		if (run) run.interrupted = true;
+		if (!run && threads.get(params.threadId)?.deaf) return new Promise(() => {});
+		if (!run) throw new Error("no active turn to interrupt");
+		if (run.turnId !== params.turnId) {
+			throw new Error(`expected active turn id ${params.turnId} but found ${run.turnId}`);
+		}
+		run.interrupted = true;
+		return {};
+	},
+	// Test helper: the commands left running in background terminals end, after their turns.
+	"fake/finishBackground": () => {
+		for (const { threadId, turnId, item } of background.splice(0)) {
+			notify("item/completed", {
+				threadId,
+				turnId,
+				item: { ...item, status: "failed", exitCode: 2, aggregatedOutput: "late output\n" },
+				completedAtMs: Date.now(),
+			});
+		}
+		return {};
+	},
+	// Test helper: a tool call of a turn this connection never saw completes (one from before Pier
+	// opened the thread).
+	"fake/ghostItem": (params) => {
+		const item = {
+			type: "commandExecution",
+			id: id("cmd"),
+			command: "ghost",
+			cwd: threads.get(params.threadId)?.cwd ?? dir,
+			status: "completed",
+			commandActions: [],
+			aggregatedOutput: "boo\n",
+			exitCode: 0,
+			durationMs: 1,
+		};
+		notify("item/completed", { threadId: params.threadId, turnId: "turn-ghost", item, completedAtMs: Date.now() });
 		return {};
 	},
 	// Test helper: the approval decision a sub-agent got.
@@ -636,6 +800,11 @@ const handlers = {
 			})),
 	// Test helper: what the last turn/start asked for.
 	"fake/lastTurn": (params) => threads.get(params.threadId)?.lastTurnParams ?? null,
+	"fake/history": (params) => threads.get(params.threadId)?.history ?? null,
+	"fake/rejectRollouts": () => {
+		rejectRollouts = true;
+		return {};
+	},
 	"fake/rejectSettings": (params) => {
 		threads.get(params.threadId).rejectSettings = true;
 		return {};

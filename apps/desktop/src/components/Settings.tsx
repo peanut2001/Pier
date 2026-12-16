@@ -185,7 +185,7 @@ const GROUPS: Array<{ title: string; items: SectionDef[] }> = [
 				id: "resources",
 				label: "Skills 与 MCP",
 				icon: IconPuzzle,
-				keywords: "skills 技能 mcp 服务器 管理 claude codex pi 添加 导入 编辑 启用 停用 测试连接",
+				keywords: "skills 技能 mcp 服务器 管理 opencode claude codex pi 添加 导入 编辑 启用 停用 测试连接",
 				online: true,
 			},
 			{
@@ -436,8 +436,8 @@ function SidebarSortSettings() {
 					title="按最近活动自动排序"
 					description={
 						byActivity
-							? "会话一开始运行就移到所在工作区列表的最前，所在工作区也移到最上面；会话旁显示最近活动的时间。此时不能拖动调整工作区顺序，关闭后恢复你拖好的顺序。"
-							: "默认关闭：工作区保持你拖动调整的顺序；会话按创建时间排列，新建的会话在最前，之后不会因为运行而改变位置；会话旁显示创建时间。"
+							? "会话开始运行时，它和所属工作区都会移到列表顶部。悬停会话可查看最近活动时间。关闭后恢复手动排序。"
+							: "可拖动工作区调整顺序。会话按创建时间排列，最新的在最前。悬停会话可查看创建时间。"
 					}
 				>
 					<Switch

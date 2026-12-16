@@ -15,10 +15,12 @@ import {
 	type DeviceInfo,
 	type EventFrame,
 	type ForkPoint,
+	type HandoffBlock,
 	type MethodResult,
 	type ModelInfo,
 	type PairingRequest,
 	parseContextLimit,
+	parseHandoffPrompt,
 	type RemoteAccessStatus,
 	type SessionContextInfo,
 	type SessionRunState,
@@ -71,7 +73,7 @@ import { c, detectColorLevel, sanitize, setColorLevel } from "./cli-style.ts";
 import { PierClient } from "./client.ts";
 import { parseSshPairRequest, runSshPair } from "./ssh-pair.ts";
 
-export const PIER_CLI_VERSION = "0.3.20";
+export const PIER_CLI_VERSION = "0.3.34";
 
 const HELP_SECTIONS: HelpSection[] = [
 	{
@@ -83,8 +85,12 @@ const HELP_SECTIONS: HelpSection[] = [
 			["/status", "show the attached session state"],
 			["/rename <name>", "rename the attached session"],
 			["/fork [n]", "fork before message n (no argument: pick it with ↑/↓)"],
+			[
+				"/handoff [agent] [message]",
+				"continue this session with another agent in a new session (no agent: pick it with ↑/↓)",
+			],
 			["/compact [instructions]", "compact the context"],
-			["/context [tokens|off] [default]", "show or set the context limit (e.g. 200k; default: also for new sessions)"],
+			["/context [tokens|off] [default]", "set the model window or the runtime’s compaction limit (e.g. 200k)"],
 		],
 	},
 	{
@@ -149,9 +155,21 @@ const HELP_NOTES = [
 	"Anything else is sent as a prompt (as a follow-up while the agent is running).",
 	"Press Tab to complete commands, models, thinking levels, agents, options and directories, and the numbers of sessions, workspaces, devices, fork points and answers (press Tab twice to list them).",
 	"While commands or completions are listed, ↑/↓ select one and Tab or Enter fills it in (Enter also runs a command that needs nothing more); Esc drops the selection.",
-	"In a terminal, /agents, /sessions, /models, /ws and /fork open their list for picking: ↑/↓ move, typing filters, Enter acts on the item, Esc prints the plain list instead.",
+	"In a terminal, /agents, /sessions, /models, /ws, /fork and /handoff open their list for picking: ↑/↓ move, typing filters, Enter acts on the item, Esc prints the plain list instead.",
 	"Esc or Ctrl+C interrupts the agent; Ctrl+C also clears the typed line.",
 ];
+
+/**
+ * The line for a message that carries the record of another session (`session.handoff`, 1.81), or
+ * the note of a native handoff (1.87).
+ */
+function handoffLine(handoff: HandoffBlock, runtimes: readonly AgentRuntimeInfo[]): string {
+	const title = handoff.title ? ` “${sanitize(flatLine(handoff.title, 80))}”` : "";
+	const kind = handoff.mode === "native" ? "handoff note, conversation above" : "handoff record";
+	return c.gray(
+		`  ↪ continues the ${runtimeName(handoff.runtime, runtimes)} session${title} (${kind}, ${handoff.body.length.toLocaleString("en-US")} characters)`,
+	);
+}
 
 /** How many earlier messages a snapshot shows. */
 const HISTORY_MESSAGES = 8;
@@ -654,8 +672,9 @@ class Cli {
 		const hostParts = [
 			host?.hostName ?? "host",
 			host?.version ? `Pier ${host.version}` : "",
-			// "" since 1.61: pi is the user's own installation and this host has none (see /agents).
-			host?.piVersion === "" ? "no pi" : `pi ${host?.piVersion ?? "?"}`,
+			// "" since 1.61: pi is the user's own installation and this host has none (see /agents),
+			// or (1.83) has not finished loading it.
+			host?.piVersion === "" ? (host.piLoading ? "loading pi" : "no pi") : `pi ${host?.piVersion ?? "?"}`,
 		];
 		const pairs: Array<[string, string]> = [
 			[
@@ -710,6 +729,10 @@ class Cli {
 					["device", about.join(" · ") || "?"],
 					["fingerprint", request.fingerprint],
 					...(request.address ? [["from", request.address] as [string, string]] : []),
+					// A paired device generated the code it presented (1.84).
+					...(request.initiator
+						? [["code from", `${sanitize(request.initiator.name)} (paired device)`] as [string, string]]
+						: []),
 				],
 				width - 4,
 				"",
@@ -858,10 +881,13 @@ class Cli {
 				if (message?.role === "assistant") this.emit([...this.endText(), ...this.stream.finish()]);
 				else if (message?.role === "user") {
 					// Prompts typed here are on screen already; show those sent from other devices.
-					const text = textOf(message.content).trim();
+					const raw = textOf(message.content).trim();
+					const { handoff, text } = parseHandoffPrompt(raw);
 					const mine = this.sent.indexOf(text);
-					if (mine >= 0) this.sent.splice(mine, 1);
-					else if (text) this.emit(userMessage(text, width, { maxRows: 6 }));
+					if (mine >= 0) {
+						this.sent.splice(mine, 1);
+						if (handoff) this.emit([handoffLine(handoff, this.runtimes)]);
+					} else if (raw) this.emit(this.userRows(raw, width));
 				}
 				break;
 			}
@@ -1100,7 +1126,7 @@ class Cli {
 		const earlier = messages.slice(0, start).filter(visible).length + (total - messages.length);
 		if (earlier) rows.push(c.gray(`  … ${earlier} earlier message${earlier === 1 ? "" : "s"}`));
 		for (const message of messages.slice(start)) {
-			if (message.role === "user") rows.push(...userMessage(textOf(message.content), width, { maxRows: 6 }));
+			if (message.role === "user") rows.push(...this.userRows(textOf(message.content), width));
 			if (message.role !== "assistant") continue;
 			for (const part of partsOf(message.content)) {
 				// Thinking is left out of the history, also when the model wrote it as `<thinking>` text.
@@ -1281,11 +1307,7 @@ class Cli {
 		this.modelChanged(model);
 	}
 
-	/**
-	 * `/models <agent>`: the models of any agent, `●` marking its default for new sessions in this
-	 * workspace. Not numbered and not remembered, since `/model <n>` switches the attached session.
-	 */
-	/** `/context [tokens|off] [default]`: show or set the attached session's context limit (1.64). */
+	/** `/context [tokens|off] [default]`: edit the native window or, on legacy runtimes, the compaction limit. */
 	private async contextLimitCommand(arg: string): Promise<void> {
 		const sessionId = this.requireSession();
 		const words = arg.split(/\s+/).filter(Boolean);
@@ -1293,8 +1315,46 @@ class Cli {
 		if (asDefault) words.pop();
 		const value = words.join(" ");
 		const tokens = (n: number) => `${n.toLocaleString("en-US")} tokens`;
+		const snapshot = await this.client.request("session.snapshot", { sessionId });
+		if (snapshot.contextInfo?.canSetModelWindow && snapshot.model) {
+			const { provider, id: modelId, contextWindow } = snapshot.model;
+			if (!value) {
+				this.say(
+					`Model window for ${provider}/${modelId}: ${contextWindow ? tokens(contextWindow) : "unknown"}. Set it with /context <tokens>.`,
+				);
+				return;
+			}
+			const size = parseContextLimit(value);
+			if (size === undefined || asDefault)
+				throw new Error("Usage: /context <tokens> sets the window for this pi model in all sessions.");
+			const result = await this.client.request("model.setContextWindow", { provider, modelId, contextWindow: size });
+			this.say(`Model window for ${provider}/${modelId}: ${tokens(result.model.contextWindow ?? size)}`);
+			return;
+		}
+		const nativeWindow = snapshot.capabilities?.sessionContextWindow;
+		if (nativeWindow) {
+			const info = snapshot.contextInfo;
+			if (!value) {
+				this.say(
+					`Model window: ${info?.requestedContextWindow ? tokens(info.requestedContextWindow) : "runtime default"}. Current usable window: ${info?.contextWindow ? tokens(info.contextWindow) : "unknown"}.`,
+				);
+				if (Array.isArray(nativeWindow)) this.say(`Available sizes: ${nativeWindow.map(tokens).join(", ")}`);
+				return;
+			}
+			const size = ["off", "none", "model", "auto"].includes(value.toLowerCase()) ? null : parseContextLimit(value);
+			if (size === undefined) throw new Error("Usage: /context [tokens|off] [default]");
+			const { contextInfo } = await this.client.request("session.setContextWindow", {
+				sessionId,
+				contextWindow: size,
+				asDefault,
+			});
+			this.contextWindow = this.contextBudget(contextInfo);
+			this.say(
+				`Requested model window: ${size === null ? "runtime default" : tokens(size)}${asDefault ? ", also for new sessions" : ""}.`,
+			);
+			return;
+		}
 		if (!value) {
-			const snapshot = await this.client.request("session.snapshot", { sessionId });
 			const info = snapshot.contextInfo;
 			const window = info?.contextWindow ?? snapshot.model?.contextWindow;
 			const limit = info?.contextLimit;
@@ -1331,6 +1391,10 @@ class Cli {
 		]);
 	}
 
+	/**
+	 * `/models <agent>`: the models of any agent, `●` marking its default for new sessions in this
+	 * workspace. Not numbered and not remembered, since `/model <n>` switches the attached session.
+	 */
 	private async listAgentModels(ref: string): Promise<void> {
 		const runtime = requireAvailable(resolveRuntime(await this.fetchRuntimes(), ref));
 		const { models, current } = await this.client.request("model.list", {
@@ -1608,6 +1672,82 @@ class Cli {
 		return home + path.slice(1);
 	}
 
+	/** A user message: a line for the handoff record it carries (1.81), then what the user wrote. */
+	private userRows(raw: string, width: number): string[] {
+		const { handoff, text } = parseHandoffPrompt(raw);
+		return [
+			...(handoff ? [handoffLine(handoff, this.runtimes)] : []),
+			...(text ? userMessage(text, width, { maxRows: 6 }) : []),
+		];
+	}
+
+	/**
+	 * `/handoff [agent] [message]` (1.81): a new session of another agent that holds the attached
+	 * one's conversation in its own format (1.87) or whose first message carries a record of it;
+	 * `message` is sent right away.
+	 */
+	private async handoff(arg: string): Promise<void> {
+		const sessionId = this.requireSession();
+		const workspaceId = this.session?.workspaceId ?? this.requireWorkspace().id;
+		const runtimes = await this.fetchRuntimes();
+		const [ref = ""] = arg.split(/\s+/, 1);
+		const message = arg.slice(ref.length).trim();
+		let runtime: AgentRuntimeInfo | undefined;
+		if (ref) runtime = requireAvailable(resolveRuntime(runtimes, ref));
+		else {
+			const current = this.session?.runtime ?? "pi";
+			if (!this.picker) throw new Error("Usage: /handoff <agent> [message] (see /agents)");
+			runtime = await this.choose({
+				title: "Continue this session with which agent?",
+				escapeLabel: "cancel",
+				items: runtimes.map((r) => ({
+					label: sanitize(r.name),
+					detail: sanitize(
+						`${r.id}${r.id === current ? " · this session's agent" : ""}${r.available ? "" : ` · unavailable${r.reason ? `: ${r.reason}` : ""}`}`,
+					),
+					current: r.id === current,
+					muted: !r.available,
+					value: r,
+				})),
+			});
+			if (!runtime) return;
+			requireAvailable(runtime);
+		}
+		const { session, handoff } = await this.client.request("session.handoff", {
+			workspaceId,
+			sessionId,
+			runtime: runtime.id,
+		});
+		await this.attach(session);
+		const shortened = handoff.shortenedTurns + handoff.omittedTurns;
+		const turns = (n: number) => `${n} turn${n === 1 ? "" : "s"}`;
+		if (handoff.mode === "native") {
+			this.say(
+				`${runtime.name} holds the conversation in its own format: ${turns(handoff.nativeTurns ?? handoff.turns)} of ${handoff.turns}` +
+					`${handoff.shortenedTurns ? ` (the ${handoff.shortenedTurns} oldest in a record in front of them)` : ""}. ` +
+					"The first message carries a short note about the handoff.",
+				c.gray,
+			);
+		} else {
+			const record =
+				`first message carries a record of ${turns(handoff.turns)}` +
+				`${shortened ? ` (${shortened} older ones shortened or left out)` : ""}, ` +
+				`${handoff.characters.toLocaleString("en-US")} characters.`;
+			this.say(
+				handoff.fallbackReason
+					? `Could not convert the conversation (${sanitize(flatLine(handoff.fallbackReason, 160))}), so the ${record}`
+					: `The ${record}`,
+				c.gray,
+			);
+		}
+		if (!message) {
+			this.say("Type what the new agent should do next.", c.gray);
+			return;
+		}
+		// Not remembered: the host's echo shows the record's line and the message.
+		await this.client.request("session.prompt", { sessionId: session.id, text: message });
+	}
+
 	/** Remember a message sent from here, so the host's echo of it is not shown again. */
 	private remember(text: string): void {
 		this.sent.push(text.trim());
@@ -1759,6 +1899,9 @@ class Cli {
 				if (selectedText) this.say(`Forked before: ${flatLine(selectedText, 200)}`, c.gray);
 				break;
 			}
+			case "handoff":
+				await this.handoff(arg);
+				break;
 			case "steer":
 				this.remember(arg);
 				await this.client.request("session.steer", { sessionId: this.requireSession(), text: arg });
