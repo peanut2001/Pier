@@ -87,18 +87,30 @@ import type {
 } from "@pier/protocol";
 import { BROWSER_OPEN_TIMEOUT_MS, PierProtocolError, parseProtocolVersion } from "@pier/protocol";
 import { createContext, useContext, useMemo, useSyncExternalStore } from "react";
+import { accountPause } from "./account-availability.ts";
+import {
+	automaticNewChat,
+	invalidateQuotaReads,
+	isAccountRuntime,
+	readAccountQuota,
+	recoverDueAccounts,
+	recoveryPolicy,
+	rememberAutoSession,
+} from "./account-routing.ts";
+import { AccountTransfers } from "./account-transfers.ts";
 import type { Bridge, HostStatus, LocalFileSink, UpdateStatus } from "./bridge.ts";
 import { remoteServiceUrl } from "./browser-url.ts";
 import { fileToken } from "./composer-text.ts";
 import { workspaceNameError } from "./file-names.ts";
 import { imageFileName, parseDataUrl } from "./image-clipboard.ts";
+import { type LoginPrompt, runNativeLogin } from "./native-login.ts";
 import { newSessionDefaultsFromSettings } from "./new-session-defaults.ts";
 import { withSessionActivity } from "./session-list.ts";
-import { remotePageBlocker } from "./settings-target.ts";
+import { type AccountSection, remotePageBlocker } from "./settings-target.ts";
 import { beginWorkspacePaste, finishWorkspacePaste, renameWorkspaceClipboardPath } from "./workspace-clipboard.ts";
 import { movedToLine } from "./yunlian.ts";
 
-export const APP_VERSION = "0.3.35";
+export const APP_VERSION = "0.3.47";
 
 /** Node id of this computer; any other node is a paired computer's host id. */
 export const LOCAL_NODE = "local";
@@ -187,17 +199,12 @@ export function hostSupportsWorktrees(info: HostInfo | undefined): boolean {
 }
 
 /** Whether a host can download a file opened through Markdown preview (1.44). */
-export function hostSupportsPreviewDownloads(info: HostInfo | undefined, remote = false): boolean {
-	return hostSpeaks(info, 44) && hostAuthorizesFilePreviews(info, remote);
+export function hostSupportsPreviewDownloads(info: HostInfo | undefined): boolean {
+	return hostSpeaks(info, 44);
 }
 
 export function hostSupportsScheduledTasks(info: HostInfo | undefined): boolean {
 	return hostSpeaks(info, 36);
-}
-
-/** Whether a host supports one-time preview authorization locally (1.33) or remotely (1.35). */
-export function hostAuthorizesFilePreviews(info: HostInfo | undefined, remote = false): boolean {
-	return hostSpeaks(info, remote ? 35 : 33);
 }
 
 /** Whether a host runs agents other than pi (`runtime.list`, `session.create` with `runtime`, 1.22). */
@@ -402,7 +409,7 @@ export interface AuthFlowState {
 
 /** Pages of the settings screen. */
 export type SettingsSection =
-	| "account"
+	| AccountSection
 	| "general"
 	| "models"
 	| "workspaces"
@@ -512,6 +519,7 @@ export interface AppState {
 	newChatModel: Record<string, NewChatModelChoice | undefined>;
 	/** The agent runtime picked on the new-chat screen, per computer (unset: pi). */
 	newChatRuntime: Record<string, AgentRuntimeId | undefined>;
+	newChatAccount: Record<string, string | undefined>;
 	/** A session whose composer should open its agent menu (`/handoff`, the session menu, 1.81). */
 	agentMenu?: string;
 	toasts: Toast[];
@@ -701,6 +709,8 @@ export interface FilePreviewTab {
 	composerKey?: string;
 	/** Opened from a link in Markdown: read with the Markdown preview rules, read-only. */
 	fromMarkdown?: boolean;
+	/** Alternative path for a bare `attachment:` name in the workspace's uploads folder. */
+	attachmentPath?: string;
 }
 export const FILE_PREVIEW_MIN_WIDTH = 360;
 export const FILE_PREVIEW_MAX_WIDTH = 2400;
@@ -808,6 +818,7 @@ export class PierStore {
 	private readonly listeners = new Set<() => void>();
 	/** One client per computer: this one's Pier Host, and each paired computer through it. */
 	private readonly clients = new Map<string, PierClient>();
+	private readonly quotaReads = new Set<Promise<MethodResult<"runtime.accountQuota">>>();
 	private directoryPickerResolve: ((path: string | null) => void) | undefined;
 	private clientKey: string | undefined;
 	private localUrl: string | undefined;
@@ -834,6 +845,13 @@ export class PierStore {
 	private readonly drafts = new Map<string, Draft>();
 	/** Sessions created from the new-chat screen whose draft is sent as soon as they load. */
 	private readonly autoSend = new Set<string>();
+	readonly accountTransfers = new AccountTransfers(this, (next, draft, send) => {
+		this.saveDraft(next.id, draft);
+		if (send) this.autoSend.add(next.id);
+		this.upsertSession(next);
+		this.selectSession(next);
+		void this.refreshSessions(next.workspaceId);
+	});
 	private nextToastId = 1;
 	private readonly refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private readonly workspaceLoadSeq = new Map<string, number>();
@@ -975,6 +993,7 @@ export class PierStore {
 			peerUpdates: {},
 			newChatModel: {},
 			newChatRuntime: {},
+			newChatAccount: {},
 		};
 		this.state = { ...state, ...deriveWorkspaces(state), ...deriveShown(state) };
 	}
@@ -1079,6 +1098,11 @@ export class PierStore {
 	}
 
 	start(): () => void {
+		const recoveryTimer = setInterval(() => {
+			for (const client of this.clients.values()) {
+				if (client.state === "open") void recoverDueAccounts(client).catch(() => {});
+			}
+		}, 60_000);
 		const off = this.bridge.onStatus((status) => this.onHostStatus(status));
 		void this.bridge.status().then((status) => this.onHostStatus(status));
 		const offUpdate = this.bridge.updates.onStatus((status) => this.onUpdateStatus(status));
@@ -1086,6 +1110,7 @@ export class PierStore {
 		const offOpen = this.bridge.updates.onOpen(() => this.openSettings("about", LOCAL_NODE));
 		void this.bridge.updates.status().then((status) => this.onUpdateStatus(status));
 		return () => {
+			clearInterval(recoveryTimer);
 			off();
 			offUpdate();
 			offOpen();
@@ -1123,8 +1148,7 @@ export class PierStore {
 	}
 
 	/** The error for a call to the settings computer while it cannot be reached. */
-	private settingsOffline(): Error {
-		const node = this.state.settingsNode;
+	private settingsOffline(node = this.state.settingsNode): Error {
 		return new Error(
 			node === LOCAL_NODE ? "尚未连接到本机的 Pier Host" : `尚未连接到 ${this.nodeName(node)} 上的 Pier Host`,
 		);
@@ -1537,6 +1561,8 @@ export class PierStore {
 			// Setting the default model writes the user settings.
 			if (managed) this.set((s) => ({ piSettingsVersion: s.piSettingsVersion + 1 }));
 		} else if (event.type === "runtime.changed") {
+			const client = this.clients.get(node);
+			if (client && isAccountRuntime(event.runtime)) invalidateQuotaReads(client);
 			// New-chat pickers may target a different computer than the settings page.
 			this.set((s) => ({ agentConfigVersion: s.agentConfigVersion + 1 }));
 			if (event.runtime === "pi") {
@@ -2256,7 +2282,7 @@ export class PierStore {
 	}
 
 	/**
-	 * Call a personal-center method (`account.*`) on the computer the settings screen manages.
+	 * Call a cloud account method (`account.*`) on the computer the settings screen manages.
 	 * Throws with the host's message.
 	 */
 	account<M extends Extract<MethodName, `account.${string}`>>(
@@ -2451,6 +2477,83 @@ export class PierStore {
 		const client = this.settingsClient;
 		if (!client) throw this.settingsOffline();
 		await client.request("runtime.setAutoUpdate", { runtime, enabled });
+	}
+
+	async updateNativeAccount(params: MethodParams<"runtime.updateAccount">) {
+		const client = this.settingsClient;
+		if (!client) throw this.settingsOffline();
+		return (await client.request("runtime.updateAccount", params)).accounts;
+	}
+
+	async loginNativeAccount(
+		params: MethodParams<"runtime.loginStart">,
+		signal: AbortSignal,
+		ready: (prompt: LoginPrompt) => void,
+	) {
+		const client = this.settingsClient;
+		const local = this.localClient;
+		if (!client || !local) throw this.settingsOffline();
+		return runNativeLogin(client, local, this.state.settingsNode !== LOCAL_NODE, params, signal, (prompt) => {
+			ready(prompt);
+			void this.bridge.openExternal(prompt.authorizeUrl).catch(() => {
+				/* The panel lets the user retry. */
+			});
+		});
+	}
+
+	async nativeAccountStatus(runtime: MethodParams<"runtime.accountStatus">["runtime"], id: string) {
+		const client = this.settingsClient;
+		if (!client) throw this.settingsOffline();
+		return (await client.request("runtime.accountStatus", { runtime, id })).status;
+	}
+
+	async nativeAccountQuota(
+		runtime: MethodParams<"runtime.accountQuota">["runtime"],
+		id: string,
+		signal: AbortSignal,
+		workspaceNode?: string,
+	) {
+		// A conversation may be running on a different computer from the one selected in settings.
+		const target = () => this.openClient(workspaceNode ?? this.state.settingsNode);
+		const client = target();
+		if (!client) throw this.settingsOffline(workspaceNode);
+		// Each read launches a CLI. Discard queued reads when their view or connection goes away.
+		while (this.quotaReads.size >= 3 && !signal.aborted) await Promise.race(this.quotaReads).catch(() => {});
+		signal.throwIfAborted();
+		if (client !== target()) throw this.settingsOffline(workspaceNode);
+		const request = readAccountQuota(client, runtime, id);
+		this.quotaReads.add(request);
+		try {
+			return (await request).windows;
+		} finally {
+			this.quotaReads.delete(request);
+		}
+	}
+
+	async proxySources() {
+		const client = this.settingsClient;
+		if (!client) throw this.settingsOffline();
+		return client.request("runtime.proxySources");
+	}
+
+	async testProxyNode(id: string) {
+		const client = this.settingsClient;
+		if (!client) throw this.settingsOffline();
+		return client.request("runtime.testProxyNode", { id }, { timeoutMs: 20_000 });
+	}
+
+	async updateProxySources(change: MethodParams<"runtime.updateProxySources">) {
+		const client = this.settingsClient;
+		if (!client) throw this.settingsOffline();
+		return client.request("runtime.updateProxySources", change, {
+			timeoutMs: change.action === "install" ? 200_000 : 30_000,
+		});
+	}
+
+	async setAgentAccountProxy(runtime: MethodParams<"runtime.setAccountProxy">["runtime"], proxy: string | null) {
+		const client = this.settingsClient;
+		if (!client) throw this.settingsOffline();
+		return client.request("runtime.setAccountProxy", { runtime, proxy });
 	}
 
 	/** Whether the managed computer predicts the next prompt after each reply (protocol 1.76). */
@@ -2793,33 +2896,47 @@ export class PierStore {
 		}
 	}
 
-	/**
-	 * Close a view's tab; closing the subagent's also forgets the subagent. When the view was on
-	 * screen its right-hand neighbour takes over, as in a browser: the next view, else the first
-	 * file tab (`panel` mode), else the previous view, else the launcher. The panel stays open.
-	 */
+	/** Close a view's tab without stopping any terminals it shows. */
 	closeRightPanelTab(tab: RightPanelTab): void {
-		const tabs = this.state.rightPanelTabs;
-		const index = tabs.indexOf(tab);
-		const forget = tab === "subagent" && this.state.subagentView ? { subagentView: undefined } : {};
-		if (index < 0) {
-			if ("subagentView" in forget) this.set(forget);
-			return;
+		this.closePanelTabs(new Set([tab]));
+	}
+
+	/**
+	 * Close a set of tool names and/or file preview IDs in one update. The caller confirms edits.
+	 * Prefer a surviving neighbour to the right, then the left. A file can cover a tool, so keep
+	 * track of both selections even when only one is on screen.
+	 */
+	closePanelTabs(ids: ReadonlySet<string>): void {
+		if (!ids.size) return;
+		const { rightPanelTabs: tools, rightPanelTab: tool, filePreviews: files, activeFilePreview: active } = this.state;
+		const patch: Partial<AppState> = {};
+		if (ids.has("subagent") && this.state.subagentView) patch.subagentView = undefined;
+		if (files.some((tab) => ids.has(tab.id))) {
+			const remaining = files.filter((tab) => !ids.has(tab.id));
+			patch.filePreviews = remaining;
+			if (active && ids.has(active)) {
+				const index = files.findIndex((tab) => tab.id === active);
+				const right = files.find((tab, i) => i > index && !ids.has(tab.id));
+				patch.activeFilePreview = (right ?? remaining.at(-1))?.id;
+			}
+			if (!remaining.length) patch.filePreviewShown = false;
 		}
-		const rightPanelTabs = tabs.filter((t) => t !== tab);
-		if (this.state.rightPanelTab !== tab) {
-			this.set({ rightPanelTabs, ...forget });
-			return;
+		if (tools.some((tab) => ids.has(tab))) {
+			const remaining = tools.filter((tab) => !ids.has(tab));
+			patch.rightPanelTabs = remaining;
+			if (tool !== "launcher" && ids.has(tool)) {
+				const index = tools.indexOf(tool);
+				const right = tools.find((tab, i) => i > index && !ids.has(tab));
+				patch.rightPanelTab = right ?? remaining.at(-1) ?? "launcher";
+				// The first file follows the last tool, but only when they share the strip.
+				const firstFile = (patch.filePreviews ?? files)[0];
+				if (!right && firstFile && this.state.filePreviewMode === "panel" && isRightPanelViewShown(this.state, tool)) {
+					patch.activeFilePreview = firstFile.id;
+					patch.filePreviewShown = true;
+				}
+			}
 		}
-		const next = rightPanelTabs[index];
-		const firstFile = this.state.filePreviewMode === "panel" ? this.state.filePreviews[0] : undefined;
-		const onScreen = this.state.filesPanel && !this.state.filePreviewShown;
-		this.set({
-			rightPanelTabs,
-			...forget,
-			rightPanelTab: next ?? rightPanelTabs[index - 1] ?? "launcher",
-			...(!next && firstFile && onScreen ? { activeFilePreview: firstFile.id, filePreviewShown: true } : {}),
-		});
+		if (Object.keys(patch).length) this.set(patch);
 	}
 
 	/** Show a subagent's conversation in the right-hand panel, in its own tab. */
@@ -2943,25 +3060,35 @@ export class PierStore {
 	}
 
 	/** Read a Markdown reference on the computer that owns the conversation. */
-	async previewFile(workspaceId: string, path: string): Promise<WorkspaceFileContent> {
-		const client = this.clientFor(workspaceId);
-		if (!client) throw new Error("尚未连接到 Pier Host");
-		return client.request("workspace.previewFile", { workspaceId, path });
-	}
-
-	/** Read just the file the user confirmed, on its owning computer, without saving an allowance. */
-	async authorizeFilePreview(
-		workspaceId: string,
-		path: string,
-		expectedRealPath: string,
-	): Promise<WorkspaceFileContent> {
+	async previewFile(workspaceId: string, path: string, attachmentPath?: string): Promise<WorkspaceFileContent> {
 		const node = this.nodeOf(workspaceId);
-		if (!hostAuthorizesFilePreviews(this.state.nodes[node]?.hostInfo, node !== LOCAL_NODE)) {
-			throw new Error("文件所在电脑的 Pier 不支持本次预览授权，请更新它的 Pier");
-		}
-		const client = this.clientFor(workspaceId);
+		const client = this.nodeClient(node);
 		if (!client) throw new Error("尚未连接到 Pier Host");
-		return client.request("workspace.authorizeFilePreview", { workspaceId, path, expectedRealPath });
+		try {
+			return await client.request("workspace.previewFile", { workspaceId, path });
+		} catch (error) {
+			if (!(error instanceof PierProtocolError)) throw error;
+			if (
+				error.code === "NOT_FOUND" &&
+				attachmentPath &&
+				attachmentPath !== path &&
+				this.nodeOf(workspaceId) === node
+			) {
+				// Use the same preview rules for a symlink in the uploads folder. Never retry twice.
+				return this.previewFile(workspaceId, attachmentPath);
+			}
+			// Before 1.91 an outside reference needs a second request on the same Host.
+			// Only retry its explicit path-boundary response, never an OS permission failure.
+			if (error.code !== "FORBIDDEN") throw error;
+			const data = error.data as { reason?: string; resolvedPath?: unknown } | undefined;
+			if (data?.reason !== "OUTSIDE_ALLOWED_ROOTS" || typeof data.resolvedPath !== "string" || !data.resolvedPath) {
+				throw error;
+			}
+			if (!hostSpeaks(this.state.nodes[node]?.hostInfo, node === LOCAL_NODE ? 33 : 35)) throw error;
+			const expectedRealPath = data.resolvedPath;
+			const file = await client.request("workspace.authorizeFilePreview", { workspaceId, path, expectedRealPath });
+			return { ...file, resolvedPath: expectedRealPath };
+		}
 	}
 
 	/**
@@ -3039,12 +3166,13 @@ export class PierStore {
 	}
 
 	/** Show a file linked from Markdown (read with the Markdown preview rules) in the preview. */
-	openMarkdownFilePreview(workspaceId: string, path: string): void {
-		this.showFilePreview({ workspaceId, path, fromMarkdown: true });
+	openMarkdownFilePreview(workspaceId: string, path: string, attachmentPath?: string): void {
+		this.showFilePreview({ workspaceId, path, fromMarkdown: true, attachmentPath });
 	}
 
 	private showFilePreview(file: Omit<FilePreviewTab, "id">): void {
-		const id = `${file.fromMarkdown ? "markdown" : "file"}:${file.workspaceId}:${file.path}`;
+		const kind = file.attachmentPath ? "attachment" : file.fromMarkdown ? "markdown" : "file";
+		const id = `${kind}:${file.workspaceId}:${file.path}`;
 		const tabs = this.state.filePreviews;
 		const index = tabs.findIndex((tab) => tab.id === id);
 		if (index >= 0) {
@@ -3089,18 +3217,7 @@ export class PierStore {
 			}
 			return;
 		}
-		const index = tabs.findIndex((tab) => tab.id === id);
-		if (index < 0) return;
-		const filePreviews = tabs.filter((tab) => tab.id !== id);
-		const activeFilePreview =
-			this.state.activeFilePreview === id
-				? (filePreviews[index] ?? filePreviews[index - 1])?.id
-				: this.state.activeFilePreview;
-		this.set({
-			filePreviews,
-			activeFilePreview,
-			...(filePreviews.length ? {} : { filePreviewShown: false }),
-		});
+		this.closePanelTabs(new Set([id]));
 	}
 
 	setFilePreviewMode(mode: FilePreviewMode): void {
@@ -3330,8 +3447,24 @@ export class PierStore {
 		if ((this.state.newChatRuntime[node] ?? "pi") === runtime) return;
 		this.set((s) => ({
 			newChatRuntime: { ...s.newChatRuntime, [node]: runtime },
+			newChatAccount: { ...s.newChatAccount, [node]: undefined },
 			newChatModel: { ...s.newChatModel, [node]: undefined },
 		}));
+	}
+
+	setNewChatAccount(workspaceId: string, id?: string) {
+		const node = this.nodeOf(workspaceId);
+		this.set((s) => ({
+			newChatAccount: { ...s.newChatAccount, [node]: id },
+			newChatModel: { ...s.newChatModel, [node]: undefined },
+		}));
+	}
+
+	private selectedAccount(workspaceId: string, runtime: AgentRuntimeId) {
+		const id = this.state.newChatAccount?.[this.nodeOf(workspaceId)];
+		return id && this.newChatRuntime(workspaceId) === runtime && (runtime === "codex" || runtime === "claude-code")
+			? { accountId: id }
+			: {};
 	}
 
 	/** The agent runtimes of a workspace's computer (only pi on hosts older than 1.22). */
@@ -3346,10 +3479,28 @@ export class PierStore {
 	 * The models a workspace's computer offers for `runtime` (default pi), with the model and
 	 * thinking level a new session there starts with (`current` / `thinkingLevel`, 1.19+).
 	 */
-	async listModels(workspaceId: string, runtime: AgentRuntimeId = "pi"): Promise<MethodResult<"model.list">> {
+	async listModels(
+		workspaceId: string,
+		runtime: AgentRuntimeId = "pi",
+		newChat = false,
+	): Promise<MethodResult<"model.list">> {
 		const client = this.clientFor(workspaceId);
 		if (!client) throw new Error("未连接到工作区所在的电脑");
-		const result = await client.request("model.list", { workspaceId, ...(runtime !== "pi" ? { runtime } : {}) });
+		// Scheduled tasks always run under the host configuration.
+		let account: { accountId?: string } = newChat
+			? this.selectedAccount(workspaceId, runtime)
+			: (runtime === "codex" || runtime === "claude-code") && hostSpeaks(client.host, 95)
+				? { accountId: "host" }
+				: {};
+		if (newChat && !account.accountId && isAccountRuntime(runtime) && recoveryPolicy(client, runtime)) {
+			const selection = await automaticNewChat(client, runtime);
+			if (selection) account = { accountId: selection.id };
+		}
+		const result = await client.request("model.list", {
+			workspaceId,
+			...account,
+			...(runtime !== "pi" ? { runtime } : {}),
+		});
 		if (runtime !== "pi" || result.current || !result.models.length || hostSpeaks(client.host, 19)) return result;
 		// Hosts before 1.19 do not say which model a new session starts with: work it out from
 		// the workspace's pi settings (1.15), so the chip shows the default model.
@@ -3374,11 +3525,35 @@ export class PierStore {
 		const runtime = this.newChatRuntime(workspaceId);
 		const choice = this.state.newChatModel[this.nodeOf(workspaceId)];
 		const speed = runtime === "codex" ? choice?.speed : undefined;
-		const result = await this.callWith(client, "新建会话", (c) =>
-			c.request("session.create", { workspaceId, ...(runtime !== "pi" ? { runtime } : {}) }),
-		);
+		const account = this.selectedAccount(workspaceId, runtime);
+		const result = await this.callWith(client, "新建会话", async (c) => {
+			if (account.accountId && !hostSpeaks(c.host, 95)) throw new Error("请先更新这台电脑的 Pier，再使用多账号。");
+			if (account.accountId && isAccountRuntime(runtime)) {
+				const recovery = recoveryPolicy(c, runtime);
+				if (recovery && accountPause(recovery.key, account.accountId))
+					throw new Error("所选账号已自动禁用，请刷新额度或选择其他账号。");
+			}
+			if (!account.accountId && isAccountRuntime(runtime) && recoveryPolicy(c, runtime)) {
+				const selection = await automaticNewChat(c, runtime);
+				if (
+					!selection ||
+					this.state.newChat?.workspaceId !== workspaceId ||
+					this.newChatRuntime(workspaceId) !== runtime ||
+					this.selectedAccount(workspaceId, runtime).accountId ||
+					this.clientFor(workspaceId) !== c
+				)
+					throw new Error("会话设置已变更，请重新发送。");
+				const created = await c.request("session.create", { workspaceId, runtime, accountId: selection.id });
+				if (created.session.accountId !== selection.id) throw new Error("目标账号已变更，请重新选择。");
+				if (Object.keys(selection.cooldown).length)
+					rememberAutoSession(selection.key, created.session.id, { cooldown: selection.cooldown });
+				return created;
+			}
+			return c.request("session.create", { workspaceId, ...account, ...(runtime !== "pi" ? { runtime } : {}) });
+		});
 		if (!result) return false;
 		const session = result.session;
+		if (account.accountId) this.setNewChatAccount(workspaceId);
 		if (client && choice && (choice.model || choice.thinkingLevel || speed !== undefined)) {
 			// Apply the new-chat choices before the first message is sent.
 			const sessionId = session.id;
@@ -3547,8 +3722,14 @@ export class PierStore {
 				session,
 				{
 					onReplaced: (previousId, next) => this.onReplaced(previousId, next),
-					onSettled: (c) => this.scheduleRefresh(c.workspaceId),
-					onChange: () => this.set((s) => ({ chatsVersion: s.chatsVersion + 1 })),
+					onSettled: (c, quota) => {
+						this.scheduleRefresh(c.workspaceId);
+						this.accountTransfers.settled(c, quota);
+					},
+					onChange: (c) => {
+						this.set((s) => ({ chatsVersion: s.chatsVersion + 1 }));
+						this.accountTransfers.changed(c);
+					},
 					onError: (m) => this.toast("error", m),
 				},
 				cached,
@@ -4428,7 +4609,11 @@ export class PierStore {
 		const node = hostNode ?? (workspaceId ? this.nodeOf(workspaceId) : LOCAL_NODE);
 		const remoteUrl = remoteServiceUrl(url);
 		if (node === LOCAL_NODE || !remoteUrl) {
-			this.openExternal(url);
+			try {
+				await this.bridge.openExternal(url);
+			} catch {
+				this.toast("error", "无法打开网页，请检查链接和系统默认浏览器设置");
+			}
 			return;
 		}
 		const client = this.nodeClient(LOCAL_NODE);

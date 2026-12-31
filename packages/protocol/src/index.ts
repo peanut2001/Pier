@@ -1,3 +1,4 @@
+export * from "./account-proxy.ts";
 export * from "./addresses.ts";
 export * from "./browser.ts";
 export * from "./context-limit.ts";
@@ -9,6 +10,7 @@ export * from "./frames.ts";
 export * from "./handoff.ts";
 export * from "./image-studio.ts";
 export * from "./methods.ts";
+export * from "./native-login.ts";
 export * from "./ports.ts";
 export * from "./processes.ts";
 export * from "./resources.ts";

@@ -1,4 +1,11 @@
 import { z } from "zod";
+import {
+	AccountProxySettingSchema,
+	type ProxyNode,
+	type ProxyNodeTest,
+	ProxySourceChangeSchema,
+	type ProxySources,
+} from "./account-proxy.ts";
 import { PEER_ADDRESS } from "./addresses.ts";
 import {
 	BrowserCommandSchema,
@@ -60,6 +67,10 @@ import {
 	type LoopbackRequest,
 	MAX_CONTEXT_LIMIT,
 	type ModelInfo,
+	type NativeAccount,
+	NativeAgentRuntimeSchema,
+	type NativeLoginStatus,
+	type NativeQuotaWindow,
 	type NewApiAuthorizeResult,
 	type NewApiAuthorizeStart,
 	type NewApiLoginResult,
@@ -123,6 +134,8 @@ import { SshAddParamsSchema, type SshAddResult } from "./ssh.ts";
 import type { UsageStats } from "./usage.ts";
 
 const Id = z.string().min(1).max(256);
+/** One random key per logical upload. After the first reply, require that exact upload (1.93). */
+const UploadResume = z.object({ key: z.string().regex(/^[A-Za-z0-9_-]{22,64}$/), uploadId: Id.optional() });
 /** Repository-relative paths for `git.*` (1.28). */
 const GitPaths = z.array(z.string().min(1).max(4096)).min(1).max(20_000);
 /** A branch name for `git.*`; Git checks the rest of its rules. */
@@ -133,6 +146,13 @@ const GitBranchName = z
 	.regex(/^[^-\s][^\s]*$/, "Invalid branch name");
 /** Agent runtime id (1.22), e.g. `pi`, `claude-code`, `codex`. */
 const RuntimeId = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
+const NativeAccountId = z.union([z.literal("host"), z.uuid()]);
+const AccountName = z
+	.string()
+	.trim()
+	.min(1)
+	.max(48)
+	.regex(/^[^\p{Cc}]+$/u);
 const SessionRef = { sessionId: Id };
 /** Recent transcript messages a snapshot needs at least (1.85). */
 const TranscriptTail = z.number().int().positive().max(10_000);
@@ -281,12 +301,13 @@ export const MethodParamsSchemas = {
 			.min(1)
 			.max(4 * 1024 * 1024),
 	}),
-	/** Continue this connection-owned upload with workspace.uploadChunk / Finish / Cancel. */
+	/** Continue using workspace.uploadChunk / Finish / Cancel. Repeat with resume to reattach (1.93). */
 	"host.uploadStart": z.object({
 		directory: z.string().min(1).max(4096),
 		path: z.string().min(1).max(4096),
 		size: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
 		overwrite: z.boolean().optional(),
+		resume: UploadResume.optional(),
 	}),
 	/**
 	 * Manage files in host directories outside registered workspaces (1.58), with the same rules as
@@ -358,13 +379,11 @@ export const MethodParamsSchemas = {
 	"workspace.files": z.object({ workspaceId: Id, path: z.string().max(4096).optional() }),
 	/** Read one workspace file for preview (1.7). `path` is relative to the workspace root. */
 	"workspace.readFile": z.object({ workspaceId: Id, path: z.string().min(1).max(4096) }),
-	/** Preview a Markdown file reference in the workspace or an absolute path in host temp directories (1.31). */
+	/** Preview a Markdown reference (1.31). Since 1.91 any regular file readable by the Host is allowed. */
 	"workspace.previewFile": z.object({ workspaceId: Id, path: z.string().min(1).max(4096) }),
 	/**
-	 * Read one file after explicit user confirmation (local since 1.33, paired devices since 1.35).
-	 * `expectedRealPath` is the resolved
-	 * path shown in previewFile's OUTSIDE_ALLOWED_ROOTS error; changing targets requires a new
-	 * confirmation. Grants no lasting access.
+	 * Compatibility with Hosts that return OUTSIDE_ALLOWED_ROOTS for previews (local 1.33,
+	 * paired 1.35). Read only if the target still matches the resolved path in that error.
 	 */
 	"workspace.authorizeFilePreview": z.object({
 		workspaceId: Id,
@@ -407,9 +426,8 @@ export const MethodParamsSchemas = {
 	}),
 	/**
 	 * Read up to `length` bytes of a workspace file from `offset` (1.21), base64-encoded, e.g.
-	 * to download it in chunks. With `preview` (1.44), accept Markdown references using the
-	 * same workspace/temporary roots as `workspace.previewFile`. `expectedRealPath` permits
-	 * the exact outside target explicitly confirmed by the user, checked on every chunk.
+	 * to download it in chunks. With `preview` (1.44), resolve Markdown references as in
+	 * `workspace.previewFile`. If supplied, `expectedRealPath` is checked on every chunk.
 	 */
 	"workspace.readBytes": z.object({
 		workspaceId: Id,
@@ -432,6 +450,7 @@ export const MethodParamsSchemas = {
 		path: z.string().min(1).max(4096),
 		size: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
 		overwrite: z.boolean().optional(),
+		resume: UploadResume.optional(),
 	}),
 	/** Append base64 `data` at `offset` (the bytes received so far) to an upload (1.21). */
 	"workspace.uploadChunk": z.object({
@@ -559,6 +578,38 @@ export const MethodParamsSchemas = {
 	"runtime.install": z.object({ runtime: AgentInstallRuntimeSchema, source: AgentInstallSourceSchema.optional() }),
 	/** Turns background updates of one agent on or off (1.56; `pi` and `opencode` 1.73). */
 	"runtime.setAutoUpdate": z.object({ runtime: AgentInstallRuntimeSchema, enabled: z.boolean() }),
+	/** Host-local Xray sources shared by both native runtimes (1.98). */
+	"runtime.proxySources": z.object({}).optional(),
+	/** Only a stored node can be tested. The host owns the HTTPS destination (1.101). */
+	"runtime.testProxyNode": z.strictObject({ id: z.uuid() }),
+	"runtime.updateProxySources": ProxySourceChangeSchema,
+	/** One native account per isolated configuration and session directory (1.95). */
+	"runtime.updateAccount": z.object({
+		runtime: NativeAgentRuntimeSchema,
+		change: z.discriminatedUnion("action", [
+			z.object({ action: z.literal("create"), name: AccountName, proxy: AccountProxySettingSchema.optional() }),
+			z.object({
+				action: z.literal("edit"),
+				id: z.uuid(),
+				name: AccountName,
+				proxy: AccountProxySettingSchema.nullable(),
+			}),
+			z.object({ action: z.literal("default"), id: NativeAccountId }),
+			z.object({ action: z.literal("remove"), id: z.uuid() }),
+		]),
+	}),
+	"runtime.loginStart": z.object({ runtime: NativeAgentRuntimeSchema, id: NativeAccountId }),
+	"runtime.loginWait": z.object({ flowId: z.uuid() }),
+	"runtime.loginCallback": z.object({ flowId: z.uuid(), query: z.string().max(8000) }),
+	"runtime.loginCancel": z.object({ flowId: z.uuid() }),
+	"runtime.accountStatus": z.object({ runtime: NativeAgentRuntimeSchema, id: NativeAccountId }),
+	/** Query the selected account separately from the fast, local login check (1.102). */
+	"runtime.accountQuota": z.strictObject({ runtime: NativeAgentRuntimeSchema, id: NativeAccountId }),
+	/** Per-host proxy for native subscription sessions. Null removes the override (1.94). */
+	"runtime.setAccountProxy": z.object({
+		runtime: NativeAgentRuntimeSchema,
+		proxy: AccountProxySettingSchema.nullable(),
+	}),
 	/**
 	 * Whether sessions on this computer predict the user's next prompt after each reply (1.76,
 	 * `session.suggestion`). Off by default: each prediction is one more model request.
@@ -587,6 +638,7 @@ export const MethodParamsSchemas = {
 	"session.list": z.object({ workspaceId: Id }),
 	/** `runtime` (1.22) picks the agent runtime; the default is `pi`. */
 	"session.create": z.object({
+		accountId: NativeAccountId.optional(),
 		workspaceId: Id,
 		name: z.string().min(1).max(200).optional(),
 		runtime: RuntimeId.optional(),
@@ -599,14 +651,14 @@ export const MethodParamsSchemas = {
 	/** Close the session and move its file to Pier's trash (1.6). Running sessions need `force`. */
 	"session.delete": z.object({ workspaceId: Id, sessionId: Id, force: z.boolean().optional() }),
 	/**
-	 * Archive or unarchive a session (1.14). Archiving only marks it on the host; the session
-	 * file stays and the session keeps working.
+	 * Archive or unarchive a session (1.14). Codex uses its native archive and requires an idle
+	 * thread. Other runtimes keep using the host marker and can continue working.
 	 */
 	"session.archive": z.object({ workspaceId: Id, sessionId: Id, archived: z.boolean() }),
 	/**
-	 * Archive or delete (to Pier's trash) many sessions of a workspace at once (1.14). Selects
+	 * Archive or delete many sessions of a workspace at once (1.14). Selects
 	 * sessions last modified before `modifiedBefore` (all when omitted) in `scope` (default
-	 * `all`). Running sessions and ones waiting for an answer are skipped. `dryRun` only reports.
+	 * `all`). Deletion and native archiving skip busy sessions. `dryRun` only reports.
 	 * With `operationId` (1.52) the host reports `session.cleanupProgress` to this connection.
 	 */
 	"session.cleanup": z.object({
@@ -634,6 +686,10 @@ export const MethodParamsSchemas = {
 	 * the conversation cannot be converted; `record` always uses a record. Older hosts ignore it.
 	 */
 	"session.handoff": z.object({
+		/** Explicit account on the same native runtime, including the original host profile (1.97). */
+		accountId: NativeAccountId.optional(),
+		expectedApi: z.string().length(64).optional(),
+		sourceSeq: z.number().int().nonnegative().optional(),
 		workspaceId: Id,
 		sessionId: Id,
 		runtime: RuntimeId.optional(),
@@ -690,6 +746,7 @@ export const MethodParamsSchemas = {
 	"session.reload": z.object(SessionRef),
 
 	"session.prompt": z.object({
+		expectedApi: z.string().length(64).optional(),
 		...SessionRef,
 		text: Text,
 		images: Images,
@@ -717,6 +774,7 @@ export const MethodParamsSchemas = {
 	 */
 	"model.list": z
 		.object({
+			accountId: NativeAccountId.optional(),
 			sessionId: Id.optional(),
 			workspaceId: Id.optional(),
 			/** Without `sessionId` (1.22): list the models of this runtime (default `pi`). */
@@ -824,7 +882,7 @@ export const MethodParamsSchemas = {
 	 * whose browser waits until `loopback.respond` gives the page to show (or a minute passes).
 	 * Relays close after 11 minutes, with `loopback.close`, or when the connection closes.
 	 */
-	"loopback.open": z.object({}).optional(),
+	"loopback.open": z.object({ claudePort: z.number().int().min(1024).max(65535).optional() }).optional(),
 	"loopback.next": z.object({ relayId: Id }),
 	"loopback.respond": z.object({
 		relayId: Id,
@@ -1277,6 +1335,17 @@ export interface MethodResults {
 	"runtime.installStatus": AgentInstallationResult;
 	"runtime.install": AgentInstallationResult;
 	"runtime.setAutoUpdate": { enabled: boolean };
+	"runtime.updateAccount": { accounts: NativeAccount[] };
+	"runtime.loginStart": { flowId: string; authorizeUrl: string; userCode?: string };
+	"runtime.loginWait": { status: NativeLoginStatus };
+	"runtime.loginCallback": LoopbackCallbackPage;
+	"runtime.loginCancel": { cancelled: boolean };
+	"runtime.accountStatus": { status: NativeLoginStatus };
+	"runtime.accountQuota": { windows: NativeQuotaWindow[] };
+	"runtime.setAccountProxy": { proxy: string | null; proxyNode?: ProxyNode };
+	"runtime.proxySources": ProxySources;
+	"runtime.testProxyNode": ProxyNodeTest;
+	"runtime.updateProxySources": ProxySources;
 	"suggestions.get": { enabled: boolean };
 	"suggestions.set": { enabled: boolean };
 	"progress.get": ProgressSettings;

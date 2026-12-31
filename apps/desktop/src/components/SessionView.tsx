@@ -9,10 +9,13 @@ import {
 	userText,
 } from "@pier/chat-state";
 import { handoffDisplayText, type SessionContextInfo, type SessionSummary } from "@pier/protocol";
-import { useCallback, useEffect, useEffectEvent, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useEffectEvent, useMemo, useState } from "react";
+import { autoSession, isAccountRuntime, policyKey, readPolicy } from "../lib/account-routing.ts";
 import { formatCost, formatPercent, formatTokens, RUN_STATE_LABEL, sessionTitle } from "../lib/format.ts";
-import { estimatedOutput, formatOutputRate, lastOutputRate } from "../lib/output-rate.ts";
+import { estimatedOutput, formatOutputRate, outputRateFallback } from "../lib/output-rate.ts";
+import { nativeAccountSection } from "../lib/settings-target.ts";
 import { LOCAL_NODE, useAppState, useChatView, useStore } from "../lib/store.tsx";
+import { ActiveAccount } from "./ActiveAccount.tsx";
 import { BrowserButton } from "./BrowserPanel.tsx";
 import { Composer } from "./Composer.tsx";
 import { ContextLimitControl } from "./ContextLimit.tsx";
@@ -30,6 +33,7 @@ import {
 	IconRefresh,
 	IconX,
 } from "./Icons.tsx";
+import { useAgentRuntimes } from "./NewChatSlashMenu.ts";
 import { PendingRequests } from "./PendingRequests.tsx";
 import { SessionMenu } from "./SessionControls.tsx";
 import { SidebarToggle } from "./Sidebar.tsx";
@@ -76,6 +80,8 @@ function Title({ chat, fallback }: { chat: ChatState; fallback: SessionSummary }
 		name: session.name ?? fallback.name,
 		firstMessage: session.firstMessage || firstUserText(chat) || fallback.firstMessage,
 	};
+	if (session.externalWriter || (fallback.runtime === "codex" && fallback.archived))
+		return <span className="session-title">{sessionTitle(titleSource)}</span>;
 	return (
 		<button
 			type="button"
@@ -91,6 +97,33 @@ function Title({ chat, fallback }: { chat: ChatState; fallback: SessionSummary }
 	);
 }
 
+/** A paid fallback remains visible after the initial switch notification disappears. */
+function ApiFallbackNotice({ session }: { session: SessionSummary }) {
+	const store = useStore();
+	const node = store.nodeOf(session.workspaceId);
+	const hostId = useAppState((s) => s.nodes[node]?.hostInfo?.hostId);
+	const runtime = session.runtime;
+	const key = hostId && isAccountRuntime(runtime) ? policyKey(hostId, runtime) : undefined;
+	const api = useMemo(() => (key ? autoSession(key, session.id)?.api : undefined), [key, session.id]);
+	if (!key || !api || !isAccountRuntime(runtime)) return null;
+	const policy = readPolicy(key);
+	return (
+		<div className="banner info">
+			<IconInfo size={15} />
+			<span>
+				{policy?.api === api
+					? "已自动切换至备用 API，按量计费。可在输入框旁切回订阅账号。"
+					: "此会话的备用 API 已停用，请切换账号或重新确认策略。"}
+			</span>
+			<div className="banner-actions">
+				<button type="button" onClick={() => store.openSettings(nativeAccountSection(runtime), node)}>
+					账号管理
+				</button>
+			</div>
+		</div>
+	);
+}
+
 function Banners({ chat }: { chat: ChatState }) {
 	const store = useStore();
 	const session = chat.session;
@@ -103,6 +136,9 @@ function Banners({ chat }: { chat: ChatState }) {
 	const canHandOff = chat.capabilities?.handoff === true && !!session && chat.runState === "idle";
 	return (
 		<>
+			{session && !session.accountId && isAccountRuntime(session.runtime) ? (
+				<ApiFallbackNotice session={session} />
+			) : null}
 			{pendingHandoff &&
 			pendingHandoff.mode !== "native" &&
 			!chat.omittedMessages &&
@@ -288,7 +324,7 @@ function ContextRing({ share }: { share: number | undefined }) {
 }
 
 /** Sample only new content while this reply is on screen, even when joining a remote session mid-stream. */
-function StreamingRate({ message }: { message: AssistantMessage }) {
+function StreamingRate({ message, fallback }: { message: AssistantMessage; fallback: ReactNode }) {
 	const sample = useEffectEvent(() => estimatedOutput(message));
 	const [label, setLabel] = useState<string>();
 	useEffect(() => {
@@ -299,27 +335,27 @@ function StreamingRate({ message }: { message: AssistantMessage }) {
 		}, 500);
 		return () => clearInterval(timer);
 	}, []);
-	return label ? (
+	if (!label) return fallback;
+	return (
 		<span title="根据当前收到的正文、思考和工具参数估算输出速度，回复结束后按实际用量计算">
 			<IconActivity size={11} />
 			{label}
 		</span>
-	) : null;
+	);
 }
 
 function OutputRate({ chat }: { chat: ChatState }) {
-	if (chat.streaming) {
-		return chat.runState === "streaming" ? (
-			<StreamingRate key={`${chat.sessionId}:${chat.streaming.timestamp}`} message={chat.streaming} />
-		) : null;
-	}
-	const rate = lastOutputRate(chat);
-	return rate ? (
+	const rate = outputRateFallback(chat);
+	const fallback = rate ? (
 		<span title={rate.title}>
 			<IconActivity size={11} />
 			{rate.label}
 		</span>
 	) : null;
+	if (!chat.streaming || chat.runState !== "streaming") return fallback;
+	return (
+		<StreamingRate key={`${chat.sessionId}:${chat.streaming.timestamp}`} message={chat.streaming} fallback={fallback} />
+	);
 }
 
 function StatusBar({ chat, controller }: { chat: ChatState; controller: ChatController }) {
@@ -329,7 +365,7 @@ function StatusBar({ chat, controller }: { chat: ChatState; controller: ChatCont
 		<div className="status-bar">
 			<span className={`run-state ${chat.runState}`}>
 				<span className="run-dot" />
-				{RUN_STATE_LABEL[chat.runState]}
+				{chat.session?.externalWriter ? "只读" : RUN_STATE_LABEL[chat.runState]}
 			</span>
 			{Object.entries(chat.statuses).map(([key, text]) => (
 				<span key={key} className="ext-status">
@@ -375,12 +411,45 @@ function StatusBar({ chat, controller }: { chat: ChatState; controller: ChatCont
 	);
 }
 
+function CodexReaderNotice({ controller, online }: { controller: ChatController; online: boolean }) {
+	const store = useStore();
+	const [retrying, setRetrying] = useState(false);
+	const retry = async () => {
+		setRetrying(true);
+		try {
+			if ((await controller.reload()) && controller.chat.session?.externalWriter)
+				store.toast("info", "已刷新记录，其他 Codex 客户端仍在使用此会话。");
+		} finally {
+			setRetrying(false);
+		}
+	};
+	return (
+		<div className="banner info">
+			<IconInfo size={15} />
+			<span>只读查看中，已保存的消息会自动更新。要继续对话，请先在其他 Codex 客户端关闭此会话。</span>
+			<div className="banner-actions">
+				<button type="button" disabled={!online || retrying} onClick={() => void retry()}>
+					{retrying ? "正在重试…" : "重试"}
+				</button>
+			</div>
+		</div>
+	);
+}
+
 export function SessionView({ session }: { session: SessionSummary }) {
 	const store = useStore();
 	useAppState((s) => s.connection);
 	const controller = store.chat(session);
 	const view = useChatView(controller);
-	const scope = useMemo(() => ({ sessionId: session.id, controller }), [session.id, controller]);
+	const runtimes = useAgentRuntimes(session.workspaceId);
+	const scope = useMemo(
+		() => ({
+			sessionId: session.id,
+			controller,
+			openSubagent: (subagentId: string) => store.openSubagent(session.id, subagentId),
+		}),
+		[session.id, controller, store],
+	);
 	const workspace = useAppState((s) => s.workspaces).find((w) => w.id === session.workspaceId);
 	const node = useAppState((s) => s.workspaceNodes[session.workspaceId] ?? LOCAL_NODE);
 	const nodeOnline = useAppState((s) => s.nodes[node]?.connection === "open");
@@ -403,6 +472,8 @@ export function SessionView({ session }: { session: SessionSummary }) {
 		);
 	}
 	const { chat, error } = view;
+	const archivedCodex = session.runtime === "codex" && session.archived;
+	const externalWriter = chat.session?.externalWriter;
 	// Editing goes back in the session (`rewind`, 1.72), or forks it on older hosts; offered while
 	// the session is idle, so the conversation it changes has settled.
 	const editInPlace = chat.capabilities?.rewind === true;
@@ -422,6 +493,13 @@ export function SessionView({ session }: { session: SessionSummary }) {
 						</span>
 					) : null}
 				</div>
+				<ActiveAccount
+					node={node}
+					runtimes={runtimes}
+					session={chat.session ?? session}
+					provider={chat.model?.provider}
+					running={chat.runState !== "idle" && chat.runState !== "inactive"}
+				/>
 				<div className="session-tools">
 					<SessionMenu chat={chat} controller={controller} />
 					<BrowserButton workspace={workspace} />
@@ -436,7 +514,7 @@ export function SessionView({ session }: { session: SessionSummary }) {
 				loadFailed={!!error}
 				workspaceId={session.workspaceId}
 				scope={scope}
-				onEdit={chat.loaded && canEdit ? editMessage : undefined}
+				onEdit={chat.loaded && canEdit && !archivedCodex && !externalWriter ? editMessage : undefined}
 				editInPlace={editInPlace}
 				onLoadEarlier={loadEarlier}
 				loadingEarlier={view.loadingEarlier === true}
@@ -447,7 +525,26 @@ export function SessionView({ session }: { session: SessionSummary }) {
 				<PendingRequests requests={chat.pendingUi} respond={(id, r) => void controller.respond(id, r)} />
 				<Widgets chat={chat} placement="aboveEditor" />
 				<Queue chat={chat} workspaceId={session.workspaceId} />
-				<Composer key={chat.sessionId} chat={chat} controller={controller} workspace={workspace} />
+				{externalWriter ? (
+					<CodexReaderNotice controller={controller} online={nodeOnline} />
+				) : archivedCodex ? (
+					<div className="banner info">
+						<span>此会话已在 Codex 中归档。取消归档后可继续对话。</span>
+						<div className="banner-actions">
+							<button type="button" disabled={!nodeOnline} onClick={() => void store.archiveSession(session, false)}>
+								取消归档
+							</button>
+						</div>
+					</div>
+				) : (
+					<Composer
+						key={chat.sessionId}
+						chat={chat}
+						controller={controller}
+						workspace={workspace}
+						runtimes={runtimes}
+					/>
+				)}
 				<Widgets chat={chat} placement="belowEditor" />
 				<StatusBar chat={chat} controller={controller} />
 			</div>

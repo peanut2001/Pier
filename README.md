@@ -56,7 +56,7 @@ Pier 是编码 Agent 的跨设备工作台：在同一个界面中使用内置�
 & ([scriptblock]::Create((Invoke-RestMethod 'https://ghfast.top/https://raw.githubusercontent.com/yiranxiaohui/Pier/main/scripts/install.ps1'))) -Mirror ghfast
 ```
 
-脚本从 Release 获取 x64 安装程序，**先校验 SHA-256，再打开安装向导**。支持 `-Version v0.3.35`、`-Mirror auto|github|ghfast|gh-proxy|ghproxy`（或自定义 HTTPS 前缀）、`-Silent`（静默安装）、`-Help`；也支持 `PIER_VERSION` / `PIER_MIRROR` 环境变量。默认依次尝试 GitHub 与镜像，下载失败或持续过慢时自动换线并续传；指定线路时不换线。需要系统的 `curl.exe`（新版 Windows 10 / 11 自带），没有时请使用安装包。
+脚本从 Release 获取 x64 安装程序，**先校验 SHA-256，再打开安装向导**。支持 `-Version v0.3.47`、`-Mirror auto|github|ghfast|gh-proxy|ghproxy`（或自定义 HTTPS 前缀）、`-Silent`（静默安装）、`-Help`；也支持 `PIER_VERSION` / `PIER_MIRROR` 环境变量。默认依次尝试 GitHub 与镜像，下载失败或持续过慢时自动换线并续传；指定线路时不换线。需要系统的 `curl.exe`（新版 Windows 10 / 11 自带），没有时请使用安装包。
 
 更新前请从托盘**完整退出 Pier**；可在应用内更新，或再次运行脚本。脚本不强制结束 Agent 会话，不安装 Windows 服务，不修改 PowerShell 执行策略。卸载用「设置 → 应用 → 已安装的应用 → Pier」，保留用户数据时不要选择删除应用数据。
 
@@ -87,18 +87,18 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/yiranxiaohui/Pie
 Debian / Ubuntu 推荐下载对应架构的 `.deb`，在下载目录安装（示例版本请替换为实际版本）：
 
 ```bash
-sudo apt install ./pier-v0.3.35-linux-x64.deb
+sudo apt install ./pier-v0.3.47-linux-x64.deb
 pier
 ```
 
 其他发行版可使用 `.AppImage`：
 
 ```bash
-chmod +x ./pier-v0.3.35-linux-x64.AppImage
-./pier-v0.3.35-linux-x64.AppImage
+chmod +x ./pier-v0.3.47-linux-x64.AppImage
+./pier-v0.3.47-linux-x64.AppImage
 ```
 
-ARM64 将文件名中的 `linux-x64` 换成 `linux-arm64`。AppImage 需要 FUSE；缺少 FUSE 时可用 `./pier-v0.3.35-linux-x64.AppImage --appimage-extract-and-run`。仍需系统图形会话和 GTK / WebKit 等运行库，不支持直接在 Alpine / musl 环境运行。桌面端不要用 root 启动。也可以使用下面的一键脚本，检测到图形会话时默认只安装 `pier` 命令。
+ARM64 将文件名中的 `linux-x64` 换成 `linux-arm64`。AppImage 需要 FUSE；缺少 FUSE 时可用 `./pier-v0.3.47-linux-x64.AppImage --appimage-extract-and-run`。仍需系统图形会话和 GTK / WebKit 等运行库，不支持直接在 Alpine / musl 环境运行。桌面端不要用 root 启动。也可以使用下面的一键脚本，检测到图形会话时默认只安装 `pier` 命令。
 
 ### Linux 一键安装
 
@@ -145,7 +145,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/yiranxiaohui/Pie
 
 | 参数 | 说明 |
 |---|---|
-| `--version v0.3.35` | 安装指定版本，默认为最新正式版 |
+| `--version v0.3.47` | 安装指定版本，默认为最新正式版 |
 | `--app-dir <目录>` | 仅 macOS：指定 `Pier.app` 所在目录，或用 `PIER_APP_DIR` 设置 |
 | `--service` / `--portable` | 仅 Linux：安装后台服务和 `pier` 命令 / 只安装 `pier` 命令 |
 | `--user` / `--system` | 仅 Linux：服务范围，默认普通账号为用户服务、root 为系统服务 |
@@ -188,7 +188,7 @@ bunx expo run:ios --device
 
 ### 安装包
 
-从 [GitHub Releases](https://github.com/yiranxiaohui/Pier/releases/latest) 下载对应平台的文件（`<版本>` 形如 `0.3.35`，可用 Release 中的 `SHA256SUMS.txt` 核对）：
+从 [GitHub Releases](https://github.com/yiranxiaohui/Pier/releases/latest) 下载对应平台的文件（`<版本>` 形如 `0.3.47`，可用 Release 中的 `SHA256SUMS.txt` 核对）：
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
@@ -202,7 +202,7 @@ bunx expo run:ios --device
 ## 快速上手
 
 1. **打开 Pier**：Windows 从开始菜单打开，macOS 从 Finder 的应用目录打开，Linux 从应用菜单或 `pier` 打开；Linux 服务器用一键脚本安装后，在终端运行 `pier` 打开 CLI。需要登录后自动运行时，在桌面端「设置 → 常规 → 开机自启」开启。
-2. **准备 Agent**：在「设置 → Agent 配置」中一键安装 pi、Claude Code、Codex 或 OpenCode，下载慢时可以换国内镜像或 GitHub 加速线路。Claude Code、Codex、OpenCode 安装官方原生程序，不需要 Node.js；pi 运行官方安装程序，需要 Node.js 22.19+ 和 npm，缺少时 Pier 会说明缺什么并给出安装命令，装好后直接再点「安装」，无需重启 Pier。也可以自己安装（例如 `curl -fsSL https://pi.dev/install.sh | sh`），Pier 会自动找到。之后 pi 在「设置 → Agent 配置 → pi → 模型与服务商」中登录服务商或填写 API Key，Claude Code / Codex 按提示登录。
+2. **准备 Agent**：在「设置 → Agent 配置」中一键安装 pi、Claude Code、Codex 或 OpenCode，下载慢时可以换国内镜像或 GitHub 加速线路。Claude Code、Codex、OpenCode 安装官方原生程序，不需要 Node.js；pi 运行官方安装程序，需要 Node.js 22.19+ 和 npm，缺少时 Pier 会说明缺什么并给出安装命令，装好后直接再点「安装」，无需重启 Pier。也可以自己安装（例如 `curl -fsSL https://pi.dev/install.sh | sh`），Pier 会自动找到。之后 pi 在「设置 → Agent 配置 → pi → 模型与服务商」中登录服务商或填写 API Key，Claude Code 和 Codex 在主导航「账号管理」中登录官方账号并配置独立代理。桌面端和 Linux 单文件 Host 已内置 [Xray-core](https://github.com/XTLS/Xray-core/tree/v26.12.22)（MPL-2.0）。在「代理节点」中直接导入 Clash YAML、Base64 或明文订阅，按账号选择 SOCKS5、VLESS、VMess、Trojan 等节点，单独或批量测试 HTTPS 延迟、出口 IP 和国家或地区，详见[使用指南](docs/guide.md)。原「个人中心」的余额、分组与令牌已整合到「账号管理 → 云链API」。
    使用 OpenCode 时，用 `opencode auth login` 登录，或在「设置 → Agent 配置 → OpenCode」中配置模型与服务商。详见[使用指南](docs/guide.md#opencode)。
    使用 Hermes Agent 时，在运行 Host 的电脑上安装 `hermes` 并用 `hermes setup` 配置模型（例如 DeepSeek）。详见[使用指南](docs/guide.md#hermes-agent)。
 3. **开始会话**：添加工作区（项目目录），新建会话时在输入框下方选择 pi、Claude Code、Codex、OpenCode 或 Hermes。长任务可以点会话底部状态栏的上下文用量（例如 `103k / 500k`）调整[模型上下文窗口](docs/guide.md#上下文上限)。

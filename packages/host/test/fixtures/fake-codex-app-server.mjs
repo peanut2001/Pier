@@ -1,11 +1,13 @@
 // A small stand-in for `codex app-server` (newline-delimited JSON-RPC over stdio) used by the
 // Codex runtime tests. State lives in memory; rollout files are created in FAKE_CODEX_DIR.
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const dir = process.env.FAKE_CODEX_DIR ?? process.cwd();
 const threads = new Map();
+const originalPaths = new Map();
+const usageByTurn = new Map();
 const pendingServer = new Map();
 let nextServerId = 1;
 let seq = 0;
@@ -53,8 +55,25 @@ function replayTokenUsage(thread) {
 	);
 }
 
+/** Codex reports both the last request and the running total, including tool calls. */
+function reportUsage(thread, turnId, inputTokens, cachedInputTokens, outputTokens, cacheWriteInputTokens = 0) {
+	const last = {
+		totalTokens: inputTokens + outputTokens,
+		inputTokens,
+		cachedInputTokens,
+		cacheWriteInputTokens,
+		outputTokens,
+		reasoningOutputTokens: 0,
+	};
+	const total = { ...last };
+	for (const key of Object.keys(total)) total[key] += thread.tokenUsage?.total[key] ?? 0;
+	thread.tokenUsage = { total, last, modelContextWindow: effectiveWindow(thread) };
+	usageByTurn.set(turnId, thread.tokenUsage);
+	notify("thread/tokenUsage/updated", { threadId: thread.id, turnId, tokenUsage: thread.tokenUsage });
+}
+
 function newThread(cwd, extra = {}) {
-	const threadId = id("thread");
+	const threadId = id(config().useProcessIds ? `thread-${process.pid}` : "thread");
 	const path = join(dir, `rollout-${threadId}.jsonl`);
 	writeFileSync(path, "");
 	const thread = {
@@ -364,6 +383,13 @@ async function runTurn(thread, turn, text) {
 		notify("item/completed", { threadId, turnId, item, completedAtMs: Date.now() });
 	};
 	if (!text.includes("switch")) notify("turn/started", { threadId, turn: { ...turn, items: [] } });
+	if (text === "模拟额度耗尽") {
+		active.delete(threadId);
+		turn.status = "failed";
+		turn.error = { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" };
+		notify("turn/completed", { threadId, turn: { ...turn, id: turnId } });
+		return;
+	}
 	if (text.includes("background")) {
 		// A command left running in a background terminal: it ends after the turn (`fake/finishBackground`).
 		const item = {
@@ -381,6 +407,17 @@ async function runTurn(thread, turn, text) {
 		background.push({ threadId, turnId, item });
 	}
 	if (text.includes("delegate")) await spawnChild(thread, turn, text, complete);
+	if (text.includes("verbose commands")) {
+		const item = { type: "commandExecution", id: id("cmd"), command: "build", status: "inProgress" };
+		notify("item/started", { threadId, turnId, item });
+		const delta = (delta) => notify("item/commandExecution/outputDelta", { threadId, turnId, itemId: item.id, delta });
+		delta("first\n");
+		for (let i = 0; i < 64; i++) delta("x".repeat(40_000));
+		delta("\nlast");
+		while (!cancelled() && !active.get(threadId)?.release) await sleep(10);
+		// Exercise the fallback to the streamed output when Codex omits its aggregate.
+		complete({ ...item, status: "completed", exitCode: 0, aggregatedOutput: null });
+	}
 	if (text.includes("run")) {
 		const item = {
 			type: "commandExecution",
@@ -422,31 +459,19 @@ async function runTurn(thread, turn, text) {
 			exitCode: null,
 			durationMs: null,
 		};
+		const finish = (call) => complete({ ...call, status: "completed", exitCode: 0, aggregatedOutput: "a.txt\n" });
 		notify("item/started", { threadId, turnId, item, startedAtMs: Date.now() });
-		notify("thread/tokenUsage/updated", {
-			threadId,
-			turnId,
-			tokenUsage: {
-				total: {
-					totalTokens: 1234,
-					inputTokens: 1200,
-					cachedInputTokens: 1000,
-					outputTokens: 34,
-					reasoningOutputTokens: 0,
-				},
-				last: {
-					totalTokens: 1234,
-					inputTokens: 1200,
-					cachedInputTokens: 1000,
-					cacheWriteInputTokens: 150,
-					outputTokens: 34,
-					reasoningOutputTokens: 0,
-				},
-				modelContextWindow: effectiveWindow(thread),
-			},
-		});
+		reportUsage(thread, turnId, 1200, 1000, 34, 150);
 		await sleep(50);
-		complete({ ...item, status: "completed", exitCode: 0, aggregatedOutput: "a.txt\n" });
+		finish(item);
+		if (text.includes("repeat usage")) {
+			// Another identical request, this time reported after the tool result. Replay it too.
+			const second = { ...item, id: id("cmd") };
+			notify("item/started", { threadId, turnId, item: second, startedAtMs: Date.now() });
+			finish(second);
+			reportUsage(thread, turnId, 1200, 1000, 34, 150);
+			notify("thread/tokenUsage/updated", { threadId, turnId, tokenUsage: thread.tokenUsage });
+		}
 	}
 	if (text.includes("progress")) {
 		const item = { type: "agentMessage", id: id("msg"), text: "", phase: "commentary" };
@@ -517,12 +542,7 @@ async function runTurn(thread, turn, text) {
 			notify("item/agentMessage/delta", { threadId, turnId, itemId: message.id, delta: chunk });
 		}
 		complete({ ...message, text: reply });
-		thread.tokenUsage = {
-			total: { totalTokens: 30, inputTokens: 20, cachedInputTokens: 5, outputTokens: 10, reasoningOutputTokens: 0 },
-			last: { totalTokens: 30, inputTokens: 20, cachedInputTokens: 5, outputTokens: 10, reasoningOutputTokens: 0 },
-			modelContextWindow: effectiveWindow(thread),
-		};
-		notify("thread/tokenUsage/updated", { threadId, turnId, tokenUsage: thread.tokenUsage });
+		reportUsage(thread, turnId, 20, 5, 10);
 		turn.status = "completed";
 	}
 	active.delete(threadId);
@@ -561,6 +581,14 @@ const handlers = {
 		return { userAgent: "fake", codexHome: dir, platformFamily: "unix", platformOs: "linux" };
 	},
 	"model/list": () => ({ data: MODELS, nextCursor: null }),
+	"account/read": () => ({ account: { type: config().accountType ?? "chatgpt" } }),
+	"account/rateLimits/read": () => {
+		const entry = config().quotas?.[process.env.CODEX_HOME];
+		if (!entry || entry.proxy !== process.env.HTTPS_PROXY) throw new Error("private quota error");
+		return { rateLimits: entry.limits, privateField: "must not cross RPC" };
+	},
+	"fake/accountHome": () => process.env.CODEX_HOME,
+	"fake/network": () => ({ proxy: process.env.HTTPS_PROXY, bypass: process.env.NO_PROXY }),
 	"config/read": () => ({ config: { model: null, model_provider: null, model_providers: {}, ...config() } }),
 	"thread/start": (params) => {
 		const { model, model_provider } = config();
@@ -583,17 +611,21 @@ const handlers = {
 	},
 	"thread/list": (params) => {
 		const providers = params.modelProviders ?? [config().model_provider ?? "openai"];
-		return {
-			data: [...threads.values()]
-				.filter((t) => !t.archived && !t.parentThreadId && t.cwd === params.cwd && t.turns.length > 0)
-				.filter((t) => !providers.length || providers.includes(t.modelProvider))
-				.map((t) => threadView(t)),
-			nextCursor: null,
-		};
+		const data = [...threads.values()]
+			.filter(
+				(t) => t.archived === !!params.archived && !t.parentThreadId && t.cwd === params.cwd && t.turns.length > 0,
+			)
+			.filter((t) => !providers.length || providers.includes(t.modelProvider))
+			.map((t) => threadView(t));
+		const start = Number(params.cursor ?? 0);
+		const end = start + (config().pageSize ?? params.limit ?? data.length);
+		return { data: data.slice(start, end), nextCursor: end < data.length ? String(end) : null };
 	},
 	"thread/resume": (params) => {
 		const thread = threads.get(params.threadId) ?? adoptRollout(params.threadId);
 		if (!thread) throw new Error("no such thread");
+		if (thread.archived) throw new Error("session is archived");
+		if (config().activeWriter === thread.id) throw new Error(`thread ${thread.id} already has an active writer`);
 		const provider = thread.modelProvider;
 		if (params.modelProvider && params.modelProvider !== provider) throw new Error("Cannot change provider on resume");
 		if (
@@ -652,7 +684,7 @@ const handlers = {
 			preview: source.preview,
 			serviceTier: source.serviceTier,
 			turns: structuredClone(source.turns.slice(0, end + 1)),
-			tokenUsage: source.tokenUsage,
+			tokenUsage: usageByTurn.get(params.lastTurnId),
 		});
 		load(thread, params.config);
 		replayTokenUsage(thread);
@@ -665,6 +697,8 @@ const handlers = {
 		const end = thread.turns.findIndex((t) => t.id === params.beforeTurnId);
 		if (end === -1) throw new Error(`unknown turn ${params.beforeTurnId}`);
 		thread.turns = thread.turns.slice(0, end);
+		thread.tokenUsage = usageByTurn.get(thread.turns.at(-1)?.id);
+		replayTokenUsage(thread);
 		afterResponse.push(() => notify("thread/reverted", { threadId: thread.id }));
 		return { thread: threadView(thread), turnsBackwardsCursor: null, itemsBackwardsCursor: null };
 	},
@@ -686,8 +720,27 @@ const handlers = {
 		return {};
 	},
 	"thread/archive": (params) => {
-		threads.get(params.threadId).archived = true;
+		const thread = threads.get(params.threadId);
+		if (!thread || thread.archived) throw new Error("no rollout found");
+		if (config().rejectArchive === thread.id) throw new Error("archive rejected");
+		const archive = join(dir, "archived_sessions");
+		mkdirSync(archive, { recursive: true });
+		const path = join(archive, basename(thread.path));
+		renameSync(thread.path, path);
+		originalPaths.set(thread.id, thread.path);
+		thread.path = path;
+		thread.archived = true;
+		loaded.delete(thread.id);
 		return {};
+	},
+	"thread/unarchive": (params) => {
+		const thread = threads.get(params.threadId);
+		if (!thread?.archived) throw new Error("no archived rollout found");
+		const path = originalPaths.get(thread.id);
+		renameSync(thread.path, path);
+		thread.path = path;
+		thread.archived = false;
+		return { thread: threadView(thread) };
 	},
 	"thread/loaded/list": () => ({ data: [...loaded], nextCursor: null }),
 	"thread/unsubscribe": (params) => {
@@ -801,6 +854,21 @@ const handlers = {
 	// Test helper: what the last turn/start asked for.
 	"fake/lastTurn": (params) => threads.get(params.threadId)?.lastTurnParams ?? null,
 	"fake/history": (params) => threads.get(params.threadId)?.history ?? null,
+	// Another app-server wrote the rollout. This one receives no turn notifications.
+	"fake/externalTurn": ({ threadId, text }) => {
+		const thread = threads.get(threadId);
+		thread.turns.push({
+			id: id("turn"),
+			startedAt: now(),
+			status: "completed",
+			items: [
+				{ type: "userMessage", id: id("user"), content: [{ type: "text", text }] },
+				{ type: "agentMessage", id: id("msg"), text: `External reply to ${text}` },
+			],
+		});
+		writeFileSync(thread.path, `${text}\n`, { flag: "a" });
+		return {};
+	},
 	"fake/rejectRollouts": () => {
 		rejectRollouts = true;
 		return {};

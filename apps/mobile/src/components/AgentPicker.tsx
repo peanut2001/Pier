@@ -2,23 +2,8 @@ import type { AgentRuntimeId, AgentRuntimeInfo } from "@pier/protocol";
 import { useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { RADIUS, usePalette } from "../theme.ts";
-import { Avatar, Button, Icon, type IconName, Muted, Sheet } from "./ui.tsx";
-
-export function agentIcon(id: AgentRuntimeId): IconName {
-	switch (id) {
-		case "pi":
-			return "sparkles";
-		case "claude-code":
-			return "code-slash";
-		case "codex":
-		case "opencode":
-			return "terminal";
-		case "hermes":
-			return "planet-outline";
-		default:
-			return "hardware-chip-outline";
-	}
-}
+import { AgentIcon } from "./AgentIcon.tsx";
+import { Avatar, Button, Icon, Muted, Sheet } from "./ui.tsx";
 
 function agentDescription(id: AgentRuntimeId): string {
 	switch (id) {
@@ -55,11 +40,15 @@ export function AgentPicker({
 	/** The agent of the session another agent continues (`session.handoff`, 1.81), tagged as such. */
 	current?: AgentRuntimeId;
 	/** Resolves once the session was created (or failed). */
-	onPick: (runtime: AgentRuntimeId) => Promise<void>;
+	onPick: (runtime: AgentRuntimeId, accountId?: string) => Promise<void>;
 	onClose: () => void;
 }) {
 	const p = usePalette();
-	const [creating, setCreating] = useState<AgentRuntimeId>();
+	const [creating, setCreating] = useState<string>();
+	const options = runtimes.flatMap((r) => {
+		const choices = workspaceName && r.accounts && r.accounts.length > 1 ? r.accounts : [undefined];
+		return choices.map((account) => ({ r, account, key: account ? `${r.id}-${account.id}` : r.id }));
+	});
 	const close = () => {
 		if (!creating) onClose();
 	};
@@ -71,14 +60,15 @@ export function AgentPicker({
 					{subtitle ? <Muted>{subtitle}</Muted> : workspaceName ? <Muted>在“{workspaceName}”中新建会话</Muted> : null}
 				</View>
 				<View style={styles.options}>
-					{runtimes.map((r) => {
-						const busy = creating === r.id;
+					{options.map(({ r, account, key }) => {
+						const busy = creating === key;
+						const name = account ? `${r.name} · ${account.name}` : r.name;
 						return (
 							<Pressable
-								key={r.id}
-								testID={`agent-${r.id}`}
+								key={key}
+								testID={`agent-${key}`}
 								accessibilityRole="button"
-								accessibilityLabel={r.name}
+								accessibilityLabel={name}
 								disabled={creating !== undefined}
 								style={({ pressed }) => [
 									styles.option,
@@ -89,23 +79,28 @@ export function AgentPicker({
 									creating !== undefined && !busy && styles.dimmed,
 								]}
 								onPress={async () => {
-									setCreating(r.id);
+									setCreating(key);
 									try {
-										await onPick(r.id);
+										await onPick(r.id, account?.id);
 									} finally {
 										setCreating(undefined);
 									}
 								}}
 							>
-								<Avatar name={r.name} size={44} icon={agentIcon(r.id)} />
+								<Avatar
+									name={r.name}
+									size={44}
+									tone="accent"
+									icon={<AgentIcon runtime={r.id} size={26} color={p.text} />}
+								/>
 								<View style={styles.flex}>
 									<View style={styles.nameRow}>
 										<Text style={[styles.name, { color: p.text }]} numberOfLines={1}>
-											{r.name}
+											{name}
 										</Text>
-										{r.version ? (
+										{account?.isDefault || r.version ? (
 											<Text style={[styles.tag, { color: p.muted, backgroundColor: p.elevated }]} numberOfLines={1}>
-												{r.version}
+												{account?.isDefault ? "默认" : r.version}
 											</Text>
 										) : null}
 										{current === r.id ? (

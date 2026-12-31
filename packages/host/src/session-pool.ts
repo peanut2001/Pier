@@ -17,6 +17,7 @@ import {
 import type { ConfigStore } from "./config.ts";
 import type { ContextLimitStore } from "./context-limits.ts";
 import type { ManagedSession, ManagedSessionOptions } from "./managed-session.ts";
+import { type NativeAccounts, nativeRuntime } from "./native-accounts.ts";
 import type { ImportConversation } from "./native-handoff/conversation.ts";
 import type { ProgressStore } from "./progress-store.ts";
 import type { AgentRuntime, SessionPreview, StoredSession } from "./runtimes/types.ts";
@@ -38,6 +39,7 @@ export interface SessionCleanupOptions {
 export interface SessionPoolOptions {
 	/** Agent runtimes; the first one is the default for new sessions. */
 	runtimes: AgentRuntime[];
+	accounts?: NativeAccounts;
 	config: ConfigStore;
 	locksDir: string;
 	/** Where deleted session files are moved. */
@@ -54,7 +56,7 @@ export interface SessionPoolOptions {
 	eventLogCapacity?: number;
 	/** Interval of the idle sweeper. */
 	sweepIntervalMs?: number;
-	onSessionReplaced?: (session: ManagedSession, previousId: string) => void;
+	onSessionListChanged?: (session: ManagedSession) => void;
 	onSessionClosed?: (session: ManagedSession) => void;
 	onSessionActivity?: (session: ManagedSession) => void;
 	log?: (message: string) => void;
@@ -105,6 +107,22 @@ export class SessionPool {
 		return runtime;
 	}
 
+	/** New sessions follow the selected default. Existing sessions supply their exact account, including "host". */
+	accountRuntime(id?: AgentRuntimeId, accountId?: string) {
+		const base = this.runtime(id);
+		if (accountId === "host" && nativeRuntime(base.id)) return base;
+		return this.options.accounts?.runtime(base, accountId) ?? base;
+	}
+
+	private register(runtime: AgentRuntime, start: () => Promise<ManagedSession>) {
+		const run = async () => this.add(await start());
+		return this.options.accounts?.whileOpening(runtime, run) ?? run();
+	}
+
+	clearStoredLists() {
+		this.storedLists.clear();
+	}
+
 	async runtimeInfos(): Promise<AgentRuntimeInfo[]> {
 		const limits = this.options.contextLimits;
 		return Promise.all(
@@ -116,6 +134,11 @@ export class SessionPool {
 					: undefined;
 				return {
 					...info,
+					...(nativeRuntime(r.id) && this.options.accounts
+						? {
+								accounts: this.options.accounts.list(r.id).map(({ id, name, isDefault }) => ({ id, name, isDefault })),
+							}
+						: {}),
 					...(limit === undefined ? {} : { contextLimitDefault: limit }),
 					...(window === undefined ? {} : { contextWindowDefault: window }),
 				};
@@ -126,17 +149,19 @@ export class SessionPool {
 	/** Sessions every runtime stored for the workspace. A failing runtime is skipped (and logged). */
 	private async listStored(workspace: WorkspaceInfo): Promise<StoredEntry[]> {
 		const lists = await Promise.all(
-			this.options.runtimes.map(async (runtime) => {
-				try {
-					return (await runtime.listSessions(workspace)).map((stored) => ({ runtime, stored }));
-				} catch (error) {
-					if (runtime.id === DEFAULT_AGENT_RUNTIME) throw error;
-					this.options.log?.(
-						`listing ${runtime.id} sessions failed: ${error instanceof Error ? error.message : String(error)}`,
-					);
-					return [];
-				}
-			}),
+			this.options.runtimes
+				.flatMap((r) => this.options.accounts?.all(r) ?? [r])
+				.map(async (runtime) => {
+					try {
+						return (await runtime.listSessions(workspace)).map((stored) => ({ runtime, stored }));
+					} catch (error) {
+						if (runtime.id === DEFAULT_AGENT_RUNTIME) throw error;
+						this.options.log?.(
+							`listing ${runtime.id} sessions failed: ${error instanceof Error ? error.message : String(error)}`,
+						);
+						return [];
+					}
+				}),
 		);
 		const entries = lists.flat();
 		this.storedLists.set(workspace.id, { at: Date.now(), entries });
@@ -187,12 +212,26 @@ export class SessionPool {
 		};
 	}
 
+	/** Existing sessions without an account id belong to the host, even after changing defaults. */
+	sessionRuntime(session: ManagedSession | SessionSummary) {
+		const id = "runtimeId" in session ? session.runtimeId : session.runtime;
+		return session.accountId ? this.accountRuntime(id, session.accountId) : this.runtime(id);
+	}
+
+	private accountName(runtime: AgentRuntime) {
+		return nativeRuntime(runtime.id)
+			? this.options.config.nativeAccounts(runtime.id).find((a) => a.id === runtime.accountId)?.name
+			: undefined;
+	}
+
 	private sessionOptions(
+		runtime: AgentRuntime,
 		workspace: WorkspaceInfo,
 		contextLimit?: number,
 		contextWindow?: number,
 	): ManagedSessionOptions {
 		return {
+			...(runtime.accountId ? { accountId: runtime.accountId, accountName: () => this.accountName(runtime) } : {}),
 			workspace: this.workspaceAccessor(workspace),
 			locksDir: this.options.locksDir,
 			...(this.options.uiTimeoutMs === undefined ? {} : { uiTimeoutMs: this.options.uiTimeoutMs }),
@@ -206,7 +245,7 @@ export class SessionPool {
 				this.sessions.set(session.id, session);
 				// The new session (pi's `/new`, `/fork`, ...) keeps the limit the old one had.
 				this.rememberLimit(session);
-				this.options.onSessionReplaced?.(session, previousId);
+				this.options.onSessionListChanged?.(session);
 			},
 			onActivity: (session) => this.options.onSessionActivity?.(session),
 			isArchived: (sessionId) => this.options.archive.has(sessionId),
@@ -232,6 +271,8 @@ export class SessionPool {
 
 	private add(session: ManagedSession): ManagedSession {
 		this.sessions.set(session.id, session);
+		// The initial stored listing cannot identify another client's writer.
+		if (session.externalWriter) this.options.onSessionListChanged?.(session);
 		return session;
 	}
 
@@ -280,8 +321,13 @@ export class SessionPool {
 		return { contextInfo, ...(defaultWindow === undefined ? {} : { defaultWindow }) };
 	}
 
-	async create(workspace: WorkspaceInfo, name?: string, runtimeId?: AgentRuntimeId): Promise<ManagedSession> {
-		const runtime = this.runtime(runtimeId);
+	async create(
+		workspace: WorkspaceInfo,
+		name?: string,
+		runtimeId?: AgentRuntimeId,
+		accountId?: string,
+	): Promise<ManagedSession> {
+		const runtime = this.accountRuntime(runtimeId, accountId);
 		const info = await runtime.info();
 		if (!info.available) {
 			throw new PierProtocolError("CONFLICT", info.reason ?? `${runtime.name} is not available on this computer`);
@@ -290,7 +336,9 @@ export class SessionPool {
 		const window = runtime.capabilities.sessionContextWindow
 			? this.options.contextWindows?.defaultFor(runtime.id)
 			: undefined;
-		const session = this.add(await runtime.create(this.sessionOptions(workspace, limit, window)));
+		const session = await this.register(runtime, () =>
+			runtime.create(this.sessionOptions(runtime, workspace, limit, window)),
+		);
 		this.rememberLimit(session);
 		if (name) {
 			try {
@@ -311,8 +359,9 @@ export class SessionPool {
 		runtimeId: AgentRuntimeId,
 		conversation: ImportConversation,
 		name?: string,
+		accountId?: string,
 	): Promise<ManagedSession> {
-		const runtime = this.runtime(runtimeId);
+		const runtime = this.accountRuntime(runtimeId, accountId);
 		if (!runtime.importConversation || !runtime.capabilities.nativeHandoff) {
 			throw new PierProtocolError("UNSUPPORTED", `${runtime.name} cannot take a conversation in its own format`);
 		}
@@ -324,8 +373,9 @@ export class SessionPool {
 		const window = runtime.capabilities.sessionContextWindow
 			? this.options.contextWindows?.defaultFor(runtime.id)
 			: undefined;
-		const session = this.add(
-			await runtime.importConversation(this.sessionOptions(workspace, limit, window), conversation),
+		const importConversation = runtime.importConversation.bind(runtime);
+		const session = await this.register(runtime, () =>
+			importConversation(this.sessionOptions(runtime, workspace, limit, window), conversation),
 		);
 		this.rememberLimit(session);
 		this.storedLists.delete(workspace.id);
@@ -391,8 +441,9 @@ export class SessionPool {
 		const window = runtime.capabilities.sessionContextWindow
 			? this.options.contextWindows?.get(runtime.id, stored.id)
 			: undefined;
-		const promise = (async () =>
-			this.add(await runtime.open(this.sessionOptions(workspace, limit, window), stored, preview)))();
+		const promise = this.register(runtime, () =>
+			runtime.open(this.sessionOptions(runtime, workspace, limit, window), stored, preview),
+		);
 		this.opening.set(key, promise);
 		try {
 			return await promise;
@@ -409,13 +460,13 @@ export class SessionPool {
 		const workspace = this.options.config.getWorkspace(source.workspaceId);
 		if (!workspace) throw new PierProtocolError("NOT_FOUND", "Workspace no longer exists");
 		if (!source.capabilities.fork) throw new PierProtocolError("UNSUPPORTED", "This session cannot be forked");
-		const runtime = this.runtime(source.runtimeId);
+		const runtime = this.sessionRuntime(source);
 		// A fork continues the same conversation, so it keeps the limit.
 		const forked = await runtime.fork(
 			source,
 			entryId,
 			position,
-			this.sessionOptions(workspace, source.limit, source.windowOverride),
+			this.sessionOptions(runtime, workspace, source.limit, source.windowOverride),
 		);
 		this.add(forked.session);
 		this.rememberLimit(forked.session);
@@ -439,8 +490,9 @@ export class SessionPool {
 				...(info.parentSessionPath ? { parentSessionPath: info.parentSessionPath } : {}),
 				active: false,
 				state: "inactive",
-				...(this.options.archive.has(info.id) ? { archived: true } : {}),
+				...((info.archived ?? this.options.archive.has(info.id)) ? { archived: true } : {}),
 				runtime: runtime.id,
+				...(runtime.accountId ? { accountId: runtime.accountId, accountName: this.accountName(runtime) } : {}),
 			});
 		}
 		for (const session of this.all()) {
@@ -469,11 +521,20 @@ export class SessionPool {
 			if (!active && !entry) return false;
 			file ??= entry?.stored.path;
 		}
+		// A Codex delete is a recoverable native archive. Never move a rollout to Pier's
+		// trash if the native listing failed or the thread has already been archived.
+		if (entry?.runtime.id === "codex" && entry.stored.archived) return false;
+		if (!entry && active?.runtimeId === "codex") {
+			if (active.summary().messageCount) {
+				throw new PierProtocolError("CONFLICT", "无法确认 Codex 会话的归档状态，请刷新后重试");
+			}
+			file = undefined;
+		}
 		const key = file ? resolve(file) : entry ? `${entry.runtime.id}:${sessionId}` : undefined;
 		if (key && this.deleting.has(key)) throw new PierProtocolError("CONFLICT", "Session is already being deleted");
 		const runtimeId = active?.runtimeId ?? entry?.runtime.id ?? DEFAULT_AGENT_RUNTIME;
 		const forget = () => {
-			this.options.archive.set([sessionId], false);
+			if (runtimeId !== "codex") this.options.archive.set([sessionId], false);
 			this.options.contextLimits?.set(runtimeId, sessionId, undefined);
 			this.options.contextWindows?.set(runtimeId, sessionId, undefined);
 			this.options.progress?.delete(sessionId);
@@ -484,6 +545,9 @@ export class SessionPool {
 			const opening = key ? this.opening.get(key) : undefined;
 			if (opening) await opening.catch(() => undefined);
 			active = this.sessions.get(sessionId) ?? (file ? this.findActiveByPath(file) : undefined);
+			// A failed native archive must not close the read-only view for every subscriber.
+			if (active?.externalWriter)
+				throw new PierProtocolError("CONFLICT", "其他 Codex 客户端正在使用此会话，暂时无法删除");
 			if (active) await this.close(active.id, force, "deleted");
 			if (entry?.runtime.deleteStored && (await entry.runtime.deleteStored(workspace, entry.stored))) {
 				forget();
@@ -516,12 +580,20 @@ export class SessionPool {
 		if (active && active.workspaceId !== workspace.id) {
 			throw new PierProtocolError("NOT_FOUND", "Session not in workspace");
 		}
-		const summary = active ? undefined : (await this.list(workspace)).find((s) => s.id === sessionId);
-		if (!active && !summary) throw new PierProtocolError("NOT_FOUND", "Session not found in this workspace");
-		this.options.archive.set([sessionId], archived);
+		const summary = active?.summary() ?? (await this.list(workspace)).find((s) => s.id === sessionId);
+		if (!summary) throw new PierProtocolError("NOT_FOUND", "Session not found in this workspace");
+		const runtime = this.sessionRuntime(summary);
+		let path = summary.path;
+		if (runtime.setArchived) {
+			if (!!summary.archived === archived) return summary;
+			path = await runtime.setArchived(workspace, sessionId, archived);
+			this.storedLists.delete(workspace.id);
+		} else {
+			this.options.archive.set([sessionId], archived);
+		}
 		if (active) return active.summary();
-		const { archived: _previous, ...rest } = summary as SessionSummary;
-		return archived ? { ...rest, archived: true } : rest;
+		const { archived: _previous, path: _oldPath, ...rest } = summary;
+		return { ...rest, ...(path ? { path } : {}), ...(archived ? { archived: true } : {}) };
 	}
 
 	/** Archive or delete the sessions of `workspace` matching `options`, skipping busy ones. */
@@ -532,37 +604,51 @@ export class SessionPool {
 		const selected = (await this.list(workspace)).filter((s) => {
 			if (scope === "archived" && !s.archived) return false;
 			if (scope === "unarchived" && s.archived) return false;
-			if (options.action === "archive" && s.archived) return false;
+			if ((options.action === "archive" || s.runtime === "codex") && s.archived) return false;
 			return cutoff === undefined || Date.parse(s.modifiedAt) < cutoff;
 		});
 		const targets: string[] = [];
+		const native = new Map<string, AgentRuntime>();
 		for (const summary of selected) {
 			const active = this.sessions.get(summary.id);
-			// Archiving does not touch the session, so only deleting skips running ones.
-			if (options.action === "delete" && active?.busy) {
+			const runtime = this.sessionRuntime(summary);
+			// A native archive unloads the thread. Pier's local markers can still be set mid-turn.
+			if (active?.externalWriter) {
+				result.skipped.push({ sessionId: summary.id, reason: "locked" });
+			} else if ((options.action === "delete" || runtime.setArchived) && active?.busy) {
 				result.skipped.push({ sessionId: summary.id, reason: "running" });
 			} else {
 				targets.push(summary.id);
+				if (runtime.setArchived) native.set(summary.id, runtime);
 			}
 		}
 		if (options.dryRun) return { ...result, sessionIds: targets };
 		const total = targets.length;
 		options.onProgress?.(0, total);
 		if (options.action === "archive") {
-			this.options.archive.set(targets, true);
-			options.onProgress?.(total, total);
-			return { ...result, sessionIds: targets };
+			this.options.archive.set(
+				targets.filter((id) => !native.has(id)),
+				true,
+			);
+			if (!native.size) {
+				options.onProgress?.(total, total);
+				return { ...result, sessionIds: targets };
+			}
+			this.storedLists.delete(workspace.id);
 		}
 		for (const [index, id] of targets.entries()) {
 			if (index > 0) options.onProgress?.(index, total);
 			try {
-				if (await this.delete(workspace, id)) result.sessionIds.push(id);
+				if (options.action === "archive") {
+					await native.get(id)?.setArchived?.(workspace, id, true);
+					result.sessionIds.push(id);
+				} else if (await this.delete(workspace, id)) result.sessionIds.push(id);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				const conflict = error instanceof PierProtocolError && error.code === "CONFLICT";
 				result.skipped.push({
 					sessionId: id,
-					reason: conflict ? (/another Pier host/.test(message) ? "locked" : "running") : "error",
+					reason: conflict ? (/another Pier host|其他 Codex 客户端/.test(message) ? "locked" : "running") : "error",
 					message,
 				});
 			}
@@ -618,6 +704,7 @@ export class SessionPool {
 				]),
 			),
 		);
+		await this.options.accounts?.dispose();
 		await Promise.allSettled(this.options.runtimes.map((runtime) => runtime.dispose()));
 	}
 }

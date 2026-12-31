@@ -8,6 +8,7 @@ export interface AppServerOptions {
 	/** Arguments before `app-server` flags; defaults to `["app-server"]`. */
 	args?: string[];
 	env?: NodeJS.ProcessEnv;
+	cwd?: string;
 	clientName: string;
 	clientVersion: string;
 	log?: (message: string) => void;
@@ -36,7 +37,7 @@ interface Pending {
 
 /**
  * Client of `codex app-server`: newline-delimited JSON-RPC over the child's stdio. One process
- * serves every Codex thread of the host; notifications and server requests are dispatched to
+ * serves Codex threads with the same network settings; notifications and server requests are dispatched to
  * the registered handlers.
  */
 export class CodexAppServer {
@@ -84,6 +85,7 @@ export class CodexAppServer {
 		const child = spawn(this.options.executable, this.options.args ?? ["app-server"], {
 			stdio: ["pipe", "pipe", "pipe"],
 			env: this.options.env ?? process.env,
+			cwd: this.options.cwd,
 			windowsHide: true,
 			shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(this.options.executable),
 		});

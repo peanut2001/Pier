@@ -26,6 +26,41 @@ function setup() {
 }
 
 describe("remote settings routing", () => {
+	it("reads the conversation's quota on its own computer without changing the settings target", async () => {
+		const { store, local } = setup();
+		const windows = [{ remainingPercent: 82, windowMinutes: 300 }];
+		const request = vi.fn(async () => ({ windows }));
+		store["clients"].set("peer", { request } as unknown as PierClient);
+		const signal = new AbortController().signal;
+		expect(await store.nativeAccountQuota("codex", "work", signal, "peer")).toEqual(windows);
+		expect(request).toHaveBeenCalledWith(
+			"runtime.accountQuota",
+			{ runtime: "codex", id: "work" },
+			{ timeoutMs: 15_000 },
+		);
+		expect(store.getState().settingsNode).toBe(LOCAL_NODE);
+		expect(local).not.toHaveBeenCalled();
+	});
+
+	it("limits concurrent account probes and drops queued reads when leaving the page", async () => {
+		const { store, local } = setup();
+		let finish!: () => void;
+		const ready = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		local.mockImplementation(async () => {
+			await ready;
+			return { windows: [{ remainingPercent: 55 }] };
+		});
+		const controller = new AbortController();
+		const reads = ["a", "b", "c", "d"].map((id) => store.nativeAccountQuota("codex", id, controller.signal));
+		const settled = Promise.allSettled(reads);
+		expect(local).toHaveBeenCalledTimes(3);
+		controller.abort();
+		finish();
+		expect((await settled).map((r) => r.status)).toEqual(["fulfilled", "fulfilled", "fulfilled", "rejected"]);
+		expect(local).toHaveBeenCalledTimes(3);
+	});
 	it("keeps a saved peer route when a check on its previous route replies late", async () => {
 		const { store, local } = setup();
 		const previous: AppUpdateStatus = {

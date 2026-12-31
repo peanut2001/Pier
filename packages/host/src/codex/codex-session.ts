@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
 	type AgentRuntimeCapabilities,
 	type CodexSpeed,
@@ -29,6 +30,7 @@ import {
 	firstPromptOf,
 	type ImagePart,
 	LiveTranscript,
+	subscriptionExhausted,
 	type TextPart,
 	type TranscriptMessage,
 	type Usage,
@@ -39,7 +41,9 @@ import {
 import type { ProgressRequest } from "../runtimes/progress.ts";
 import { SUGGESTION_INSTRUCTION } from "../runtimes/prompt-suggestion.ts";
 import { clip, type SubagentPatch, type SubagentRuntimeHooks } from "../runtimes/subagents.ts";
+import { ExternalChangeGuard } from "../session-lock.ts";
 import type { CodexAppServer } from "./app-server.ts";
+import { CommandOutput } from "./command-output.ts";
 import {
 	agentName,
 	CODEX_PROVIDER,
@@ -75,6 +79,23 @@ export const CODEX_CAPABILITIES: AgentRuntimeCapabilities = {
 	sessionContextWindow: true,
 	progress: true,
 };
+
+/** Fork and handoff create separate conversations. Only an explicit reload retries the writer. */
+const READER_CAPABILITIES: AgentRuntimeCapabilities = {
+	steer: false,
+	followUp: false,
+	compact: false,
+	fork: true,
+	handoff: true,
+	rename: false,
+	setModel: false,
+	thinking: false,
+	reload: true,
+	images: false,
+	piExtensions: false,
+};
+
+const READER_REFRESH_MS = 3000;
 
 type Json = Record<string, unknown>;
 
@@ -143,6 +164,10 @@ export interface CodexSessionHost {
 
 export interface CodexThreadStart {
 	thread: Json;
+	/** History opened without loading the archived thread for writing. */
+	archived?: boolean;
+	/** Another Codex owns this thread. Retry uses the original account, server and thread id. */
+	reader?: { changes: ExternalChangeGuard; retry(): Promise<CodexThreadStart> };
 	generation: number;
 	/** Model and effort the app server reported for the thread. */
 	model?: string;
@@ -214,15 +239,28 @@ function contextTokensOf(breakdown: Json): number {
 	return codexUsage(breakdown).totalTokens || tokenCount(breakdown.totalTokens);
 }
 
+/** Thread totals already include cached input and reasoning output. */
+function threadUsage(total: Json | undefined): SessionContextInfo["totalUsage"] {
+	if (!total || !Number.isFinite(total.inputTokens) || !Number.isFinite(total.outputTokens)) return;
+	return {
+		input: tokenCount(total.inputTokens),
+		output: tokenCount(total.outputTokens),
+		cacheRead: tokenCount(total.cachedInputTokens),
+		cacheWrite: tokenCount(total.cacheWriteInputTokens),
+	};
+}
+
 /** A Codex thread driven through `codex app-server`. */
 export class CodexSession extends ManagedSession {
 	readonly runtimeId = "codex";
-	readonly capabilities = CODEX_CAPABILITIES;
+	private reader: CodexThreadStart["reader"];
+	private refreshTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly threadId: string;
 	private readonly groupProvider: string | undefined;
-	private loadedGeneration: number;
+	private loadedGeneration = 0;
 	private readonly transcript: LiveTranscript;
 	private path: string | undefined;
+	private archiveState: "loaded" | "archived" | "restored";
 	private name: string | undefined;
 	private readonly createdAt: string;
 	private readonly forkedFrom: string | undefined;
@@ -248,19 +286,21 @@ export class CodexSession extends ManagedSession {
 	private turnEndWaiters: Array<() => void> = [];
 	/** Content index of streamed text and reasoning items. */
 	private readonly itemIndex = new Map<string, number>();
-	private readonly commandOutput = new Map<string, string>();
+	private readonly commandOutput = new CommandOutput((id, text) => this.transcript.toolUpdate(id, text));
 	/** Latest item of each tool call, for approvals that only carry the item id. */
 	private readonly toolItems = new Map<string, Json>();
 	private queued: QueuedPrompt[] = [];
 	private readonly ownClientIds = new Set<string>();
 	private pendingError: string | undefined;
+	private pendingErrorCode: unknown;
 	private retrying = false;
 	private compacting = false;
 	/** Why the running compaction started, for its `compaction_end`. */
 	private compactionReason: "manual" | "threshold" = "manual";
 	private compactWaiters: Array<() => void> = [];
-	/** Usage of the latest model request of the running turn, for the reply that ends it. */
-	private lastUsage: Json | undefined;
+	private totalUsage: SessionContextInfo["totalUsage"];
+	private turnOutput: SessionContextInfo["turnOutput"];
+	private turnStartedAt = 0;
 	/** Reported by Codex after the first turn; model/list does not always include it. */
 	private contextWindow: number | undefined;
 	/** Tokens in the context after the latest model request, as Codex reported them. */
@@ -284,38 +324,50 @@ export class CodexSession extends ManagedSession {
 		const thread = start.thread;
 		this.threadId = String(thread.id);
 		this.groupProvider = isYunlianGroup(thread.modelProvider) ? thread.modelProvider : undefined;
-		this.loadedGeneration = start.generation;
-		this.path = typeof thread.path === "string" ? thread.path : undefined;
-		this.name = typeof thread.name === "string" && thread.name ? thread.name : undefined;
+		this.archiveState = start.archived ? "archived" : "loaded";
 		this.createdAt = new Date(
 			typeof thread.createdAt === "number" ? thread.createdAt * 1000 : Date.now(),
 		).toISOString();
 		this.forkedFrom = typeof thread.forkedFromId === "string" ? thread.forkedFromId : undefined;
-		this.modelId = start.model ?? (typeof thread.model === "string" ? thread.model : undefined);
-		this.serviceTier = start.serviceTier;
-		this.effort = effortToLevel(start.effort ?? thread.reasoningEffort) ?? this.defaultEffort();
 		this.transcript = new LiveTranscript(
 			(event) => this.emit(event),
 			() => ({ provider: CODEX_PROVIDER, api: "openai-responses", ...(this.modelId ? { model: this.modelId } : {}) }),
 		);
-		if (start.messages) this.transcript.load(start.messages);
 		this.subagents.provider = CODEX_PROVIDER;
+		this.loadSettings(start);
+		if (start.messages) this.transcript.load(start.messages);
 		if (start.subagents) this.subagents.load(start.subagents);
+	}
+
+	private loadSettings(start: CodexThreadStart): void {
+		const { thread } = start;
+		this.reader = start.reader;
+		this.loadedGeneration = start.generation;
+		this.path = typeof thread.path === "string" ? thread.path : undefined;
+		this.name = typeof thread.name === "string" && thread.name ? thread.name : undefined;
+		this.modelId = start.model ?? (typeof thread.model === "string" ? thread.model : undefined);
+		this.serviceTier = start.serviceTier;
+		this.effort = effortToLevel(start.effort ?? thread.reasoningEffort) ?? this.defaultEffort();
 		if (start.tokenUsage) this.recordTokenUsage(start.tokenUsage);
 	}
 
 	static start(options: ManagedSessionOptions, host: CodexSessionHost, start: CodexThreadStart): CodexSession {
 		const session = new CodexSession(options, host, start);
-		session.acquireLock(session.path ?? `codex-thread:${session.threadId}`);
+		// Archiving moves the rollout between directories without changing the thread id.
+		if (!session.reader) session.acquireLock(`codex-thread:${session.threadId}`);
 		session.unregister = host.register(session);
 		const server = host.server();
 		session.offNotifications = server.onNotification((method, params) => {
+			if (session.reader) return;
 			const threadId = typeof params.threadId === "string" ? params.threadId : undefined;
 			if (threadId === session.threadId) session.onNotification(method, params);
 			else if (threadId) session.onOtherThread(threadId, method, params);
 		});
-		for (const subagent of start.subagents ?? []) session.trackChild(subagent.id);
+		if (!session.reader) {
+			for (const subagent of start.subagents ?? []) session.trackChild(subagent.id);
+		}
 		void session.describeChildren(start.subagents ?? [], true);
+		session.scheduleRefresh();
 		session.offExit = server.onExit((reason) => {
 			if (session.transcript.isRunning) session.finishTurn(reason);
 			for (const subagent of session.subagents.running()) session.finishChild(subagent.id, "stopped");
@@ -329,6 +381,141 @@ export class CodexSession extends ManagedSession {
 
 	get sessionFile(): string | undefined {
 		return this.path;
+	}
+
+	override get externalWriter(): boolean {
+		return !!this.reader;
+	}
+
+	get capabilities(): AgentRuntimeCapabilities {
+		return this.reader ? READER_CAPABILITIES : CODEX_CAPABILITIES;
+	}
+
+	/** An independent app-server cannot stream the other writer's events. Check the saved rollout
+	 * only while subscribed, and never try to take the writer as a side effect of watching. */
+	private scheduleRefresh(): void {
+		if (!this.reader || !this.path || this.disposed) return;
+		this.refreshTimer = setTimeout(async () => {
+			try {
+				const reader = this.reader;
+				if (!this.subscriberCount || !reader?.changes.changedExternally()) return;
+				const changes = new ExternalChangeGuard(this.path);
+				const turns = await this.host.turns(this.id);
+				// A manual retry or an archive may have replaced this view during the read.
+				if (this.disposed || this.reader !== reader) return;
+				this.publishHistory(convertTurns(turns), storedSubagents(turns));
+				reader.changes = changes;
+			} catch (error) {
+				this.host.log(`refreshing Codex history failed: ${errorMessage(error)}`);
+			} finally {
+				this.scheduleRefresh();
+			}
+		}, READER_REFRESH_MS);
+		this.refreshTimer.unref?.();
+	}
+
+	private publishHistory(messages: TranscriptMessage[], agents: SubagentInfo[], force = false): void {
+		const previous = this.transcript.messages;
+		let prefix = 0;
+		while (
+			prefix < previous.length &&
+			prefix < messages.length &&
+			isDeepStrictEqual(previous[prefix], messages[prefix])
+		)
+			prefix++;
+		// Reading a stored child's steps requires its own full history. Reuse descriptions
+		// for unchanged children instead of fetching every child for each new parent message.
+		const changed = agents.filter((agent) => this.subagents.get(agent.id)?.status !== agent.status);
+		if (
+			!force &&
+			prefix === messages.length &&
+			prefix === previous.length &&
+			!changed.length &&
+			this.subagents.size === agents.length
+		)
+			return;
+		this.transcript.load(messages);
+		this.subagents.load(
+			agents.map((agent) => {
+				const current = this.subagents.get(agent.id);
+				return current?.status === agent.status ? current : agent;
+			}),
+		);
+		if (!this.reader) {
+			for (const agent of agents) this.trackChild(agent.id);
+		}
+		this.resetLog();
+		this.sendSnapshotToAll(prefix);
+		void this.describeChildren(changed, true);
+	}
+
+	override reload(): Promise<void> {
+		if (!this.reader) return super.reload();
+		return this.changeSettings(async () => {
+			const reader = this.reader;
+			if (!reader || this.disposed) return;
+			this.acquireLock(`codex-thread:${this.threadId}`);
+			try {
+				const start = await reader.retry();
+				if (this.reader !== reader) {
+					if (!start.reader)
+						await this.host
+							.server()
+							.request("thread/unsubscribe", { threadId: this.id })
+							.catch(() => {});
+					return;
+				}
+				this.loadSettings(start);
+				if (this.disposed) return;
+				if (!this.reader) clearTimeout(this.refreshTimer);
+				this.lastActivity = Date.now();
+				this.publishHistory(start.messages ?? [], start.subagents ?? [], true);
+			} finally {
+				if (this.reader) this.releaseLock();
+			}
+		});
+	}
+
+	/** Called on list refresh as well as after Pier's own archive requests. */
+	syncArchive(archived: boolean, path: string | undefined): void {
+		if (archived !== (this.archiveState === "archived")) {
+			this.archiveState = archived ? "archived" : "restored";
+			this.path = path;
+			if (archived) this.clearSuggestion();
+			if (archived && this.reader) {
+				clearTimeout(this.refreshTimer);
+				this.reader = undefined;
+				this.resetLog();
+				this.sendSnapshotToAll(this.transcript.messages.length);
+			}
+		} else if (path) this.path = path;
+	}
+
+	changeArchive(archived: boolean, change: () => Promise<string | undefined>): Promise<string | undefined> {
+		return this.changeSettings(async () => {
+			this.requireNoExternalWriter();
+			if (archived === (this.archiveState === "archived")) return this.path;
+			if (this.busy) throw new PierProtocolError("CONFLICT", "请等待 Codex 运行结束后再归档");
+			const path = await change();
+			this.syncArchive(archived, path);
+			return path;
+		});
+	}
+
+	private requireNoExternalWriter(): void {
+		if (this.reader) {
+			throw new PierProtocolError(
+				"CONFLICT",
+				"其他 Codex 客户端正在使用此会话。当前为只读，请先在其他客户端关闭此会话，再重试。",
+			);
+		}
+	}
+
+	private requireWritable(): void {
+		this.requireNoExternalWriter();
+		if (this.archiveState === "archived") {
+			throw new PierProtocolError("CONFLICT", "此 Codex 会话已归档，请先取消归档再继续");
+		}
 	}
 
 	private get running(): boolean {
@@ -374,32 +561,61 @@ export class CodexSession extends ManagedSession {
 			autoCompaction: limit === undefined ? "runtime" : "configured",
 			...(contextWindow ? { contextWindow } : {}),
 			...(this.contextTokens ? { contextTokens: this.contextTokens } : {}),
+			...(this.totalUsage ? { totalUsage: this.totalUsage } : {}),
+			...(this.turnOutput ? { turnOutput: this.turnOutput } : {}),
 			...(limit !== undefined ? { compactionThreshold: contextWindow ? Math.min(limit, contextWindow) : limit } : {}),
 		});
 	}
 
 	/**
-	 * Record a `ThreadTokenUsage` report; returns whether the context window or size changed. Codex
+	 * Record a `ThreadTokenUsage` report; returns whether the context or counters changed. Codex
 	 * sends one after every model request (also in the middle of a turn, between tool calls) and
 	 * replays the latest one when a thread is resumed or forked, so the context size is known right
 	 * away instead of only with the reply that ends a turn.
 	 */
-	private recordTokenUsage(usage: Json): boolean {
-		const last = (usage.last ?? usage.total) as Json | undefined;
-		// A replay while idle belongs to an earlier turn, not to the reply of the next one.
-		if (this.running) this.lastUsage = last;
+	private recordTokenUsage(usage: Json, live = false): boolean {
+		const last = usage.last as Json | undefined;
+		const total = threadUsage(usage.total as Json | undefined);
+		const previous = this.totalUsage;
+		const totalsChanged =
+			total &&
+			(!previous ||
+				total.input !== previous.input ||
+				total.output !== previous.output ||
+				total.cacheRead !== previous.cacheRead ||
+				total.cacheWrite !== previous.cacheWrite);
+		if (total) this.totalUsage = total;
+		const previousSample = this.turnOutput;
+		if (!live && totalsChanged) this.turnOutput = undefined;
+		// Tool calls may have closed their assistant message before this notification. Keep the
+		// counters independent of those messages and never attach a tool's usage to a later reply.
+		if (live && last && (totalsChanged || !total)) {
+			if (this.transcript.streaming) this.transcript.setUsage(codexUsage(last));
+			// Sample at the report, not on a timer during a tool. Replayed totals add no output.
+			const added = total && previous ? total.output - previous.output : tokenCount(last.outputTokens);
+			if (added > 0) {
+				this.turnOutput = {
+					tokens: (this.turnOutput?.tokens ?? 0) + added,
+					durationMs: Math.round(performance.now() - this.turnStartedAt),
+				};
+			}
+		}
 		const reported = Number(usage.modelContextWindow);
 		const contextWindow = Number.isSafeInteger(reported) && reported > 0 ? reported : this.contextWindow;
 		const contextTokens = (last && contextTokensOf(last)) || this.contextTokens;
-		if (contextWindow === this.contextWindow && contextTokens === this.contextTokens) return false;
+		const changed =
+			totalsChanged ||
+			this.turnOutput !== previousSample ||
+			contextWindow !== this.contextWindow ||
+			contextTokens !== this.contextTokens;
 		this.contextWindow = contextWindow;
 		this.contextTokens = contextTokens;
-		return true;
+		return changed;
 	}
 
-	/** A token usage report from the app server: clients learn the new context size at once. */
-	private applyTokenUsage(usage: Json): void {
-		if (!this.recordTokenUsage(usage)) return;
+	private clearTurnOutput(): void {
+		if (!this.turnOutput) return;
+		this.turnOutput = undefined;
 		this.modelsChanged();
 	}
 
@@ -419,6 +635,7 @@ export class CodexSession extends ManagedSession {
 
 	/** Answer an approval or question the app server asked for this thread. */
 	async handleServerRequest(method: string, params: Json): Promise<unknown> {
+		this.requireNoExternalWriter();
 		this.lastActivity = Date.now();
 		switch (method) {
 			case "item/commandExecution/requestApproval": {
@@ -563,10 +780,7 @@ export class CodexSession extends ManagedSession {
 				return;
 			}
 			case "item/commandExecution/outputDelta": {
-				const itemId = String(params.itemId ?? "");
-				const output = (this.commandOutput.get(itemId) ?? "") + String(params.delta ?? "");
-				this.commandOutput.set(itemId, output);
-				t.toolUpdate(itemId, output);
+				this.commandOutput.append(String(params.itemId ?? ""), String(params.delta ?? ""));
 				return;
 			}
 			case "item/completed": {
@@ -589,15 +803,19 @@ export class CodexSession extends ManagedSession {
 				const failure = turn.status === "failed" ? String(error ?? this.pendingError ?? "The turn failed") : undefined;
 				// Not after a compaction, nor when a queued prompt starts the next turn right away.
 				const followed = this.queued.length > 0 || this.compacting;
-				this.finishTurn(failure);
+				const code = (turn.error as Json | undefined)?.codexErrorInfo ?? this.pendingErrorCode;
+				this.finishTurn(failure, turn.status === "completed", subscriptionExhausted(failure, code));
 				if (turn.status === "completed" && !followed && !this.reloadForLimit) {
 					this.suggestNext((signal) => this.predictNextPrompt(signal));
 				}
 				return;
 			}
-			case "thread/tokenUsage/updated":
-				this.applyTokenUsage((params.tokenUsage ?? {}) as Json);
+			case "thread/tokenUsage/updated": {
+				if (this.turnId && params.turnId && params.turnId !== this.turnId) return;
+				const live = this.running && !!this.turnId;
+				if (this.recordTokenUsage((params.tokenUsage ?? {}) as Json, live)) this.modelsChanged();
 				return;
+			}
 			case "thread/name/updated": {
 				const name = typeof params.threadName === "string" ? params.threadName : undefined;
 				if (name && name !== this.name) {
@@ -624,6 +842,7 @@ export class CodexSession extends ManagedSession {
 					this.setRunState("retrying");
 				} else {
 					this.pendingError = message;
+					this.pendingErrorCode = error.codexErrorInfo;
 				}
 				return;
 			}
@@ -783,7 +1002,11 @@ export class CodexSession extends ManagedSession {
 			this.retrying = false;
 			this.emit({ type: "auto_retry_end", success: true });
 		}
-		if (!this.running) this.transcript.startRun();
+		if (!this.running) {
+			this.turnStartedAt = performance.now();
+			this.clearTurnOutput();
+			this.transcript.startRun();
+		}
 		if (!this.compacting) this.setRunState("streaming");
 	}
 
@@ -880,8 +1103,7 @@ export class CodexSession extends ManagedSession {
 					t.endAssistant();
 				}
 				this.toolItems.delete(id);
-				const output = this.commandOutput.get(id);
-				this.commandOutput.delete(id);
+				const output = this.commandOutput.finish(id, item.aggregatedOutput);
 				t.toolResult(id, toolResultFor(item, output), call.name);
 			}
 		}
@@ -941,6 +1163,7 @@ export class CodexSession extends ManagedSession {
 	 */
 	private async describeChildren(subagents: SubagentInfo[], stored = false): Promise<void> {
 		for (const subagent of subagents.slice(0, 32)) {
+			if (this.disposed) return;
 			try {
 				const response = await this.host
 					.server()
@@ -1216,14 +1439,13 @@ export class CodexSession extends ManagedSession {
 		this.finishTurn(this.pendingError);
 	}
 
-	private finishTurn(failure?: string): void {
+	private finishTurn(failure?: string, completed = false, exhausted = false): void {
 		this.cancelIdleCheck();
 		this.rememberFinished(this.turnId);
 		const t = this.transcript;
-		const usage = this.lastUsage;
-		if (usage && t.streaming) t.setUsage(codexUsage(usage));
-		this.lastUsage = undefined;
+		if (!completed) this.clearTurnOutput();
 		this.pendingError = undefined;
+		this.pendingErrorCode = undefined;
 		if (this.retrying) {
 			this.retrying = false;
 			this.emit({ type: "auto_retry_end", success: failure === undefined });
@@ -1235,7 +1457,7 @@ export class CodexSession extends ManagedSession {
 		this.turnId = undefined;
 		// Steering that the finished turn did not take becomes a follow-up.
 		for (const q of this.queued) q.steer = false;
-		t.endRun(failure);
+		t.endRun(failure, exhausted && !this.queued.length);
 		this.setRunState("idle");
 		this.releaseTurnEndWaiters();
 		// Before the next queued turn, which waits for the thread settings to change.
@@ -1272,6 +1494,7 @@ export class CodexSession extends ManagedSession {
 	protected describe(): SessionDescription {
 		const messages = this.transcript.messages.filter((m) => m.role === "user" || m.role === "assistant");
 		return {
+			archived: this.archiveState === "archived",
 			...(this.path ? { path: this.path } : {}),
 			...(this.name ? { name: this.name } : {}),
 			cwd: this.workspacePath,
@@ -1313,8 +1536,7 @@ export class CodexSession extends ManagedSession {
 		const policy = codexPolicy(this.options.workspace().policy);
 		const clientId = randomUUID();
 		this.ownClientIds.add(clientId);
-		this.transcript.startRun();
-		this.setRunState("streaming");
+		this.ensureRunning();
 		const user = this.transcript.addUser(content);
 		this.starting++;
 		try {
@@ -1351,6 +1573,8 @@ export class CodexSession extends ManagedSession {
 	}
 
 	async prompt(text: string, images?: ImageInput[], streamingBehavior?: StreamingBehavior): Promise<void> {
+		await this.settingsChange;
+		this.requireWritable();
 		this.lastActivity = Date.now();
 		if (this.running) {
 			if (!streamingBehavior) {
@@ -1423,6 +1647,7 @@ export class CodexSession extends ManagedSession {
 	}
 
 	async abort(): Promise<void> {
+		this.requireNoExternalWriter();
 		this.lastActivity = Date.now();
 		if (!this.running) {
 			// Shown running without a run (nothing Codex runs would end it): clear it.
@@ -1512,6 +1737,7 @@ export class CodexSession extends ManagedSession {
 	}
 
 	async rename(name: string): Promise<SessionSummary> {
+		this.requireWritable();
 		await this.host.server().request("thread/name/set", { threadId: this.threadId, name });
 		this.name = name;
 		this.emit({ type: "session_info_changed", name });
@@ -1519,6 +1745,7 @@ export class CodexSession extends ManagedSession {
 	}
 
 	async setModel(provider: string, modelId: string, _persist: boolean): Promise<ModelInfo> {
+		this.requireNoExternalWriter();
 		if (provider !== CODEX_PROVIDER)
 			throw new PierProtocolError("BAD_REQUEST", "Codex sessions can only use Codex models");
 		return this.changeSettings(async () => {
@@ -1541,6 +1768,7 @@ export class CodexSession extends ManagedSession {
 	}
 
 	setThinking(level: ThinkingLevel, _persist: boolean): string {
+		this.requireNoExternalWriter();
 		const levels = this.currentModel()?.thinkingLevels ?? ["off", "minimal", "low", "medium", "high", "xhigh"];
 		let next = level;
 		if (!levels.includes(next)) {
@@ -1573,6 +1801,8 @@ export class CodexSession extends ManagedSession {
 	}
 
 	private async writeSpeed(speed: CodexSpeed): Promise<CodexSpeed> {
+		this.requireWritable();
+		if (this.archiveState === "restored") await this.resumeWithConfig();
 		const serviceTier = speed === "standard" ? null : speed === "fast" ? "priority" : "ultrafast";
 		await this.host.server().request("thread/settings/update", { threadId: this.threadId, serviceTier });
 		this.updateServiceTier(serviceTier);
@@ -1616,7 +1846,9 @@ export class CodexSession extends ManagedSession {
 
 	private async ensureThreadConfig(): Promise<void> {
 		await this.settingsChange;
+		this.requireWritable();
 		if (
+			this.archiveState === "restored" ||
 			this.loadedLimit !== this.contextLimit ||
 			this.loadedWindow !== this.requestedWindow ||
 			(this.groupProvider && this.loadedGeneration !== this.host.configGeneration())
@@ -1625,6 +1857,9 @@ export class CodexSession extends ManagedSession {
 	}
 
 	private async resumeWithConfig(): Promise<void> {
+		this.requireWritable();
+		// The thread may have been archived outside Pier while this was a read-only view.
+		if (!this.lock) this.acquireLock(`codex-thread:${this.threadId}`);
 		const server = this.host.server();
 		const threadId = this.threadId;
 		const generation = this.host.configGeneration();
@@ -1646,21 +1881,34 @@ export class CodexSession extends ManagedSession {
 		};
 		const limit = this.contextLimit;
 		const window = this.requestedWindow;
+		// thread/unarchive moves the file back but leaves the thread unloaded.
+		const restored = this.archiveState === "restored";
 		try {
-			const left = await server.request<Json>("thread/unsubscribe", { threadId });
-			if (left?.status !== "notLoaded") {
-				// The connection that just unsubscribed may receive no thread/closed notification.
-				const deadline = Date.now() + UNLOAD_TIMEOUT_MS;
-				while (await this.threadIsLoaded(server)) {
-					if (Date.now() >= deadline) throw new Error("Codex 线程仍被占用，未能重新加载窗口");
-					await delay(50);
+			if (!restored) {
+				const left = await server.request<Json>("thread/unsubscribe", { threadId });
+				if (left?.status !== "notLoaded") {
+					// The connection that just unsubscribed may receive no thread/closed notification.
+					const deadline = Date.now() + UNLOAD_TIMEOUT_MS;
+					while (await this.threadIsLoaded(server)) {
+						if (Date.now() >= deadline) throw new Error("Codex 线程仍被占用，未能重新加载窗口");
+						await delay(50);
+					}
 				}
 			}
-			await server.request("thread/resume", { ...params, ...codexContextConfig(limit, window, overrides) });
+			const response = await server.request<Json>("thread/resume", {
+				...params,
+				...codexContextConfig(limit, window, overrides),
+			});
+			if (restored) {
+				this.archiveState = "loaded";
+				const tier = response.serviceTier;
+				if (tier === null || typeof tier === "string") this.updateServiceTier(tier);
+			}
 			this.loadedGeneration = generation;
 			this.loadedLimit = limit;
 			this.loadedWindow = window;
 		} catch (error) {
+			if (restored) throw error;
 			// A failed override must leave the original conversation usable with its last accepted settings.
 			await server.request("thread/resume", {
 				...params,
@@ -1700,9 +1948,11 @@ export class CodexSession extends ManagedSession {
 	 * Files the dropped turns changed stay as they are.
 	 */
 	protected override async rewindTo(entryId: string): Promise<void> {
+		await this.ensureThreadConfig();
 		if (!this.turnIds().includes(entryId)) {
 			throw new PierProtocolError("BAD_REQUEST", "Invalid entry ID for rewinding");
 		}
+		const before = this.totalUsage;
 		try {
 			await this.host.server().request("thread/revert", { threadId: this.threadId, beforeTurnId: entryId });
 		} catch (error) {
@@ -1710,6 +1960,12 @@ export class CodexSession extends ManagedSession {
 		}
 		const turns = await this.host.turns(this.threadId);
 		this.transcript.load(convertTurns(turns));
+		// Keep a new usage report that arrived during revert, never the counters of removed turns.
+		if (this.totalUsage === before) {
+			this.totalUsage = undefined;
+			this.contextTokens = undefined;
+		}
+		this.turnOutput = undefined;
 		// Forget the sub-agents the dropped turns started.
 		const stored = storedSubagents(turns);
 		const kept = new Set(stored.map((subagent) => subagent.id));
@@ -1722,7 +1978,10 @@ export class CodexSession extends ManagedSession {
 	}
 
 	protected async disposeRuntime(): Promise<void> {
+		clearTimeout(this.refreshTimer);
+		if (this.reader) await this.settingsChange;
 		this.cancelIdleCheck();
+		this.commandOutput.clear();
 		this.releaseTurnEndWaiters();
 		this.offNotifications?.();
 		this.offExit?.();
@@ -1736,7 +1995,7 @@ export class CodexSession extends ManagedSession {
 		if (this.running && this.turnId) {
 			await server.request("turn/interrupt", { threadId: this.threadId, turnId: this.turnId }).catch(() => undefined);
 		}
-		if (server.running) {
+		if (server.running && !this.reader) {
 			await server.request("thread/unsubscribe", { threadId: this.threadId }).catch(() => undefined);
 		}
 	}

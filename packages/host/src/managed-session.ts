@@ -36,6 +36,7 @@ import {
 } from "@pier/protocol";
 import { evaluateToolCall } from "./approval/policy.ts";
 import { clientEvent, clientMessage, clientMessages } from "./client-messages.ts";
+import type { ConnectionKind } from "./connection.ts";
 import { DEFAULT_EVENT_LOG_CAPACITY, EventLog } from "./event-log.ts";
 import { truncateInput } from "./pi/approval-extension.ts";
 import type { ProgressStore } from "./progress-store.ts";
@@ -48,13 +49,20 @@ import { UiBridge } from "./ui-bridge.ts";
 
 export interface SessionSubscriber {
 	readonly connectionId: string;
+	readonly kind?: ConnectionKind;
 	/** Whether it takes larger transcript images as references (`host.hello` `imageRefs`, 1.85). */
 	readonly imageRefs?: boolean;
 	send(frame: EventFrame): void;
 }
 
+/** Limit a remote catch-up burst before compression. A snapshot sends finished tools only
+ * once and can reuse the client's known transcript prefix and requested window. */
+const MAX_REPLAY_BYTES = 4 * 1024 * 1024;
+
 /** How a client gets a session's transcript (1.85). */
 export interface TranscriptView {
+	/** Prefix already delivered on this subscription and verified unchanged on refresh. */
+	unchangedPrefix?: number;
 	/** Recent messages a snapshot needs at least; the ones before are left out (`omittedMessages`). */
 	tail?: number;
 	/** Larger images as references (`ImageRef`). */
@@ -84,6 +92,8 @@ export interface PendingSubscription {
 
 /** Options every runtime's sessions share (see {@link ManagedSession}). */
 export interface ManagedSessionOptions {
+	accountId?: string;
+	accountName?: () => string | undefined;
 	workspace: () => WorkspaceInfo;
 	locksDir: string;
 	uiTimeoutMs?: number;
@@ -115,6 +125,8 @@ export const MIN_PROGRESS_STEPS_AT_RUN_END = 3;
 
 /** Summary fields a runtime reports about its session; the base class adds the live state. */
 export interface SessionDescription {
+	/** Native archive state takes precedence over legacy Pier markers. */
+	archived?: boolean;
 	path?: string;
 	name?: string;
 	cwd: string;
@@ -219,6 +231,10 @@ export abstract class ManagedSession {
 	/** File the session is stored in, if any (used for locking and to match session list entries). */
 	abstract get sessionFile(): string | undefined;
 
+	get accountId() {
+		return this.options.accountId;
+	}
+
 	get workspaceId(): string {
 		return this.options.workspace().id;
 	}
@@ -241,6 +257,11 @@ export abstract class ManagedSession {
 
 	get subscriberCount(): number {
 		return this.subscribers.size;
+	}
+
+	/** The native runtime lets Pier read the session, but another client holds its writer. */
+	get externalWriter(): boolean {
+		return false;
 	}
 
 	/** Whether the session must stay loaded (running work or waiting for a UI answer). */
@@ -291,9 +312,12 @@ export abstract class ManagedSession {
 	}
 
 	/** Send a fresh snapshot to every subscriber (after the runtime replaced the session). */
-	protected sendSnapshotToAll(): void {
+	protected sendSnapshotToAll(unchangedPrefix = 0): void {
 		for (const entry of this.subscribers.values()) {
-			const snapshot = this.snapshot(undefined, this.viewOf(entry));
+			const view = this.viewOf(entry);
+			// A paged client may have scrolled up. Keep the pages it has already read.
+			if (entry.ready && entry.tail && unchangedPrefix) view.unchangedPrefix = unchangedPrefix;
+			const snapshot = this.snapshot(undefined, view);
 			this.deliver(entry, { type: "evt", sessionId: this.id, event: { type: "session.snapshot", snapshot } });
 		}
 	}
@@ -497,6 +521,36 @@ export abstract class ManagedSession {
 		entry.subscriber.send(event === frame.event ? frame : { ...frame, event });
 	}
 
+	/** A tool update replaces the previous partialResult, unlike a text delta. Work backwards
+	 * so an interleaved command keeps its own latest preview, and a completed one needs none. */
+	private replaySince(subscriber: SessionSubscriber, sinceSeq: number): EventFrame[] | undefined {
+		const missed = this.log.since(sinceSeq);
+		if (!missed) return;
+		const covered = new Set<string>();
+		const frames: EventFrame[] = [];
+		let remaining = MAX_REPLAY_BYTES;
+		for (const { seq, event } of missed.reverse()) {
+			const id = event.toolCallId;
+			if (typeof id === "string" && id) {
+				if (event.type === "tool_execution_start") covered.delete(id);
+				if (event.type === "tool_execution_update" && covered.has(id)) continue;
+				if (event.type === "tool_execution_update" || event.type === "tool_execution_end") covered.add(id);
+			}
+			const frame: EventFrame = {
+				type: "evt",
+				sessionId: this.id,
+				seq,
+				event: subscriber.imageRefs ? this.images.event(event) : event,
+			};
+			if (subscriber.kind === "remote") {
+				remaining -= Buffer.byteLength(JSON.stringify(frame));
+				if (remaining < 0) return;
+			}
+			frames.push(frame);
+		}
+		return frames.reverse();
+	}
+
 	/**
 	 * Subscribe a connection: replay what it missed when `sinceSeq` / `epoch` allow it, otherwise
 	 * send a snapshot (without the transcript prefix it already has, when `known` matches; with only
@@ -512,7 +566,8 @@ export abstract class ManagedSession {
 		this.lastActivity = Date.now();
 		const entry: SubscriberEntry = { subscriber, ready: false, buffer: [], ...(tail ? { tail } : {}) };
 		this.subscribers.set(subscriber.connectionId, entry);
-		const replay = sinceSeq !== undefined && epoch === this.log.epoch ? this.log.since(sinceSeq) : undefined;
+		const replay =
+			sinceSeq !== undefined && epoch === this.log.epoch ? this.replaySince(subscriber, sinceSeq) : undefined;
 		const replayEpoch = this.log.epoch;
 		const result: SubscribeResult = {
 			mode: replay ? "replay" : "snapshot",
@@ -523,9 +578,7 @@ export abstract class ManagedSession {
 			if (this.subscribers.get(subscriber.connectionId) !== entry || entry.ready) return;
 			let buffered = entry.buffer;
 			if (replay && replayEpoch === this.log.epoch) {
-				for (const logged of replay) {
-					this.send(entry, { type: "evt", sessionId: this.id, seq: logged.seq, event: logged.event });
-				}
+				for (const frame of replay) subscriber.send(frame);
 			} else {
 				// The snapshot already reflects every logged event up to its seq.
 				const snapshot = this.snapshot(known, this.viewOf(entry));
@@ -564,8 +617,10 @@ export abstract class ManagedSession {
 			active: true,
 			state: this.runState,
 			pendingUi: this.bridge.pendingRequests.length,
-			...(this.options.isArchived?.(this.id) ? { archived: true } : {}),
+			...((d.archived ?? this.options.isArchived?.(this.id)) ? { archived: true } : {}),
+			...(this.externalWriter ? { externalWriter: true } : {}),
 			runtime: this.runtimeId,
+			...(this.accountId ? { accountId: this.accountId, accountName: this.options.accountName?.() } : {}),
 			...(this.handoff ? { pendingHandoff: this.handoff.source } : {}),
 		};
 	}
@@ -583,7 +638,9 @@ export abstract class ManagedSession {
 		const form = (message: unknown) => (view.imageRefs ? this.images.value(message) : message);
 		// The prefix the client has (1.27), as `knownPrefix` checks it.
 		const last = known && known.count >= 1 && known.count <= messages.length ? messages[known.count - 1] : undefined;
-		const from = known && last !== undefined && messageFingerprint(form(last)) === known.fingerprint ? known.count : 0;
+		const from =
+			view.unchangedPrefix ??
+			(known && last !== undefined && messageFingerprint(form(last)) === known.fingerprint ? known.count : 0);
 		// A client far behind gets the tail rather than everything it missed.
 		const start = view.tail ? transcriptTailStart(messages, view.tail) : 0;
 		const omitted = start > from ? start : 0;

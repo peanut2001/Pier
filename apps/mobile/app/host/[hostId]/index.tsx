@@ -21,7 +21,14 @@ import {
 	type SheetAction,
 	StatusDot,
 } from "../../../src/components/ui.tsx";
-import { isBusy, RUN_STATE_LABEL, relativeTime, sessionTitle, shortPath } from "../../../src/format.ts";
+import {
+	deleteSessionMessage,
+	isBusy,
+	RUN_STATE_LABEL,
+	relativeTime,
+	sessionTitle,
+	shortPath,
+} from "../../../src/format.ts";
 import { useMobileState, useStore } from "../../../src/store.ts";
 import { MONO, PAGE, RADIUS, usePalette } from "../../../src/theme.ts";
 
@@ -198,7 +205,7 @@ function SessionMenu({ session, onClose }: { session: SessionSummary; onClose: (
 	const title = sessionTitle(session);
 	const actions: SheetAction[] = [];
 	// Older computers cannot archive.
-	if (store.canArchive()) {
+	if (store.canArchive() && !(session.runtime === "codex" && running)) {
 		actions.push(
 			session.archived
 				? {
@@ -217,19 +224,24 @@ function SessionMenu({ session, onClose }: { session: SessionSummary; onClose: (
 					},
 		);
 	}
-	actions.push({
-		label: "删除",
-		description: running ? "Agent 正在运行，会先中止" : "移到电脑上的 Pier 回收站",
-		icon: "trash-outline",
-		danger: true,
-		testID: "session-delete",
-		confirm: {
-			title: `删除“${title.length > 40 ? `${title.slice(0, 40)}…` : title}”？`,
-			message: `${running ? "Agent 正在运行，会先中止。" : ""}会话文件会移到电脑上的 Pier 回收站（~/.pier/trash/sessions）。`,
-			action: "删除",
-		},
-		onPress: () => void store.deleteSession(session, running),
-	});
+	if (session.runtime !== "codex" || !session.archived)
+		actions.push({
+			label: "删除",
+			description: running
+				? "Agent 正在运行，会先中止"
+				: session.runtime === "codex"
+					? "移到 Codex 归档"
+					: "移到电脑上的 Pier 回收站",
+			icon: "trash-outline",
+			danger: true,
+			testID: "session-delete",
+			confirm: {
+				title: `删除“${title.length > 40 ? `${title.slice(0, 40)}…` : title}”？`,
+				message: deleteSessionMessage(session.runtime, running),
+				action: "删除",
+			},
+			onPress: () => void store.deleteSession(session, running),
+		});
 	return (
 		<ActionSheet
 			title={title}
@@ -275,7 +287,7 @@ function SessionRow({
 					params: { hostId, sessionId: session.id, workspaceId: session.workspaceId },
 				})
 			}
-			onLongPress={() => onMenu(session)}
+			onLongPress={session.externalWriter ? undefined : () => onMenu(session)}
 		>
 			<View style={[styles.separator, first && styles.separatorFull, { backgroundColor: p.border }]} />
 			<View style={styles.indicator}>
@@ -286,8 +298,10 @@ function SessionRow({
 					{sessionTitle(session)}
 				</Text>
 				<View style={styles.metaRow}>
-					{session.archived ? (
-						<Text style={[styles.badge, { color: p.muted, backgroundColor: p.elevated }]}>已归档</Text>
+					{session.archived || session.externalWriter ? (
+						<Text style={[styles.badge, { color: p.muted, backgroundColor: p.elevated }]}>
+							{session.archived ? "已归档" : "只读"}
+						</Text>
 					) : null}
 					<Text style={[styles.badge, { color: p.accentText, backgroundColor: p.accentSoft }]}>{runtime}</Text>
 					{pending ? (
@@ -321,8 +335,8 @@ export default function HostScreen() {
 	const [picker, setPicker] = useState<{ workspace: WorkspaceInfo; runtimes: AgentRuntimeInfo[] }>();
 	const [menu, setMenu] = useState<SessionSummary>();
 
-	const createSession = async (workspaceId: string, runtime?: AgentRuntimeId) => {
-		const session = await store.createSession(workspaceId, runtime);
+	const createSession = async (workspaceId: string, runtime?: AgentRuntimeId, accountId?: string) => {
+		const session = await store.createSession(workspaceId, runtime, accountId);
 		if (session) {
 			setPicker(undefined);
 			router.push({
@@ -335,7 +349,7 @@ export default function HostScreen() {
 		// Let the user pick the agent when the computer can run more than one. pi is the user's own
 		// installation (1.61), so the only one may be another agent.
 		const runtimes = await store.availableRuntimes();
-		if (runtimes.length < 2) {
+		if (runtimes.length < 2 && (runtimes[0]?.accounts?.length ?? 0) < 2) {
 			await createSession(workspace.id, runtimes[0]?.id);
 			return;
 		}
@@ -548,7 +562,7 @@ export default function HostScreen() {
 				<AgentPicker
 					runtimes={picker.runtimes}
 					workspaceName={picker.workspace.name}
-					onPick={(runtime) => createSession(picker.workspace.id, runtime)}
+					onPick={(runtime, accountId) => createSession(picker.workspace.id, runtime, accountId)}
 					onClose={() => setPicker(undefined)}
 				/>
 			) : null}

@@ -1,9 +1,10 @@
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
 	type AccountLine,
 	type AgentRuntimeInfo,
+	accountProxyEnv,
 	handoffDisplayText,
 	type ModelInfo,
 	PierProtocolError,
@@ -13,11 +14,19 @@ import {
 import type { ManagedSession, ManagedSessionOptions } from "../managed-session.ts";
 import { codexRollout, rolloutName, uuidv7 } from "../native-handoff/codex.ts";
 import type { ImportConversation } from "../native-handoff/conversation.ts";
+import { type CodexRateLimits, codexQuota, quotaTimeout } from "../native-quota.ts";
 import { findExecutable, probeVersion } from "../runtimes/executable.ts";
 import { AgentInstaller } from "../runtimes/installation.ts";
 import type { AgentRuntime, ForkResult, SessionPreview, StoredSession, UsageRecord } from "../runtimes/types.ts";
+import { ExternalChangeGuard } from "../session-lock.ts";
 import { CodexAppServer } from "./app-server.ts";
-import { CODEX_CAPABILITIES, CodexSession, type CodexSessionHost, codexContextConfig } from "./codex-session.ts";
+import {
+	CODEX_CAPABILITIES,
+	CodexSession,
+	type CodexSessionHost,
+	type CodexThreadStart,
+	codexContextConfig,
+} from "./codex-session.ts";
 import { codexPolicy, convertTurns, previewTurns, storedSubagents, toModelInfo } from "./convert.ts";
 import {
 	type CodexModelConfig,
@@ -30,7 +39,9 @@ import {
 import { CodexUsageReader } from "./usage.ts";
 
 export interface CodexRuntimeOptions {
+	officialAccount?: boolean;
 	accountLines?: readonly AccountLine[];
+	accountProxy?: () => string | undefined;
 	installationHome?: string;
 	managedDirectory?: string;
 	/** `codex` executable. Defaults to `PIER_CODEX_PATH`, then `codex` on `PATH`. */
@@ -77,13 +88,21 @@ function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+function hasActiveWriter(error: unknown): boolean {
+	return /already has an active writer/i.test(errorText(error));
+}
+
 /** Codex, driven through `codex app-server` with the user's own Codex install and login. */
 export class CodexRuntime implements AgentRuntime {
 	readonly id = "codex";
 	readonly name = "Codex";
 	readonly capabilities = CODEX_CAPABILITIES;
-	private appServer: CodexAppServer | undefined;
-	private appServerFor: string | undefined;
+	/** Only threads using the same network settings can share a child process. */
+	private readonly servers = new Map<
+		string,
+		{ server: CodexAppServer; executable: string; timer: ReturnType<typeof setTimeout> }
+	>();
+	private readonly sessionServers = new Map<CodexSession, CodexAppServer>();
 	private readonly sessions = new Map<string, CodexSession>();
 	/** Sessions that follow sub-agent threads, by sub-agent thread id. */
 	private readonly adopted = new Map<string, CodexSession>();
@@ -97,7 +116,6 @@ export class CodexRuntime implements AgentRuntime {
 	private readonly counts = new Map<string, CountCacheEntry>();
 	private readonly usageReader = new CodexUsageReader();
 	private readonly log: (message: string) => void;
-	private idleTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(private readonly options: CodexRuntimeOptions = {}) {
 		this.log = options.log ?? (() => {});
@@ -118,21 +136,27 @@ export class CodexRuntime implements AgentRuntime {
 		this.versionFor = undefined;
 		this.versionPromise = undefined;
 		this.forgetModels();
-		this.appServerFor = undefined;
+		for (const entry of this.servers.values()) entry.executable = "";
 	}
 
-	/** The shared app server (started on first use, stopped when idle). */
-	server(): CodexAppServer {
+	/** Reuse an app server only for the same proxy. Existing sessions retain their process. */
+	server(proxy = ""): CodexAppServer {
 		const executable = this.executable();
 		if (!executable) throw new PierProtocolError("CONFLICT", "Codex (`codex`) is not installed on this computer");
-		this.scheduleIdleShutdown();
-		// Open sessions keep their app-server process until they close, including across CLI updates.
-		if (this.appServer && (this.appServerFor === executable || this.sessions.size > 0)) return this.appServer;
-		void this.appServer?.close();
+		const existing = this.servers.get(proxy);
+		if (existing) {
+			if (existing.executable === executable || this.inUse(existing.server)) {
+				existing.timer.refresh();
+				return existing.server;
+			}
+			clearTimeout(existing.timer);
+			void existing.server.close();
+		}
+		const env = proxy ? { ...(this.options.env ?? process.env), ...accountProxyEnv(proxy) } : this.options.env;
 		const server = new CodexAppServer({
 			executable,
 			...(this.options.args ? { args: this.options.args } : {}),
-			...(this.options.env ? { env: this.options.env } : {}),
+			...(env ? { env } : {}),
 			clientName: "pier",
 			clientVersion: this.options.clientVersion ?? "0.0.0",
 			log: this.log,
@@ -140,24 +164,86 @@ export class CodexRuntime implements AgentRuntime {
 		server.setRequestHandler(async (method, params) => {
 			const threadId = String(params.threadId ?? params.conversationId ?? "");
 			const session = this.sessions.get(threadId) ?? this.adopted.get(threadId);
-			if (!session) throw new Error(`No open Pier session for ${method}`);
+			if (!session || this.sessionServers.get(session) !== server)
+				throw new Error(`No open Pier session for ${method}`);
 			return session.handleServerRequest(method, params);
 		});
-		this.appServer = server;
-		this.appServerFor = executable;
+		const timer = setTimeout(() => {
+			if (this.inUse(server)) {
+				timer.refresh();
+				return;
+			}
+			this.servers.delete(proxy);
+			void server.close();
+		}, IDLE_SHUTDOWN_MS);
+		timer.unref?.();
+		this.servers.set(proxy, { server, executable, timer });
 		return server;
 	}
 
-	private scheduleIdleShutdown(): void {
-		if (this.idleTimer) clearTimeout(this.idleTimer);
-		this.idleTimer = setTimeout(() => {
-			this.idleTimer = undefined;
-			if (this.sessions.size > 0) return this.scheduleIdleShutdown();
-			const server = this.appServer;
-			this.appServer = undefined;
-			void server?.close();
-		}, IDLE_SHUTDOWN_MS);
-		this.idleTimer.unref?.();
+	private inUse(server: CodexAppServer): boolean {
+		for (const active of this.sessionServers.values()) if (active === server) return true;
+		return false;
+	}
+
+	/** A rollout can pin a different provider from the workspace. Ask Codex for the effective
+	 * configuration and account kind without requesting a token refresh or reading auth files. */
+	private async serverFor(cwd?: string, pinnedProvider?: string): Promise<CodexAppServer> {
+		const proxy = this.options.accountProxy?.();
+		const env = this.options.env ?? process.env;
+		if (
+			!this.options.officialAccount &&
+			(!proxy || (pinnedProvider && pinnedProvider !== "openai") || env.OPENAI_BASE_URL)
+		)
+			return this.server();
+		const candidate = this.server(proxy);
+		const { config } = await candidate.request<{ config: Json }>("config/read", { ...(cwd ? { cwd } : {}) });
+		const provider = pinnedProvider ?? config.model_provider ?? "openai";
+		if (provider !== "openai" || config.openai_base_url || config.forced_login_method === "api") {
+			if (this.options.officialAccount)
+				throw new PierProtocolError("CONFLICT", "当前项目使用自定义接口，请选择主机配置或改用官方服务商。");
+			return this.server();
+		}
+		const { account } = await candidate.request<{ account: { type: string } | null }>("account/read", {
+			refreshToken: false,
+		});
+		if (account?.type === "chatgpt") return candidate;
+		if (this.options.officialAccount) {
+			this.configChanged();
+			throw new PierProtocolError("CONFLICT", "请先在「账号管理」中登录所选 ChatGPT 账号。");
+		}
+		// A signed-out or unrecognized account may acquire a ChatGPT login while the server lives.
+		// Only an explicit API key should opt this OpenAI process out of its configured proxy.
+		return account?.type === "apiKey" ? this.server() : candidate;
+	}
+
+	/** A fresh app server sees a new login even when an older thread is still running. */
+	async accountQuota() {
+		const executable = this.executable();
+		if (!executable) return [];
+		const proxy = this.options.accountProxy?.();
+		const env = this.options.env ?? process.env;
+		const server = new CodexAppServer({
+			executable,
+			args: this.options.args,
+			env: proxy ? { ...env, ...accountProxyEnv(proxy) } : env,
+			cwd: homedir(),
+			clientName: "pier",
+			clientVersion: this.options.clientVersion ?? "0.0.0",
+			requestTimeoutMs: 10_000,
+		});
+		const read = async () => {
+			const { account } = await server.request<{ account: { type: string } | null }>("account/read", {
+				refreshToken: false,
+			});
+			if (account?.type !== "chatgpt") return [];
+			return codexQuota(await server.request<CodexRateLimits>("account/rateLimits/read", undefined));
+		};
+		try {
+			return await quotaTimeout(read());
+		} finally {
+			await server.close();
+		}
 	}
 
 	async info(refresh = false): Promise<AgentRuntimeInfo> {
@@ -167,7 +253,7 @@ export class CodexRuntime implements AgentRuntime {
 				id: this.id,
 				name: this.name,
 				available: false,
-				reason: "未找到 Codex，请在「设置 → Agent 配置 → Codex」安装并登录，或设置 PIER_CODEX_PATH。",
+				reason: "未找到 Codex，请在「设置 → Agent 配置 → Codex」安装，再到「账号管理」登录，或设置 PIER_CODEX_PATH。",
 				capabilities: this.capabilities,
 			};
 		}
@@ -186,17 +272,19 @@ export class CodexRuntime implements AgentRuntime {
 		};
 	}
 
-	private sessionHost(cwd: string): CodexSessionHost {
+	private sessionHost(cwd: string, server: CodexAppServer): CodexSessionHost {
 		return {
-			server: () => this.server(),
+			server: () => server,
 			configGeneration: () => this.modelsGeneration,
-			groupOverrides: (provider) => this.groupOverrides(cwd, provider),
+			groupOverrides: (provider) => this.groupOverrides(server, cwd, provider),
 			model: (id) => this.models.get(cwd)?.list.find((m) => m.id === id),
 			selectableModel: async (id) => (await this.listModels(cwd)).find((m) => m.id === id),
 			defaultModel: () => this.models.get(cwd)?.list[0],
 			register: (session) => {
 				this.sessions.set(session.id, session);
+				this.sessionServers.set(session, server);
 				return () => {
+					this.sessionServers.delete(session);
 					if (this.sessions.get(session.id) === session) this.sessions.delete(session.id);
 				};
 			},
@@ -206,15 +294,15 @@ export class CodexRuntime implements AgentRuntime {
 					if (this.adopted.get(threadId) === session) this.adopted.delete(threadId);
 				};
 			},
-			turns: (threadId) => this.readTurns(threadId),
+			turns: (threadId) => this.readTurns(server, threadId),
 			version: async () => (await this.info()).version,
 			log: this.log,
 		};
 	}
 
-	private async groupOverrides(cwd: string, provider: unknown): Promise<Json> {
+	private async groupOverrides(server: CodexAppServer, cwd: string, provider: unknown): Promise<Json> {
 		if (!isYunlianGroup(provider)) return {};
-		const { config } = await this.server().request<{ config: Json }>("config/read", { cwd });
+		const { config } = await server.request<{ config: Json }>("config/read", { cwd });
 		return codexGroupOverrides(provider, config, this.options.accountLines);
 	}
 
@@ -237,14 +325,48 @@ export class CodexRuntime implements AgentRuntime {
 		}
 	}
 
+	/** Local history must also work while an account is signed out. */
+	private async historyServer(workspace: WorkspaceInfo): Promise<CodexAppServer> {
+		return this.options.officialAccount ? this.server(this.options.accountProxy?.()) : this.serverFor(workspace.path);
+	}
+
 	async listSessions(workspace: WorkspaceInfo): Promise<StoredSession[]> {
 		if (!this.executable()) return [];
-		const server = this.server();
+		if (
+			this.options.officialAccount &&
+			!this.options.args &&
+			!existsSync(join(this.configDir(), "sessions")) &&
+			!existsSync(join(this.configDir(), "archived_sessions"))
+		)
+			return [];
+		const server = await this.historyServer(workspace);
+		// Codex has two independent cursors. Older servers may ignore or reject the archive filter.
+		const [current, archived] = await Promise.all([
+			this.listThreads(server, workspace, false),
+			this.listThreads(server, workspace, true).catch((error) => {
+				this.log(`listing archived Codex threads failed: ${errorText(error)}`);
+				return [];
+			}),
+		]);
+		const sessions = new Map(current.map((s) => [s.id, s]));
+		for (const entry of archived) if (!sessions.has(entry.id)) sessions.set(entry.id, entry);
+		for (const entry of sessions.values()) {
+			this.sessions.get(entry.id)?.syncArchive(!!entry.archived, entry.path);
+		}
+		return [...sessions.values()];
+	}
+
+	private async listThreads(
+		server: CodexAppServer,
+		workspace: WorkspaceInfo,
+		archived: boolean,
+	): Promise<StoredSession[]> {
 		const sessions: StoredSession[] = [];
 		let cursor: string | null | undefined;
 		do {
 			const page = await server.request<{ data?: Json[]; nextCursor?: string | null }>("thread/list", {
 				cwd: workspace.path,
+				...(archived ? { archived: true } : {}),
 				limit: LIST_LIMIT,
 				sortKey: "updated_at",
 				sortDirection: "desc",
@@ -259,6 +381,7 @@ export class CodexRuntime implements AgentRuntime {
 				const name = typeof thread.name === "string" && thread.name ? thread.name : undefined;
 				sessions.push({
 					id: String(thread.id),
+					archived,
 					...(typeof thread.modelProvider === "string" ? { modelProvider: thread.modelProvider } : {}),
 					...(path ? { path } : {}),
 					...(name ? { name } : {}),
@@ -285,14 +408,15 @@ export class CodexRuntime implements AgentRuntime {
 		await this.listModels(workspace.path).catch(() => []);
 		const policy = codexPolicy(workspace.policy);
 		const generation = this.modelsGeneration;
-		const response = await this.server().request<Json>("thread/start", {
+		const server = await this.serverFor(workspace.path);
+		const response = await server.request<Json>("thread/start", {
 			cwd: workspace.path,
 			approvalPolicy: policy.approvalPolicy,
 			sandbox: policy.sandbox,
 			...codexContextConfig(options.contextLimit, options.contextWindow),
 		});
 		const model = this.threadModel(workspace.path, response.model);
-		return CodexSession.start(options, this.sessionHost(workspace.path), {
+		return CodexSession.start(options, this.sessionHost(workspace.path, server), {
 			generation,
 			thread: (response.thread ?? {}) as Json,
 			...(model ? { model } : {}),
@@ -302,11 +426,11 @@ export class CodexRuntime implements AgentRuntime {
 	}
 
 	/** Every turn of a thread, oldest first, with full items. */
-	private async readTurns(threadId: string): Promise<Json[]> {
+	private async readTurns(server: CodexAppServer, threadId: string): Promise<Json[]> {
 		const turns: Json[] = [];
 		let cursor: string | null | undefined;
 		do {
-			const page = await this.server().request<{ data?: Json[]; nextCursor?: string | null }>("thread/turns/list", {
+			const page = await server.request<{ data?: Json[]; nextCursor?: string | null }>("thread/turns/list", {
 				threadId,
 				itemsView: "full",
 				sortDirection: "asc",
@@ -324,9 +448,9 @@ export class CodexRuntime implements AgentRuntime {
 	 * usage right after answering `thread/resume` or `thread/fork`, before the Pier session that
 	 * would listen for it exists.
 	 */
-	private captureTokenUsage(): { of: (threadId: string) => Json | undefined; stop: () => void } {
+	private captureTokenUsage(server: CodexAppServer): { of: (threadId: string) => Json | undefined; stop: () => void } {
 		const reports = new Map<string, Json>();
-		const stop = this.server().onNotification((method, params) => {
+		const stop = server.onNotification((method, params) => {
 			if (method !== "thread/tokenUsage/updated" || typeof params.threadId !== "string") return;
 			const usage = params.tokenUsage;
 			if (usage && typeof usage === "object") reports.set(params.threadId, usage as Json);
@@ -336,14 +460,15 @@ export class CodexRuntime implements AgentRuntime {
 
 	async open(options: ManagedSessionOptions, stored: StoredSession, preview?: SessionPreview): Promise<ManagedSession> {
 		const workspace = options.workspace();
-		const policy = codexPolicy(workspace.policy);
-		const usage = this.captureTokenUsage();
+		const server = stored.archived
+			? await this.historyServer(workspace)
+			: await this.serverFor(workspace.path, stored.modelProvider);
 		let opening = true;
 		try {
 			// Codex can read the recent text of indexed threads before it resumes them.
 			// Neither missing summaries nor a late answer should delay or replace the snapshot.
 			if (preview) {
-				void this.server()
+				void server
 					.request<{ data?: Json[] }>("thread/turns/list", {
 						threadId: stored.id,
 						itemsView: "summary",
@@ -360,31 +485,69 @@ export class CodexRuntime implements AgentRuntime {
 			// Resume already reports the thread's model. Provider discovery is only needed
 			// for the model picker and must not hold up a stored conversation.
 			void this.listModels(workspace.path).catch(() => {});
+			const start = await this.loadStored(server, options, stored);
+			return CodexSession.start(options, this.sessionHost(workspace.path, server), start);
+		} finally {
+			opening = false;
+		}
+	}
+
+	/** Read the same saved history whether we obtained the writer or another Codex client owns it. */
+	private async loadStored(
+		server: CodexAppServer,
+		options: ManagedSessionOptions,
+		stored: StoredSession,
+	): Promise<CodexThreadStart> {
+		const workspace = options.workspace();
+		const usage = this.captureTokenUsage(server);
+		let resumed = false;
+		try {
 			const generation = this.modelsGeneration;
-			const overrides = await this.groupOverrides(workspace.path, stored.modelProvider);
-			const response = await this.server().request<Json>("thread/resume", {
-				threadId: stored.id,
-				cwd: workspace.path,
-				approvalPolicy: policy.approvalPolicy,
-				sandbox: policy.sandbox,
-				excludeTurns: true,
-				...codexContextConfig(options.contextLimit, options.contextWindow, overrides),
-			});
+			let response: Json | undefined;
+			if (!stored.archived) {
+				const policy = codexPolicy(workspace.policy);
+				const overrides = await this.groupOverrides(server, workspace.path, stored.modelProvider);
+				try {
+					response = await server.request<Json>("thread/resume", {
+						threadId: stored.id,
+						cwd: workspace.path,
+						approvalPolicy: policy.approvalPolicy,
+						sandbox: policy.sandbox,
+						excludeTurns: true,
+						...codexContextConfig(options.contextLimit, options.contextWindow, overrides),
+					});
+					resumed = true;
+				} catch (error) {
+					if (!hasActiveWriter(error)) throw error;
+				}
+			}
+			response ??= await server.request<Json>("thread/read", { threadId: stored.id, includeTurns: false });
 			const thread = (response.thread ?? {}) as Json;
-			const turns = await this.readTurns(stored.id);
+			const path = typeof thread.path === "string" ? thread.path : stored.path;
+			// Take the stamp before paging so a write during the read triggers another refresh.
+			const reader =
+				!stored.archived && !resumed
+					? { changes: new ExternalChangeGuard(path), retry: () => this.loadStored(server, options, stored) }
+					: undefined;
+			const turns = await this.readTurns(server, stored.id);
 			const tokenUsage = usage.of(stored.id);
-			return CodexSession.start(options, this.sessionHost(workspace.path), {
+			return {
 				generation,
-				thread: { ...thread, name: thread.name ?? stored.name },
+				archived: stored.archived,
+				reader,
+				thread: { ...thread, path, name: thread.name ?? stored.name },
 				...(typeof response.model === "string" ? { model: response.model } : {}),
 				effort: (response.reasoningEffort as string | null | undefined) ?? null,
 				serviceTier: response.serviceTier as string | null | undefined,
 				messages: convertTurns(turns),
 				subagents: storedSubagents(turns),
 				...(tokenUsage ? { tokenUsage } : {}),
-			});
+			};
+		} catch (error) {
+			// A failed history read after a successful retry must not strand the writer in Pier.
+			if (resumed) await server.request("thread/unsubscribe", { threadId: stored.id }).catch(() => {});
+			throw error;
 		} finally {
-			opening = false;
 			usage.stop();
 		}
 	}
@@ -395,11 +558,10 @@ export class CodexRuntime implements AgentRuntime {
 	 */
 	async importConversation(options: ManagedSessionOptions, conversation: ImportConversation): Promise<ManagedSession> {
 		const workspace = options.workspace();
+		const server = await this.serverFor(workspace.path);
 		const [info, config] = await Promise.all([
 			this.info(),
-			this.server()
-				.request<{ config?: Json }>("config/read", { cwd: workspace.path })
-				.catch(() => undefined),
+			server.request<{ config?: Json }>("config/read", { cwd: workspace.path }).catch(() => undefined),
 		]);
 		const modelProvider = typeof config?.config?.model_provider === "string" ? config.config.model_provider : undefined;
 		const now = new Date();
@@ -434,9 +596,7 @@ export class CodexRuntime implements AgentRuntime {
 		} catch (error) {
 			if (session) {
 				await session.dispose("closed").catch(() => {});
-				await this.server()
-					.request("thread/archive", { threadId })
-					.catch(() => {});
+				await server.request("thread/archive", { threadId }).catch(() => {});
 			}
 			rmSync(path, { force: true });
 			throw error;
@@ -462,11 +622,12 @@ export class CodexRuntime implements AgentRuntime {
 		}
 		const workspace = options.workspace();
 		const policy = codexPolicy(workspace.policy);
-		const usage = this.captureTokenUsage();
+		const server = this.sessionServers.get(source) ?? (await this.serverFor(workspace.path));
+		const usage = this.captureTokenUsage(server);
 		let session: CodexSession;
 		try {
 			const generation = this.modelsGeneration;
-			const response = await this.server().request<Json>("thread/fork", {
+			const response = await server.request<Json>("thread/fork", {
 				threadId: source.id,
 				lastTurnId,
 				cwd: workspace.path,
@@ -476,9 +637,9 @@ export class CodexRuntime implements AgentRuntime {
 				...codexContextConfig(options.contextLimit, options.contextWindow),
 			});
 			const thread = (response.thread ?? {}) as Json;
-			const turns = await this.readTurns(String(thread.id));
+			const turns = await this.readTurns(server, String(thread.id));
 			const tokenUsage = usage.of(String(thread.id));
-			session = CodexSession.start(options, this.sessionHost(workspace.path), {
+			session = CodexSession.start(options, this.sessionHost(workspace.path, server), {
 				generation,
 				thread,
 				...(typeof response.model === "string" ? { model: response.model } : {}),
@@ -494,9 +655,34 @@ export class CodexRuntime implements AgentRuntime {
 		return position === "before" ? { session, selectedText: point.text } : { session };
 	}
 
-	/** Codex archives threads (it keeps them under `archived_sessions`) instead of Pier's trash. */
-	async deleteStored(_workspace: WorkspaceInfo, stored: StoredSession): Promise<boolean> {
-		await this.server().request("thread/archive", { threadId: stored.id });
+	async setArchived(workspace: WorkspaceInfo, threadId: string, archived: boolean): Promise<string | undefined> {
+		const session = this.sessions.get(threadId);
+		const server = (session && this.sessionServers.get(session)) ?? (await this.historyServer(workspace));
+		const change = async () => {
+			const response = await server
+				.request<{ thread?: Json }>(archived ? "thread/archive" : "thread/unarchive", { threadId })
+				.catch((error) => {
+					if (hasActiveWriter(error)) {
+						throw new PierProtocolError("CONFLICT", "其他 Codex 客户端正在使用此会话，请先关闭该会话再重试");
+					}
+					throw error;
+				});
+			// Archive returns no metadata. A failed path lookup must not undo a successful move.
+			const thread =
+				response.thread ??
+				(
+					await server
+						.request<{ thread: Json }>("thread/read", { threadId, includeTurns: false })
+						.catch(() => undefined)
+				)?.thread;
+			return typeof thread?.path === "string" ? thread.path : undefined;
+		};
+		return session ? session.changeArchive(archived, change) : change();
+	}
+
+	/** Deletion remains recoverable in Codex, including in Pier's archived list. */
+	async deleteStored(workspace: WorkspaceInfo, stored: StoredSession): Promise<boolean> {
+		if (!stored.archived) await this.setArchived(workspace, stored.id, true);
 		return true;
 	}
 
@@ -533,12 +719,13 @@ export class CodexRuntime implements AgentRuntime {
 	}
 
 	private async loadModels(cwd: string | undefined, generation: number): Promise<ModelsEntry> {
-		const config = await this.modelConfig(cwd);
-		const catalog = await this.catalogModels(config.providerId).catch(async (error) => {
+		const server = await this.serverFor(cwd);
+		const config = await this.modelConfig(server, cwd);
+		const catalog = await this.catalogModels(server, config.providerId).catch(async (error) => {
 			if (!config.providerId) throw error;
 			// Older servers or project-only providers can lack a provider-specific catalog.
 			// Keep the default descriptions, without advertising another provider’s Ultrafast tier.
-			return (await this.catalogModels()).map(({ supportsUltrafast: _, ...model }) => model);
+			return (await this.catalogModels(server)).map(({ supportsUltrafast: _, ...model }) => model);
 		});
 		let providerModels: string[] | undefined;
 		let ttl = MODELS_TTL_MS;
@@ -564,12 +751,12 @@ export class CodexRuntime implements AgentRuntime {
 	}
 
 	/** Codex's own catalog (`model/list`), its default first. */
-	private async catalogModels(modelProvider?: string): Promise<ModelInfo[]> {
+	private async catalogModels(server: CodexAppServer, modelProvider?: string): Promise<ModelInfo[]> {
 		const list: ModelInfo[] = [];
 		let cursor: string | null | undefined;
 		let defaultId: string | undefined;
 		do {
-			const page = await this.server().request<{ data?: Json[]; nextCursor?: string | null }>("model/list", {
+			const page = await server.request<{ data?: Json[]; nextCursor?: string | null }>("model/list", {
 				...(modelProvider ? { modelProvider } : {}),
 				...(cursor ? { cursor } : {}),
 			});
@@ -587,9 +774,12 @@ export class CodexRuntime implements AgentRuntime {
 	}
 
 	/** The model settings Codex applies in `cwd` (none when this Codex cannot report them). */
-	private async modelConfig(cwd: string | undefined): Promise<CodexModelConfig & { providerId?: string }> {
+	private async modelConfig(
+		server: CodexAppServer,
+		cwd: string | undefined,
+	): Promise<CodexModelConfig & { providerId?: string }> {
 		try {
-			const response = await this.server().request<{ config?: Json }>("config/read", { ...(cwd ? { cwd } : {}) });
+			const response = await server.request<{ config?: Json }>("config/read", { ...(cwd ? { cwd } : {}) });
 			return {
 				...codexModelConfig(response.config, this.options.env ?? process.env),
 				providerId: typeof response.config?.model_provider === "string" ? response.config.model_provider : undefined,
@@ -637,17 +827,21 @@ export class CodexRuntime implements AgentRuntime {
 	 */
 	configChanged(): void {
 		this.forgetModels();
-		if (this.sessions.size > 0 || !this.appServer) return;
-		const server = this.appServer;
-		this.appServer = undefined;
-		void server.close();
+		for (const [proxy, entry] of this.servers) {
+			if (this.inUse(entry.server)) continue;
+			clearTimeout(entry.timer);
+			this.servers.delete(proxy);
+			void entry.server.close();
+		}
 	}
 
 	async dispose(): Promise<void> {
-		if (this.idleTimer) clearTimeout(this.idleTimer);
-		this.idleTimer = undefined;
-		const server = this.appServer;
-		this.appServer = undefined;
-		await server?.close();
+		const closing = [...this.servers.values()].map(({ timer, server }) => {
+			clearTimeout(timer);
+			return server.close();
+		});
+		this.servers.clear();
+		this.sessionServers.clear();
+		await Promise.all(closing);
 	}
 }

@@ -1,19 +1,22 @@
 import type { ChatController, ChatState } from "@pier/chat-state";
-import type { ApprovalPolicy, ForkPoint, WorkspaceInfo } from "@pier/protocol";
+import { ApprovalPolicySchema, type ForkPoint, type WorkspaceInfo } from "@pier/protocol";
 import { useEffect, useRef, useState } from "react";
 import { POLICY_LABEL, POLICY_SUMMARY } from "../lib/format.ts";
 import { useAppState, useCanArchiveSessions, useCanManageWorkspace, useStore } from "../lib/store.tsx";
+import { AnchoredMenu } from "./AnchoredMenu.tsx";
 import {
 	IconArchive,
 	IconArchiveRestore,
 	IconCheck,
 	IconChevronUp,
+	IconFolder,
 	IconGitBranch,
 	IconMinimize,
 	IconMore,
 	IconRefresh,
 	IconShield,
 	IconShieldAlert,
+	IconSparkles,
 	IconTrash,
 	IconX,
 } from "./Icons.tsx";
@@ -39,56 +42,86 @@ export function useOutsideClick(open: boolean, close: () => void) {
 	return ref;
 }
 
-const POLICIES: ApprovalPolicy[] = ["ask", "smart", "auto"];
+const POLICY_ICON = { ask: IconShield, smart: IconSparkles, auto: IconShieldAlert };
 
 /** Approval-policy (permission mode) picker shown in the composer. Applies to the whole workspace. */
 export function PolicyPicker({ workspace }: { workspace: WorkspaceInfo }) {
 	const store = useStore();
 	const [open, setOpen] = useState(false);
-	const ref = useOutsideClick(open, () => setOpen(false));
+	const anchor = useRef<HTMLButtonElement>(null);
 	const current = workspace.policy;
+	const CurrentIcon = POLICY_ICON[current];
 	// Paired computers on protocol 1.10+ let this one change their policies too.
-	const local = useCanManageWorkspace(workspace.id);
+	const canManage = useCanManageWorkspace(workspace.id);
 	return (
-		<div className="dropdown" ref={ref}>
+		<>
 			<button
+				ref={anchor}
 				type="button"
-				className={`chip policy-chip ${current}`}
-				disabled={!local}
+				className={`chip policy-chip ${current}${open ? " open" : ""}`}
+				disabled={!canManage}
+				aria-haspopup="menu"
+				aria-expanded={open}
+				aria-label={`工具审批策略，当前为${POLICY_LABEL[current]}`}
 				onClick={() => setOpen(!open)}
-				title={local ? "权限模式（对整个工作区生效）" : "那台电脑的 Pier 版本较旧，只能在那台电脑上修改权限模式"}
+				onKeyDown={(event) => {
+					if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+					event.preventDefault();
+					setOpen(true);
+				}}
+				title={
+					canManage ? "工具审批策略（对整个工作区生效）" : "那台电脑的 Pier 版本较旧，只能在那台电脑上修改审批策略"
+				}
 			>
-				{current === "auto" ? <IconShieldAlert size={14} /> : <IconShield size={14} />}
+				<CurrentIcon size={14} />
 				{POLICY_LABEL[current]}
 				<IconChevronUp size={13} className="chip-caret" />
 			</button>
-			{open ? (
-				<div className="dropdown-menu up right policies">
-					<div className="dropdown-group-title no-caps">如何审批 Agent 的工具调用？</div>
-					{POLICIES.map((policy) => {
+			{open && canManage ? (
+				<AnchoredMenu
+					anchor={anchor}
+					align="start"
+					preferAbove
+					className="policies"
+					label={`${workspace.name} 工作区的工具审批策略`}
+					onClose={() => setOpen(false)}
+				>
+					<div className="policy-heading">工具审批策略</div>
+					{ApprovalPolicySchema.options.map((policy) => {
 						const selected = policy === current;
+						const Icon = POLICY_ICON[policy];
 						return (
 							<button
 								type="button"
 								key={policy}
+								role="menuitemradio"
+								aria-checked={selected}
 								className={`dropdown-item policy-item ${policy}${selected ? " selected" : ""}`}
 								onClick={() => {
 									setOpen(false);
 									if (!selected) void store.setPolicy(workspace.id, policy);
 								}}
 							>
+								<Icon size={18} className="policy-item-icon" />
 								<span className="policy-item-text">
 									<span className="policy-item-title">{POLICY_LABEL[policy]}</span>
 									<span className="policy-item-desc">{POLICY_SUMMARY[policy]}</span>
 								</span>
-								{selected ? <IconCheck size={15} className="policy-check" /> : null}
+								{selected ? <IconCheck size={17} strokeWidth={3} className="policy-tick" /> : null}
 							</button>
 						);
 					})}
-					<div className="dropdown-note">对工作区「{workspace.name}」的所有会话立即生效</div>
-				</div>
+					<div className="policy-scope">
+						<IconFolder size={14} />
+						对工作区
+						<span className="policy-workspace" title={workspace.name}>
+							{workspace.name}
+						</span>
+						的所有会话立即生效
+					</div>
+				</AnchoredMenu>
 			) : null}
-		</div>
+		</>
 	);
 }
 
@@ -176,8 +209,9 @@ export function SessionMenu({ chat, controller }: { chat: ChatState; controller:
 	const canArchive = useCanArchiveSessions(session?.workspaceId);
 	// The sidebar list knows the current archive state; the chat's copy is from its snapshot.
 	const archived = useAppState((s) =>
-		session ? (s.sessions[session.workspaceId]?.find((x) => x.id === session.id)?.archived ?? session.archived) : false,
+		session ? (s.sessions[session.workspaceId]?.find((x) => x.id === session.id) ?? session).archived : false,
 	);
+	const archivedCodex = session?.runtime === "codex" && archived;
 	return (
 		<>
 			<div className="dropdown" ref={ref}>
@@ -186,7 +220,7 @@ export function SessionMenu({ chat, controller }: { chat: ChatState; controller:
 				</button>
 				{open ? (
 					<div className="dropdown-menu right">
-						{chat.capabilities?.compact === false ? null : (
+						{chat.capabilities?.compact === false || archivedCodex ? null : (
 							<button
 								type="button"
 								className="dropdown-item"
@@ -259,11 +293,11 @@ export function SessionMenu({ chat, controller }: { chat: ChatState; controller:
 								{confirmClose ? "Agent 仍在运行：再次点击以中止并关闭" : "关闭会话"}
 							</span>
 						</button>
-						{canArchive ? (
+						{canArchive && !session?.externalWriter ? (
 							<button
 								type="button"
 								className="dropdown-item"
-								disabled={!session}
+								disabled={!session || (session.runtime === "codex" && !idle && chat.runState !== "inactive")}
 								onClick={() => {
 									if (!session) return;
 									setOpen(false);
@@ -279,7 +313,8 @@ export function SessionMenu({ chat, controller }: { chat: ChatState; controller:
 						<button
 							type="button"
 							className="dropdown-item danger"
-							disabled={!session}
+							disabled={!session || archivedCodex || session.externalWriter}
+							title={session?.runtime === "codex" ? "删除会将会话移到 Codex 归档" : undefined}
 							onClick={() => {
 								if (!session) return;
 								if (!confirmDelete) {

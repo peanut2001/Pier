@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -23,6 +23,7 @@ import type { PierClient } from "@pier/client";
 import type { AccountLine, SessionSummary, WorkspaceInfo } from "@pier/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexRuntime } from "../src/codex/codex-runtime.ts";
+import { SessionArchiveStore } from "../src/session-archive.ts";
 import { messageText, samplePiSession } from "./handoff-fixtures.ts";
 import { deferred, fauxAssistantMessage, Recorder, startTestHost, type TestHost } from "./helpers.ts";
 
@@ -457,6 +458,269 @@ describe("Codex runtime", () => {
 		return session;
 	}
 
+	it("opens a Codex Desktop thread read-only and protects the original even from older clients", async () => {
+		const session = await storedThread(2);
+		const sessionId = session.id;
+		const ref = { workspaceId: workspace.id, sessionId };
+		writeFileSync(join(codexDir, "config.json"), JSON.stringify({ activeWriter: sessionId }));
+		const calls = vi.spyOn(runtime().server(), "request");
+		const { state } = await open(session);
+		expect(state()).toMatchObject({
+			loaded: true,
+			session: { id: sessionId, externalWriter: true, messageCount: 4 },
+			capabilities: { reload: true, compact: false, rename: false, setModel: false, thinking: false },
+		});
+		expect(state().session?.archived).toBeUndefined();
+		expect(JSON.stringify(state().messages)).toContain("Reply to question 2");
+		expect(JSON.stringify(state().messages)).toContain("YWJj");
+		expect((await client.request("session.list", { workspaceId: workspace.id })).sessions[0]).toMatchObject({
+			id: sessionId,
+			externalWriter: true,
+		});
+		for (const method of ["session.prompt", "session.steer", "session.followUp"] as const) {
+			await expect(client.request(method, { sessionId, text: "blocked" })).rejects.toThrow("只读");
+		}
+		await expect(client.request("session.rename", { sessionId, name: "blocked" })).rejects.toThrow("只读");
+		await expect(client.request("session.abort", { sessionId })).rejects.toThrow("只读");
+		await expect(client.request("session.compact", { sessionId })).rejects.toThrow("只读");
+		await expect(client.request("thinking.set", { sessionId, level: "high" })).rejects.toThrow("只读");
+		await expect(client.request("model.set", { sessionId, provider: "codex", modelId: "gpt-mini" })).rejects.toThrow(
+			"只读",
+		);
+		await expect(client.request("speed.set", { sessionId, speed: "fast" })).rejects.toThrow("只读");
+		await expect(client.request("contextLimit.set", { sessionId, limit: 90_000 })).rejects.toMatchObject({
+			code: "UNSUPPORTED",
+		});
+		await expect(client.request("session.rewind", { sessionId, entryId: "turn" })).rejects.toMatchObject({
+			code: "UNSUPPORTED",
+		});
+		await expect(client.request("session.archive", { ...ref, archived: true })).rejects.toThrow("只读");
+		await expect(client.request("session.delete", { ...ref, force: true })).rejects.toMatchObject({ code: "CONFLICT" });
+		expect(await client.request("session.cleanup", { workspaceId: workspace.id, action: "archive" })).toMatchObject({
+			sessionIds: [],
+			skipped: [{ sessionId, reason: "locked" }],
+		});
+		expect((await loadedConfig(sessionId)).loaded).toBe(false);
+		expect((await client.request("session.snapshot", { sessionId })).messages).toEqual(state().messages);
+		await client.request("session.close", { sessionId });
+		expect(calls.mock.calls.map(([method]) => method).filter((m) => /^(thread|turn)\//.test(m))).toEqual(
+			expect.arrayContaining(["thread/resume", "thread/read", "thread/turns/list"]),
+		);
+		expect(
+			calls.mock.calls.some(([m]) => /^(turn\/|thread\/(unsubscribe|name|archive|revert|compact|settings))/.test(m)),
+		).toBe(false);
+	});
+
+	it("follows saved turns without retrying the writer, then retries in place for all subscribers", async () => {
+		const session = await storedThread(2);
+		const sessionId = session.id;
+		const config = join(codexDir, "config.json");
+		writeFileSync(config, JSON.stringify({ activeWriter: sessionId }));
+		const server = runtime().server();
+		const calls = vi.spyOn(server, "request");
+		const desktop = new ChatController(
+			await t.connect(),
+			session,
+			{
+				onChange() {},
+				onReplaced() {},
+				onSettled() {},
+				onError: (message) => {
+					throw new Error(message);
+				},
+			},
+			undefined,
+			{ preview: true, tail: 2 },
+		);
+		await desktop.start();
+		await expect.poll(() => desktop.chat.loaded).toBe(true);
+		expect(desktop.chat.omittedMessages).toBe(2);
+		expect(await desktop.loadEarlier()).toBe(true);
+		const { rec, state } = await open(session);
+		const before = state().epoch;
+		const from = rec.mark();
+		await server.request("fake/externalTurn", { threadId: sessionId, text: "from Desktop" });
+		await rec.waitForType("session.snapshot", from, 8000);
+		expect(state().epoch).not.toBe(before);
+		expect(state().messages).toHaveLength(6);
+		expect(JSON.stringify(state().messages)).toContain("External reply to from Desktop");
+		await expect.poll(() => desktop.chat.messages).toEqual(state().messages);
+		expect(desktop.hasEarlier).toBe(false);
+		expect(calls.mock.calls.filter(([m]) => m === "thread/resume")).toHaveLength(1);
+		await desktop.reload();
+		expect(desktop.chat.session?.externalWriter).toBe(true);
+		expect((await loadedConfig(sessionId)).loaded).toBe(false);
+		await server.request("fake/externalTurn", { threadId: sessionId, text: "before release" });
+		writeFileSync(config, "{}");
+		await desktop.reload();
+		expect(desktop.chat.session?.externalWriter).toBeUndefined();
+		expect(desktop.chat.capabilities).toMatchObject({ compact: true, reload: false, setModel: true });
+		expect(JSON.stringify(desktop.chat.messages)).toContain("External reply to before release");
+		await expect.poll(() => state().session?.externalWriter).toBeUndefined();
+		expect(state().messages).toHaveLength(8);
+		expect(desktop.chat.messages).toEqual(state().messages);
+		expect(state().contextInfo?.contextTokens).toBe(30);
+		expect((await loadedConfig(sessionId)).loaded).toBe(true);
+		await client.request("session.prompt", { sessionId, text: "back in Pier" });
+		await rec.waitForType("agent_settled");
+		expect(rec.text()).toContain("Reply to back in Pier");
+		desktop.dispose();
+	});
+
+	it("switches a read-only view to native archive controls when Desktop archives the thread", async () => {
+		const session = await storedThread();
+		const sessionId = session.id;
+		const config = join(codexDir, "config.json");
+		writeFileSync(config, JSON.stringify({ activeWriter: sessionId }));
+		const { state, rec } = await open(session);
+		expect(state().session?.externalWriter).toBe(true);
+		writeFileSync(config, "{}");
+		await runtime().server().request("thread/archive", { threadId: sessionId });
+		const workspaceId = workspace.id;
+		await client.request("session.list", { workspaceId });
+		await expect.poll(() => state().session?.archived).toBe(true);
+		expect(state().session?.externalWriter).toBeUndefined();
+		await expect(client.request("session.prompt", { sessionId, text: "blocked" })).rejects.toThrow("已归档");
+		await client.request("session.archive", { workspaceId, sessionId, archived: false });
+		await client.request("session.prompt", { sessionId, text: "restored" });
+		await rec.waitForType("agent_settled");
+		expect(rec.text()).toContain("Reply to restored");
+	});
+
+	it("keeps the read-only view and releases a newly obtained writer when the retry cannot read history", async () => {
+		const session = await storedThread();
+		const sessionId = session.id;
+		const config = join(codexDir, "config.json");
+		writeFileSync(config, JSON.stringify({ activeWriter: sessionId }));
+		const { state } = await open(session);
+		const server = runtime().server();
+		const request = server.request.bind(server);
+		let fail = true;
+		vi.spyOn(server, "request").mockImplementation(async (method, params) => {
+			if (method === "thread/turns/list" && fail) throw new Error("history unavailable");
+			return request(method, params);
+		});
+		writeFileSync(config, "{}");
+		await expect(client.request("session.reload", { sessionId })).rejects.toThrow("history unavailable");
+		expect((await loadedConfig(sessionId)).loaded).toBe(false);
+		expect(state().session?.externalWriter).toBe(true);
+		expect(state().messages).toHaveLength(2);
+		fail = false;
+		await client.request("session.reload", { sessionId });
+		await expect.poll(() => state().session?.externalWriter).toBeUndefined();
+	});
+
+	it("preserves unrelated resume failures instead of opening read-only", async () => {
+		const { id: sessionId } = await storedThread();
+		const server = runtime().server();
+		const request = server.request.bind(server);
+		const calls = vi.spyOn(server, "request").mockImplementation(async (method, params) => {
+			if (method === "thread/resume") throw new Error("provider unavailable");
+			return request(method, params);
+		});
+		await expect(client.request("session.open", { workspaceId: workspace.id, sessionId })).rejects.toThrow(
+			"provider unavailable",
+		);
+		expect(calls.mock.calls.some(([method]) => method === "thread/read")).toBe(false);
+	});
+
+	it("follows native archive changes on refresh, even for open chats with legacy Pier markers", async () => {
+		const { id: sessionId, path } = await storedThread();
+		const ref = { workspaceId: workspace.id, sessionId };
+		const server = runtime().server();
+		const listed = async () => (await client.request("session.list", { workspaceId: workspace.id })).sessions[0];
+		const marker = vi.spyOn(SessionArchiveStore.prototype, "has").mockImplementation((id) => id === sessionId);
+		try {
+			expect((await listed())?.archived).toBeUndefined();
+			await server.request("thread/archive", { threadId: sessionId });
+			const archived = await listed();
+			expect(archived).toMatchObject({ id: sessionId, archived: true, active: false });
+			expect(archived?.path).toContain("archived_sessions");
+			expect((await client.request("session.open", ref)).session.archived).toBe(true);
+			expect((await loadedConfig(sessionId)).loaded).toBe(false);
+			const snapshot = await client.request("session.snapshot", { sessionId });
+			expect(snapshot.session.archived).toBe(true);
+			expect(snapshot.messages).toHaveLength(2);
+			await expect(client.request("session.prompt", { sessionId, text: "blocked" })).rejects.toMatchObject({
+				code: "CONFLICT",
+			});
+			await server.request("thread/unarchive", { threadId: sessionId });
+			expect((await listed())?.archived).toBeUndefined();
+			const restored = await client.request("session.snapshot", { sessionId });
+			expect(restored.session.archived).toBeUndefined();
+			expect(restored.session.path).toBe(path);
+			expect(restored.messages).toEqual(snapshot.messages);
+			await server.request("thread/archive", { threadId: sessionId });
+			expect(await listed()).toMatchObject({ archived: true, active: true, path: archived?.path });
+			expect((await client.request("session.snapshot", { sessionId })).session.archived).toBe(true);
+		} finally {
+			marker.mockRestore();
+		}
+	});
+
+	it("moves Codex threads both ways in the native store and resumes a restored chat on its next prompt", async () => {
+		const session = await storedThread();
+		const sessionId = session.id;
+		const ref = { workspaceId: workspace.id, sessionId };
+		const change = async (archived: boolean) => (await client.request("session.archive", { ...ref, archived })).session;
+		const archived = await change(true);
+		expect(archived).toMatchObject({ archived: true, active: false });
+		expect(archived.path).toContain("archived_sessions");
+		expect((await change(true)).path).toBe(archived.path);
+		const { rec } = await open(archived);
+		expect((await loadedConfig(sessionId)).loaded).toBe(false);
+		const restored = await change(false);
+		expect(restored.archived).toBeUndefined();
+		expect(restored.path).toBe(session.path);
+		await client.request("session.prompt", { sessionId, text: "after restore" });
+		await rec.waitForType("agent_settled");
+		expect(rec.text()).toContain("Reply to after restore");
+		expect(await change(true)).toMatchObject({ archived: true, active: true, path: archived.path });
+		expect((await loadedConfig(sessionId)).loaded).toBe(false);
+		await client.request("session.close", { sessionId });
+		expect((await change(false)).archived).toBeUndefined();
+		expect((await change(false)).path).toBe(session.path);
+		expect(existsSync(join(t.root, "pier", "archived-sessions.json"))).toBe(false);
+	});
+
+	it("paginates each native list and isolates failed and running Codex threads during mixed cleanup", async () => {
+		const workspaceId = workspace.id;
+		const first = await storedThread();
+		const second = await storedThread();
+		const accepted = await storedThread();
+		const rejected = await storedThread();
+		const server = runtime().server();
+		for (const thread of [first, second]) await server.request("thread/archive", { threadId: thread.id });
+		writeFileSync(join(codexDir, "config.json"), JSON.stringify({ pageSize: 1, rejectArchive: rejected.id }));
+		const { session: pi } = await client.request("session.create", { workspaceId, runtime: "pi" });
+		const { session: busy } = await client.request("session.create", { workspaceId, runtime: "codex" });
+		const { rec, state } = await open(busy);
+		await client.request("session.prompt", { sessionId: busy.id, text: "wait" });
+		await expect.poll(() => state().runState).toBe("streaming");
+		const archive = (sessionId: string) =>
+			client.request("session.archive", { workspaceId, sessionId, archived: true });
+		await expect(archive(busy.id)).rejects.toMatchObject({ code: "CONFLICT" });
+		await expect(archive(rejected.id)).rejects.toThrow("archive rejected");
+		const cleanup = (dryRun: boolean) => client.request("session.cleanup", { workspaceId, action: "archive", dryRun });
+		const preview = await cleanup(true);
+		expect(preview.sessionIds.sort()).toEqual([accepted.id, rejected.id, pi.id].sort());
+		expect(preview.skipped).toEqual([{ sessionId: busy.id, reason: "running" }]);
+		const archivedIds = async () =>
+			(await client.request("session.list", { workspaceId })).sessions
+				.filter((s) => s.archived)
+				.map((s) => s.id)
+				.sort();
+		expect(await archivedIds()).toEqual([first.id, second.id].sort());
+		const result = await cleanup(false);
+		expect(result.sessionIds.sort()).toEqual([accepted.id, pi.id].sort());
+		expect(result.skipped).toContainEqual(expect.objectContaining({ sessionId: rejected.id, reason: "error" }));
+		expect(await archivedIds()).toEqual([first.id, second.id, accepted.id, pi.id].sort());
+		const local = JSON.parse(readFileSync(join(t.root, "pier", "archived-sessions.json"), "utf8"));
+		expect(Object.keys(local.sessions)).toEqual([pi.id]);
+		await client.request("session.abort", { sessionId: busy.id });
+		await rec.waitForType("agent_settled");
+	});
+
 	it("previews only recent text before resume, then replaces it with a pageable snapshot", async () => {
 		const session = await storedThread(4);
 		const server = runtime().server();
@@ -557,7 +821,12 @@ describe("Codex runtime", () => {
 		await client.request("session.prompt", { sessionId: session.id, text: "hello" });
 		await rec.waitForType("agent_settled");
 		const snapshot = await client.request("session.snapshot", { sessionId: session.id });
-		expect(snapshot.contextInfo).toEqual({ autoCompaction: "runtime", contextWindow: 100_000, contextTokens: 30 });
+		expect(snapshot.contextInfo).toMatchObject({
+			autoCompaction: "runtime",
+			contextWindow: 100_000,
+			contextTokens: 30,
+			totalUsage: { input: 20, cacheRead: 5, cacheWrite: 0, output: 10 },
+		});
 	});
 
 	it("reports the context size of every model request while the turn runs", async () => {
@@ -572,11 +841,48 @@ describe("Codex runtime", () => {
 		);
 		expect(state().runState).toBe("streaming");
 		expect(state().messages.some((m) => (m as { usage?: { totalTokens?: number } }).usage?.totalTokens)).toBe(false);
-		expect(sessionUsage(state()).lastContext).toBe(1234);
+		expect(sessionUsage(state())).toMatchObject({
+			input: 1200,
+			output: 34,
+			cacheRead: 1000,
+			cacheWrite: 150,
+			cacheHitRate: 1000 / 1200,
+			lastContext: 1234,
+		});
 		await rec.waitForType("agent_settled");
-		expect(sessionUsage(state()).lastContext).toBe(30);
+		expect(sessionUsage(state())).toMatchObject({
+			input: 1220,
+			output: 44,
+			cacheRead: 1005,
+			cacheWrite: 150,
+			lastContext: 30,
+		});
+		expect(state().contextInfo?.turnOutput?.tokens).toBe(44);
 		const reply = state().messages.at(-1) as { usage?: Record<string, number> };
 		expect(reply.usage).toMatchObject({ input: 15, cacheRead: 5, cacheWrite: 0, output: 10, totalTokens: 30 });
+	});
+
+	it("counts two equal-sized tool requests once each across a replay, snapshot and interrupted turn", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec, state } = await open(session);
+		const sessionId = session.id;
+		await client.request("session.prompt", { sessionId, text: "first" });
+		await rec.waitForType("agent_settled");
+		const from = rec.mark();
+		await client.request("session.prompt", { sessionId, text: "repeat usage wait" });
+		const totals = { input: 2420, output: 78, cacheRead: 2005, cacheWrite: 300, lastContext: 1234 };
+		await expect.poll(() => sessionUsage(state())).toMatchObject(totals);
+		expect(state().streaming).toBeUndefined();
+		expect(isWaitingForModel(state(), buildTranscript(state()))).toBe(true);
+		expect(state().contextInfo?.turnOutput?.tokens).toBe(68);
+		expect(state().contextInfo?.turnOutput?.durationMs).toBeGreaterThan(0);
+		const snapshot = await client.request("session.snapshot", { sessionId });
+		expect(snapshot.contextInfo).toEqual(state().contextInfo);
+		expect(sessionUsage(applySnapshot(initialChatState(sessionId), snapshot))).toMatchObject(totals);
+		await client.request("session.abort", { sessionId });
+		await rec.waitForType("agent_settled", from);
+		expect(sessionUsage(state())).toMatchObject(totals);
+		expect(state().contextInfo?.turnOutput).toBeUndefined();
 	});
 
 	const loadedConfig = (threadId: string) =>
@@ -707,7 +1013,13 @@ describe("Codex runtime", () => {
 		// The history Codex returns carries no usage; the size comes from the usage Codex replays.
 		expect(reopened.messages.some((m) => (m as { usage?: unknown }).usage)).toBe(false);
 		expect(reopened.contextInfo).toMatchObject({ contextWindow: 100_000, contextTokens: 30 });
-		expect(sessionUsage(applySnapshot(initialChatState(session.id, session), reopened)).lastContext).toBe(30);
+		expect(sessionUsage(applySnapshot(initialChatState(session.id, session), reopened))).toMatchObject({
+			input: 20,
+			output: 10,
+			cacheRead: 5,
+			lastContext: 30,
+		});
+		expect(reopened.contextInfo?.turnOutput).toBeUndefined();
 
 		const { points } = await client.request("session.forkPoints", { sessionId: session.id });
 		const forked = await client.request("session.fork", {
@@ -856,7 +1168,55 @@ describe("Codex runtime", () => {
 			deleted: true,
 		});
 		const after = await client.request("session.list", { workspaceId: workspace.id });
-		expect(after.sessions.some((s) => s.id === session.id)).toBe(false);
+		expect(after.sessions.find((s) => s.id === session.id)).toMatchObject({ archived: true, active: false });
+	});
+
+	it("keeps a noisy command's previews small and catches up with one complete result", async () => {
+		const { session } = await client.request("session.create", { workspaceId: workspace.id, runtime: "codex" });
+		const { rec } = await open(session);
+		const managed = t.host.pool.require(session.id);
+		const since = managed.currentSeq;
+		await client.request("session.prompt", { sessionId: session.id, text: "verbose commands" });
+		const latest = await rec.waitFor((frame) => {
+			if (frame.event.type !== "tool_execution_update") return false;
+			const result = frame.event.partialResult as { content: { text: string }[] };
+			return result.content[0]?.text.endsWith("\nlast") === true;
+		});
+		const previews = rec.frames.filter((f) => f.event.type === "tool_execution_update");
+		expect(previews.length).toBeGreaterThan(1);
+		expect(previews.length).toBeLessThan(66);
+		for (const frame of previews) expect(JSON.stringify(frame).length).toBeLessThan(9000);
+		const catchUp = () => {
+			const resumed = new Recorder();
+			const pending = managed.subscribe(
+				{ connectionId: "slow", kind: "remote", send: resumed.handler },
+				since,
+				managed.epoch,
+			);
+			pending.start();
+			managed.unsubscribe("slow");
+			return { mode: pending.result.mode, resumed };
+		};
+		const running = catchUp();
+		expect(running.mode).toBe("replay");
+		expect(running.resumed.frames.filter((f) => f.event.type === "tool_execution_update")).toEqual([latest]);
+		expect(running.resumed.frames.at(-1)?.seq).toBe(managed.currentSeq);
+
+		await client.request("session.steer", { sessionId: session.id, text: "continue" });
+		await rec.waitForType("agent_settled");
+		const text = `first\n${"x".repeat(64 * 40_000)}\nlast`;
+		expect((await rec.waitForType("tool_execution_end")).event.result).toMatchObject({ content: [{ text }] });
+
+		// The complete result alone fits, but the end event and two message events exceed the replay budget.
+		const { mode, resumed } = catchUp();
+		expect(mode).toBe("snapshot");
+		expect(resumed.types()).toEqual(["session.snapshot"]);
+		expect(resumed.frames[0]?.event.snapshot).toMatchObject({
+			seq: managed.currentSeq,
+			messages: expect.arrayContaining([
+				expect.objectContaining({ role: "toolResult", content: [{ type: "text", text }] }),
+			]),
+		});
 	});
 
 	it("declines commands the user denies and follows the workspace policy", async () => {
@@ -933,6 +1293,7 @@ describe("Codex runtime", () => {
 		};
 		await send("one");
 		await send("two");
+		expect(sessionUsage(state()).output).toBe(20);
 		const { points } = await client.request("session.forkPoints", { sessionId: session.id });
 		expect(points.map((p) => p.text)).toEqual(["one", "two"]);
 
@@ -942,6 +1303,8 @@ describe("Codex runtime", () => {
 		});
 		expect(rewound.session.id).toBe(session.id);
 		await expect.poll(users).toEqual(["one"]);
+		expect(sessionUsage(state()).output).toBe(10);
+		expect(state().contextInfo?.turnOutput).toBeUndefined();
 		const stored = await runtime().server().request<{ data: unknown[] }>("thread/turns/list", { threadId: session.id });
 		expect(stored.data).toHaveLength(1);
 		await send("two again");
@@ -952,7 +1315,9 @@ describe("Codex runtime", () => {
 
 		await client.request("session.rewind", { sessionId: session.id, entryId: after.points[0]?.entryId ?? "" });
 		await expect.poll(users).toEqual([]);
+		expect(sessionUsage(state())).toMatchObject({ input: 0, output: 0, lastContext: 0 });
 		await send("fresh");
+		expect(sessionUsage(state()).output).toBe(10);
 		expect(users()).toEqual(["fresh"]);
 		await expect(
 			client.request("session.rewind", { sessionId: session.id, entryId: "turn-missing" }),
@@ -1369,7 +1734,7 @@ describe("Codex runtime", () => {
 			const sessionId = session.id;
 			configure({ model_provider: "openai", model_providers: {} });
 			await expect(client.request("session.setContextWindow", { sessionId, contextWindow: 128_000 })).rejects.toThrow(
-				"个人中心",
+				"账号管理",
 			);
 			expect((await loadedConfig(sessionId)).loaded).toBe(true);
 			configure({ model_provider: next, model_providers: { [next]: group(next) } });

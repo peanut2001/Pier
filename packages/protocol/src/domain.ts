@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ProxyNode } from "./account-proxy.ts";
 
 /** Workspace approval policy for the built-in `pier-approval` extension. */
 export const ApprovalPolicySchema = z.enum(["ask", "smart", "auto"]);
@@ -255,6 +256,8 @@ export interface WorkspaceFilesResult {
 export interface WorkspaceFileContent {
 	/** Workspace-relative path, or the requested local path for `workspace.previewFile`. */
 	path: string;
+	/** Resolved target of a Markdown preview (1.91), for `workspace.readBytes`'s `expectedRealPath`. */
+	resolvedPath?: string;
 	/** Size in bytes of the file on disk. */
 	size: number;
 	modifiedAt: string;
@@ -320,6 +323,10 @@ export interface WorkspaceUploadStart {
 	path: string;
 	/** Largest `data` (decoded bytes) accepted by one `workspace.uploadChunk`. */
 	chunkBytes: number;
+	/** Confirmed offset for a resumable upload, including a chunk whose reply was lost (1.93). */
+	received?: number;
+	/** The original result when the upload finished but its reply was lost (1.93). */
+	finished?: WorkspaceFileWriteResult;
 }
 
 /**
@@ -531,6 +538,10 @@ export const MAX_CONTEXT_LIMIT = 100_000_000;
 
 /** One agent runtime the host knows (1.22). */
 export interface AgentRuntimeInfo {
+	/** The configured API destination of the host profile, without credentials (1.97). */
+	accountApi?: { id: string; name: string };
+	/** Account choices for new chats on this host (1.95). */
+	accounts?: NativeAccountChoice[];
 	id: AgentRuntimeId;
 	/** Display name, e.g. `Claude Code`. */
 	name: string;
@@ -550,6 +561,9 @@ export interface AgentRuntimeInfo {
 }
 
 export interface SessionSummary {
+	/** The native account owning the transcript. Absent for the original host configuration. */
+	accountId?: string;
+	accountName?: string;
 	id: string;
 	workspaceId: string;
 	/** Session JSONL path. Undefined for sessions that have not been persisted. */
@@ -566,8 +580,10 @@ export interface SessionSummary {
 	state: SessionRunState;
 	/** Dialogs / approvals waiting for an answer (active sessions only). Added in 1.1. */
 	pendingUi?: number;
-	/** Set when the session was archived with `session.archive` (1.14); absent otherwise. */
+	/** Set for archived sessions (1.14), including threads archived outside Pier in Codex. */
 	archived?: boolean;
+	/** Another client owns the Codex writer (1.100). View saved messages and retry with session.reload. */
+	externalWriter?: boolean;
 	/** Agent runtime of the session (1.22). Absent from older hosts, which only run `pi`. */
 	runtime?: AgentRuntimeId;
 	/**
@@ -676,6 +692,13 @@ export interface SessionContextInfo {
 	 * usage of the last reply.
 	 */
 	contextTokens?: number;
+	/**
+	 * Authoritative session counters (1.92), including requests omitted from the transcript.
+	 * Like TranscriptUsage, input includes cache reads and writes. Never add message usage to these.
+	 */
+	totalUsage?: Pick<TranscriptUsage, "input" | "output" | "cacheRead" | "cacheWrite">;
+	/** This turn's output and wall time through the latest usage report, including tools (1.92). */
+	turnOutput?: { tokens: number; durationMs: number };
 	/** Whether the automatic compaction policy is configured here or by the runtime. */
 	autoCompaction: "configured" | "disabled" | "runtime";
 	/** Context size at which the configured automatic compaction starts. */
@@ -1618,7 +1641,34 @@ export interface AgentInstallationStatus {
 	nodeRequirement?: NodeRequirement;
 }
 
+export interface NativeAccountChoice {
+	id: string;
+	name: string;
+	isDefault: boolean;
+}
+
+export interface NativeAccount extends NativeAccountChoice {
+	/** Only present for Pier-managed profiles. The original host uses its normal CLI environment. */
+	directory?: string;
+	/** Direct HTTP(S) origin, or the Host's private loopback origin for the selected node. */
+	proxy?: string;
+	proxyNode?: ProxyNode;
+}
+
+export type NativeLoginStatus = "official" | "other" | "signed-out" | "unknown";
+
+/** Account-wide subscription limits only. A missing window is unknown, never zero (1.102). */
+export interface NativeQuotaWindow {
+	remainingPercent: number;
+	windowMinutes?: number;
+	/** Unix time in milliseconds. */
+	resetsAt?: number;
+}
+
 export interface AgentInstallationResult {
+	accounts?: NativeAccount[];
+	/** Official account proxy on the selected Host, if configured (Claude Code and Codex, 1.94). */
+	accountProxy?: string;
 	installation: AgentInstallationStatus;
 	agent: AgentRuntimeInfo;
 	/**
