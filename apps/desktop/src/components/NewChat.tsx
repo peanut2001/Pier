@@ -1,10 +1,14 @@
 import { appendDictation, parseSlash } from "@pier/chat-state";
 import type { AgentRuntimeInfo, WorkspaceInfo } from "@pier/protocol";
 import { useEffect, useRef, useState } from "react";
+import { accountPause, useRoutingVersion } from "../lib/account-availability.ts";
+import { byPriority, isAccountRuntime, policyKey, readPolicy } from "../lib/account-routing.ts";
 import { attachmentsElsewhere, localFileAttachments } from "../lib/composer-attachments.ts";
 import { draftToPrompt, fileChipLabel, splitDraft } from "../lib/composer-text.ts";
+import { hostSpeaksMinor } from "../lib/settings-target.ts";
 import { type Draft, LOCAL_NODE, NEW_CHAT_DRAFT, useAppState, useComputers, useStore } from "../lib/store.tsx";
 import { useVoiceInput } from "../lib/use-voice-input.ts";
+import { ActiveAccount } from "./ActiveAccount.tsx";
 import { AgentDropdown, offersAgents } from "./AgentDropdown.tsx";
 import { composerDropTarget, DraftAttachments, useComposerFiles, useComposerInsert } from "./Composer.tsx";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput.tsx";
@@ -26,6 +30,7 @@ import {
 import { NewChatModelPicker } from "./ModelPicker.tsx";
 import { NoModelsBanner } from "./ModelsPanel.tsx";
 import { useAgentRuntimes, useNewChatSlashMenu } from "./NewChatSlashMenu.ts";
+import { Select } from "./Select.tsx";
 import { PolicyPicker, useOutsideClick } from "./SessionControls.tsx";
 import { AddWorkspaceItems, useAddWorkspace } from "./Sidebar.tsx";
 import { SlashMenu, type SlashMenuEntry } from "./SlashMenu.tsx";
@@ -180,6 +185,19 @@ function AgentPicker({
 
 	const current = runtimes.find((r) => r.id === runtime);
 	const pi = runtimes.find((r) => r.id === "pi");
+	const selected = useAppState((s) => s.newChatAccount?.[node]);
+	const host = useAppState((s) => s.nodes[node]?.hostInfo);
+	useRoutingVersion();
+	const key =
+		host && hostSpeaksMinor(host, 102) && isAccountRuntime(runtime) ? policyKey(host.hostId, runtime) : undefined;
+	const policy = key ? readPolicy(key) : undefined;
+	const automatic = policy?.autoRecover;
+	const accounts = current?.accounts;
+	const fallbackAccount = accounts?.find((a) => a.isDefault);
+	const missing = selected && current && !accounts?.some((a) => a.id === selected);
+	useEffect(() => {
+		if (missing) store.setNewChatAccount(workspace.id);
+	}, [store, workspace.id, missing]);
 	// A runtime that went away (CLI uninstalled, older host) falls back to pi, or to another agent
 	// when pi is not installed either.
 	useEffect(() => {
@@ -191,17 +209,45 @@ function AgentPicker({
 	// Only pi: nothing to choose. Without pi the chip stays, to offer installing it.
 	if (!offersAgents(runtimes)) return null;
 	return (
-		<AgentDropdown
-			runtime={runtime}
-			runtimes={runtimes}
-			node={node}
-			heading="由哪个 Agent 来做？"
-			title="选择运行这个对话的 Agent"
-			disabled={disabled}
-			open={open}
-			setOpen={setOpen}
-			onPick={(id) => store.setNewChatRuntime(workspace.id, id)}
-		/>
+		<>
+			<AgentDropdown
+				runtime={runtime}
+				runtimes={runtimes}
+				node={node}
+				heading="由哪个 Agent 来做？"
+				title="选择运行这个对话的 Agent"
+				disabled={disabled}
+				open={open}
+				setOpen={setOpen}
+				onPick={(id) => store.setNewChatRuntime(workspace.id, id)}
+			/>
+			{accounts && (accounts.length > 1 || automatic) ? (
+				<Select
+					className="chip native-account-picker"
+					ariaLabel="选择会话账号"
+					title="选择新会话使用的账号"
+					disabled={disabled}
+					value={selected ?? (automatic ? "auto" : (fallbackAccount?.id ?? "host"))}
+					options={[
+						...(automatic ? [{ value: "auto", label: "自动 · 按优先级" }] : []),
+						...byPriority(accounts, policy).map((a) => {
+							const paused = !!(automatic && key && accountPause(key, a.id));
+							return {
+								value: a.id,
+								label: a.name + (paused ? " · 已禁用" : a.isDefault ? " · 默认" : ""),
+								disabled: paused,
+							};
+						}),
+					]}
+					onChange={(id) =>
+						store.setNewChatAccount(
+							workspace.id,
+							id === "auto" || (!automatic && id === fallbackAccount?.id) ? undefined : id,
+						)
+					}
+				/>
+			) : null}
+		</>
 	);
 }
 
@@ -293,7 +339,9 @@ export function NewChatView({ workspaceId }: { workspaceId?: string }) {
 
 	return (
 		<div className="workbench-page-shell">
-			<WorkbenchHeader workspace={workspace} title="新建会话" />
+			<WorkbenchHeader workspace={workspace} title="新建会话">
+				{workspace ? <ActiveAccount node={node ?? LOCAL_NODE} runtimes={runtimes} /> : null}
+			</WorkbenchHeader>
 			<div className="new-chat">
 				<div className="new-chat-hero">
 					<PierWordmark height={48} className="new-chat-symbol" />

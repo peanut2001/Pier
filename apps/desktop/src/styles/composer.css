@@ -700,7 +700,12 @@
 .status-usage {
 	display: inline-flex;
 	align-items: center;
-	gap: 16px;
+	justify-content: flex-end;
+	flex-wrap: wrap;
+	gap: 4px 16px;
+	/* Keep the context button's focus ring inside the clipped area, including on wrapped rows. */
+	margin: -2px -6px;
+	padding: 2px 6px;
 	min-width: 0;
 	overflow: hidden;
 }
@@ -1357,4 +1362,22 @@
 .speech-settings input:not([type="checkbox"]),
 .speech-settings .select {
 	width: 100%;
+}
+
+button.select.native-account-picker {
+	max-width: 145px;
+	min-width: 70px;
+	gap: 5px;
+	padding: 5px 9px;
+	border-radius: var(--radius-lg);
+	font-size: 12px;
+}
+.native-account-picker .select-value {
+	max-width: 100%;
+	overflow: hidden;
+}
+.native-account-picker .select-value > span {
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
 }

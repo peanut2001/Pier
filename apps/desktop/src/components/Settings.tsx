@@ -7,7 +7,13 @@ import {
 } from "@pier/protocol";
 import { type ComponentType, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { POLICY_DESCRIPTION, POLICY_LABEL } from "../lib/format.ts";
-import { pageDescribesHost, pageFollowsHost, pageIsReadOnly } from "../lib/settings-target.ts";
+import {
+	type AccountSection,
+	isAccountSection,
+	pageDescribesHost,
+	pageFollowsHost,
+	pageIsReadOnly,
+} from "../lib/settings-target.ts";
 import {
 	type FilePreviewMode,
 	hostSpeaks,
@@ -21,7 +27,7 @@ import {
 	useStore,
 } from "../lib/store.tsx";
 import { setThemePreference, type ThemePreference, useThemePreference } from "../lib/theme.ts";
-import { AccountSettings } from "./AccountPanel.tsx";
+import { AccountManagement } from "./AccountManagement.tsx";
 import { ClaudeSettings, CodexSettings, OpenCodeSettings } from "./AgentConfigPanel.tsx";
 import { IconClaudeCode, IconCodex, IconOpenCode, IconPi } from "./AgentIcons.tsx";
 import { ExtensionsSettings } from "./ExtensionsPanel.tsx";
@@ -44,7 +50,6 @@ import {
 	IconSettings,
 	IconSliders,
 	IconSparkles,
-	IconUser,
 	IconX,
 } from "./Icons.tsx";
 import { CopyButton } from "./Markdown.tsx";
@@ -59,9 +64,10 @@ import { SpeechSettings } from "./SpeechSettings.tsx";
 import { computerUpdateStatus, UpdateSettings, updatePending } from "./UpdatePanel.tsx";
 
 type IconComponent = ComponentType<{ size?: number; className?: string }>;
+type PreferenceSection = Exclude<SettingsSection, AccountSection>;
 
 interface SectionDef {
-	id: SettingsSection;
+	id: PreferenceSection;
 	label: string;
 	icon: IconComponent;
 	/** Extra words matched by the search box. */
@@ -130,7 +136,7 @@ const AGENT_PAGES: SectionDef[] = [
 		label: "Claude Code",
 		icon: IconClaudeCode,
 		keywords:
-			"claude code 配置 anthropic settings.json 配置文件 中转 base url api key token 令牌 模型 思考 权限 permissions 沙箱 mcp hooks 环境变量 env 代理 json 编辑",
+			"claude code 安装 更新 下载线路 proxy 配置 anthropic settings.json 配置文件 中转 base url api key token 令牌 模型 思考 权限 permissions 沙箱 mcp hooks 环境变量 env 代理 json 编辑",
 		online: true,
 	},
 	{
@@ -138,7 +144,7 @@ const AGENT_PAGES: SectionDef[] = [
 		label: "Codex",
 		icon: IconCodex,
 		keywords:
-			"codex 配置 openai config.toml toml 配置文件 服务商 model_providers 中转 base url api key 模型 思考 reasoning 审批 沙箱 sandbox 网页搜索 mcp profile 编辑",
+			"codex 安装 更新 下载线路 proxy chatgpt 配置 openai config.toml toml 配置文件 服务商 model_providers 中转 base url api key 模型 思考 reasoning 审批 沙箱 sandbox 网页搜索 mcp profile 编辑",
 		online: true,
 	},
 	{
@@ -152,18 +158,6 @@ const AGENT_PAGES: SectionDef[] = [
 ];
 
 const GROUPS: Array<{ title: string; items: SectionDef[] }> = [
-	{
-		title: "账号",
-		items: [
-			{
-				id: "account",
-				label: "个人中心",
-				icon: IconUser,
-				keywords: "个人中心 账号 账户 云链 云链api 登录 注册 余额 充值 分组 令牌 key yunlian",
-				online: true,
-			},
-		],
-	},
 	{
 		title: "通用",
 		items: [
@@ -239,16 +233,16 @@ function matchingPage(item: SectionDef, q: string): SectionDef | undefined {
 	}
 	return undefined;
 }
-const PAGE_DESCRIPTIONS: Record<SettingsSection, string> = {
-	account: "管理云链API 账号、额度与令牌，连接你的 Agent。",
+
+const PAGE_DESCRIPTIONS: Record<PreferenceSection, string> = {
 	general: "让 Pier 更合你的习惯，调整外观、文件预览、侧边栏排序、提示词建议、语音与启动方式。",
 	models: "为 pi 连接模型服务商，选择 pi 新会话的默认模型。",
 	workspaces: "管理项目目录，为每个工作区选择合适的工具审批策略。",
 	extensions: "发现与管理 pi 的扩展包，为 pi 的工作流程添加更多能力。",
 	resources: "统一管理 Agent 的技能与 MCP 服务器。",
 	pi: "安装或更新 pi，调整它的模型、工具与运行偏好。",
-	claude: "管理 Claude Code 的模型、权限与运行偏好。",
-	codex: "管理 Codex 的服务商、审批与运行偏好。",
+	claude: "安装或更新 Claude Code，配置模型、权限和运行环境。",
+	codex: "安装或更新 Codex，配置模型、审批策略和沙箱。",
 	opencode: "管理 OpenCode 的模型、服务商与权限。",
 	logs: "查看 Host 的运行记录，定位连接与启动问题。",
 	about: "了解 Pier，获取最新版本与更新信息。",
@@ -913,8 +907,7 @@ function WorkspacesSettings() {
 	);
 }
 
-const PAGES: Record<SettingsSection, ComponentType> = {
-	account: AccountSettings,
+const PAGES: Record<PreferenceSection, ComponentType> = {
 	general: GeneralSettings,
 	models: ModelsSettings,
 	workspaces: WorkspacesSettings,
@@ -1234,7 +1227,9 @@ export function SettingsPage({ section, footer }: { section: SettingsSection; fo
 		...group,
 		items: group.items.filter((item) => itemMatches(item, q)),
 	})).filter((group) => group.items.length);
-	const current = SECTIONS.find((item) => item.id === section) ?? GENERAL;
+	const current = isAccountSection(section)
+		? { id: section, online: true }
+		: (SECTIONS.find((item) => item.id === section) ?? GENERAL);
 	const nav = navItemOf(current.id) ?? GENERAL;
 	const tab = tabOf(nav, current.id);
 	const subtab = tabOf(tab, current.id);
@@ -1255,23 +1250,52 @@ export function SettingsPage({ section, footer }: { section: SettingsSection; fo
 	};
 	const openTab = (item: SectionDef) =>
 		store.openSettings(item.tabs ? (lastSubtab.current[item.id] ?? item.id) : item.id);
-	const Page = PAGES[current.id];
 	const followsHost = pageFollowsHost(current.id);
 	const remoteTarget = followsHost && !target.local;
 	const blocker = remoteTarget ? store.settingsBlocker(current.id) : undefined;
-	let body: ReactNode;
+	let unavailable: ReactNode;
 	if (current.online && !online) {
-		body = (
+		unavailable = (
 			<SettingsCard>
 				<div className="settings-empty">Pier Host 未连接，连接后才能修改这些设置。</div>
 			</SettingsCard>
 		);
 	} else if (remoteTarget && !pageDescribesHost(current.id) && (!target.online || blocker)) {
-		body = <RemoteUnavailable blocker={target.online ? blocker : undefined} />;
-	} else {
-		// Switching computers or syncing again remounts the page, which reads everything afresh.
-		body = <Page key={followsHost ? `${target.node}:${sync}:${current.id}` : current.id} />;
+		unavailable = <RemoteUnavailable blocker={target.online ? blocker : undefined} />;
 	}
+
+	const hostControls = (
+		<div className="settings-topbar-actions">
+			{!hasPeers ? (
+				<span className="settings-scope" title={target.name}>
+					<IconMonitor size={13} />
+					<span>{`${target.local ? "本机" : "远程"} · ${target.name}`}</span>
+				</span>
+			) : null}
+			<HostSwitcher />
+		</div>
+	);
+	const hostBanner = <HostBanner onShowLogs={() => store.openSettings("logs", LOCAL_NODE)} />;
+	const targetBanner =
+		remoteTarget && !pageDescribesHost(current.id) ? (
+			<RemoteTargetBanner readOnly={pageIsReadOnly(current.id)} />
+		) : null;
+	if (isAccountSection(current.id)) {
+		return (
+			<AccountManagement
+				key={`${target.node}:${sync}`}
+				section={current.id}
+				hostControls={hostControls}
+				banner={hostBanner}
+				targetBanner={targetBanner}
+				unavailable={unavailable}
+				footer={footer}
+			/>
+		);
+	}
+	// Switching computers or syncing again remounts the page, which reads everything afresh.
+	const Page = PAGES[current.id];
+	const body = unavailable ?? <Page key={followsHost ? `${target.node}:${sync}:${current.id}` : current.id} />;
 
 	return (
 		<div className="app settings-screen">
@@ -1334,17 +1358,9 @@ export function SettingsPage({ section, footer }: { section: SettingsSection; fo
 						<span aria-hidden="true">/</span>
 						<strong>{nav.label}</strong>
 					</div>
-					<div className="settings-topbar-actions">
-						{!hasPeers ? (
-							<span className="settings-scope" title={target.name}>
-								<IconMonitor size={13} />
-								<span>{`${target.local ? "本机" : "远程"} · ${target.name}`}</span>
-							</span>
-						) : null}
-						<HostSwitcher />
-					</div>
+					{hostControls}
 				</div>
-				<HostBanner onShowLogs={() => store.openSettings("logs", LOCAL_NODE)} />
+				{hostBanner}
 				<div className="settings-scroll" ref={scrollRef}>
 					<div className="settings-content">
 						<header className="settings-page-heading">
@@ -1368,9 +1384,7 @@ export function SettingsPage({ section, footer }: { section: SettingsSection; fo
 								secondary
 							/>
 						) : null}
-						{remoteTarget && !pageDescribesHost(current.id) ? (
-							<RemoteTargetBanner readOnly={pageIsReadOnly(current.id)} />
-						) : null}
+						{targetBanner}
 						{tab ? (
 							<div
 								id="settings-page-body"

@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import type { SDKControlInitializeResponse, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
 	type AgentRuntimeInfo,
+	accountProxyEnv,
 	handoffDisplayText,
 	type ModelInfo,
 	PierProtocolError,
@@ -13,8 +14,10 @@ import {
 	type WorkspaceInfo,
 } from "@pier/protocol";
 import type { ManagedSession, ManagedSessionOptions } from "../managed-session.ts";
+import { profileEnv } from "../native-accounts.ts";
 import { claudeProjectDirName, claudeTranscript } from "../native-handoff/claude.ts";
 import type { ImportConversation } from "../native-handoff/conversation.ts";
+import { claudeQuota, quotaTimeout } from "../native-quota.ts";
 import { findExecutable, probeVersion } from "../runtimes/executable.ts";
 import { InputQueue } from "../runtimes/input-queue.ts";
 import { AgentInstaller } from "../runtimes/installation.ts";
@@ -22,6 +25,7 @@ import type { UserMessage } from "../runtimes/live-transcript.ts";
 import { userContentText } from "../runtimes/live-transcript.ts";
 import type { AgentRuntime, ForkResult, StoredSession, UsageRecord } from "../runtimes/types.ts";
 import { FileUsageCache } from "../runtimes/usage-files.ts";
+import { claudeAccountProxyEnv } from "./account-proxy.ts";
 import {
 	CLAUDE_CAPABILITIES,
 	CLAUDE_THINKING_LEVELS,
@@ -31,9 +35,12 @@ import {
 } from "./claude-session.ts";
 import { CLAUDE_PROVIDER, convertTranscript } from "./convert.ts";
 import { readClaudeUserSettings } from "./one-shot.ts";
+import { scopedClaudeSdk } from "./profile-files.ts";
 import { claudeSessionUsage } from "./usage.ts";
 
 export interface ClaudeCodeRuntimeOptions {
+	officialAccount?: boolean;
+	accountProxy?: () => string | undefined;
 	installationHome?: string;
 	managedDirectory?: string;
 	/** `claude` executable. Defaults to `PIER_CLAUDE_PATH`, then `claude` on `PATH`. */
@@ -162,9 +169,20 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 		this.configChanged();
 	}
 
+	private accountEnv() {
+		return this.options.officialAccount ? profileEnv("claude-code", this.configDir) : undefined;
+	}
+
+	private proxyEnv(executable: string, cwd?: string) {
+		return claudeAccountProxyEnv(executable, this.options.accountProxy?.(), this.configDir, cwd, this.accountEnv());
+	}
+
 	sdk(): Promise<ClaudeSdk> {
 		if (this.options.sdk) return Promise.resolve(this.options.sdk);
-		this.sdkPromise ??= import("@anthropic-ai/claude-agent-sdk");
+		this.sdkPromise ??= import("@anthropic-ai/claude-agent-sdk").then((sdk) => {
+			const env = this.accountEnv();
+			return env ? scopedClaudeSdk(sdk, env) : sdk;
+		});
 		return this.sdkPromise;
 	}
 
@@ -184,6 +202,40 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 		return direct;
 	}
 
+	/** Only the SDK control channel is used. The input stream never receives a user message. */
+	async accountQuota() {
+		const executable = this.executable();
+		if (!executable) return [];
+		const sdk = await this.sdk();
+		const proxy = this.options.accountProxy?.();
+		const overrides = proxy ? accountProxyEnv(proxy) : undefined;
+		const input = new InputQueue<SDKUserMessage>();
+		const query = sdk.query({
+			prompt: input,
+			options: {
+				cwd: homedir(),
+				pathToClaudeCodeExecutable: executable,
+				persistSession: false,
+				settingSources: [],
+				strictMcpConfig: true,
+				tools: [],
+				settings: { disableAllHooks: true, ...(overrides ? { env: overrides } : {}) },
+				env: { ...(this.accountEnv() ?? process.env), ...overrides },
+			},
+		});
+		const read = async () => {
+			await query.initializationResult();
+			const result = await query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
+			return claudeQuota(result);
+		};
+		try {
+			return await quotaTimeout(read());
+		} finally {
+			input.close();
+			query.close();
+		}
+	}
+
 	async info(refresh = false): Promise<AgentRuntimeInfo> {
 		const executable = this.executable();
 		if (!executable) {
@@ -191,7 +243,8 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 				id: this.id,
 				name: this.name,
 				available: false,
-				reason: "未找到 Claude Code，请在「设置 → Agent 配置 → Claude Code」安装并登录，或设置 PIER_CLAUDE_PATH。",
+				reason:
+					"未找到 Claude Code，请在「设置 → Agent 配置 → Claude Code」安装，再到「账号管理」登录，或设置 PIER_CLAUDE_PATH。",
 				capabilities: this.capabilities,
 			};
 		}
@@ -220,6 +273,8 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 			defaultThinkingLevel: () => this.defaultThinkingLevel(),
 			...(this.options.processIdleMs !== undefined ? { processIdleMs: this.options.processIdleMs } : {}),
 			userSettings: () => readClaudeUserSettings(this.configDir),
+			accountProxyEnv: (executable, cwd) => this.proxyEnv(executable, cwd),
+			accountEnv: this.accountEnv(),
 			log: this.log,
 		};
 	}
@@ -399,9 +454,17 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 		if (!executable) return;
 		const sdk = await this.sdk();
 		const input = new InputQueue<SDKUserMessage>();
+		const proxyEnv = await this.proxyEnv(executable);
+		const accountEnv = this.accountEnv();
 		const query = sdk.query({
 			prompt: input,
-			options: { cwd: homedir(), pathToClaudeCodeExecutable: executable, persistSession: false },
+			options: {
+				cwd: homedir(),
+				pathToClaudeCodeExecutable: executable,
+				persistSession: false,
+				...(proxyEnv ? { settings: { env: proxyEnv } } : {}),
+				...(proxyEnv || accountEnv ? { env: { ...(accountEnv ?? process.env), ...proxyEnv } } : {}),
+			},
 		});
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {

@@ -2,11 +2,10 @@ import type { WorkspaceFileContent } from "@pier/protocol";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { downloadFile, fileBytesReader } from "../lib/file-transfers.ts";
 import { formatBytes, joinPath, relativeTime, relativeWorkspacePath } from "../lib/format.ts";
-import { filePreviewAuthorizationPath, filePreviewError } from "../lib/markdown-files.ts";
+import { filePreviewError } from "../lib/markdown-files.ts";
 import { isDocument, previewMediaType } from "../lib/media-files.ts";
 import { isSensitiveFile } from "../lib/sensitive-files.ts";
 import {
-	hostAuthorizesFilePreviews,
 	hostSupportsPreviewDownloads,
 	hostTransfersFiles,
 	LOCAL_NODE,
@@ -76,81 +75,68 @@ function Breadcrumbs({ path }: { path: string }) {
  * highlighting and, when the file was read in full and its computer accepts edits, can be edited
  * in place and saved with Ctrl/⌘+S. Markdown and HTML open rendered, with a source view to edit
  * them; images show as images, videos and audio in a player, PDF and Word documents as pages.
- * `onInsert` inserts the path into the composer when present (and closes the file after it with
- * `closeOnInsert`). The file name shows on its tab in `SidePanel`, so the viewer reports unsaved
- * edits through `onDirtyChange`; bumping `closeRequest` asks to close the file, which first offers
- * to save unsaved edits.
+ * The tab strip owns the close queue. Only the viewer being asked about its edits receives
+ * a `closePrompt`, so cancelling a batch also clears the prompt.
  */
 export function FileViewer({
 	workspaceId,
-	path,
-	onClose,
+	path: requestedPath,
+	attachmentPath,
 	onInsert,
-	closeOnInsert = true,
 	fromMarkdown = false,
 	onDirtyChange,
-	closeRequest = 0,
+	closePrompt,
 }: {
 	workspaceId: string;
 	path: string;
-	onClose: () => void;
+	attachmentPath?: string;
 	onInsert?: (() => void) | undefined;
-	closeOnInsert?: boolean;
 	fromMarkdown?: boolean | undefined;
 	onDirtyChange?: ((dirty: boolean) => void) | undefined;
-	closeRequest?: number;
+	closePrompt?: { confirm(): void; cancel(): void };
 }) {
 	const store = useStore();
-	const [confirmed, setConfirmed] = useState(() => !isSensitiveFile(path));
+	const [confirmed, setConfirmed] = useState(() => !isSensitiveFile(requestedPath));
 	/** The file as last read or saved; edits in progress live in the editor. */
 	const [file, setFile] = useState<WorkspaceFileContent>();
+	// Downloads, links inside a document and the toolbar must all refer to the file we actually read.
+	const path = attachmentPath && file?.path === attachmentPath ? attachmentPath : requestedPath;
 	/** Bumped for every read, so the editor starts over with the file's new text. */
 	const [reads, setReads] = useState(0);
 	const [error, setError] = useState<unknown>();
-	const [authorizationPrompt, setAuthorizationPrompt] = useState(false);
 	const [loading, setLoading] = useState(false);
 	const [dirty, setDirty] = useState(false);
 	const [saving, setSaving] = useState(false);
 	const [saveError, setSaveError] = useState<string>();
 	const [conflict, setConflict] = useState(false);
-	const [closePrompt, setClosePrompt] = useState(false);
 	const [downloading, setDownloading] = useState(false);
-	const [authorizedPreviewPath, setAuthorizedPreviewPath] = useState<string>();
 	const request = useRef(0);
 	const editor = useRef<CodeEditorHandle>(null);
 	const { tabs, view, resetDraft } = useTextPreview(path, file, editor, workspaceId);
 
-	const load = useCallback(
-		async (authorizedPath?: string) => {
-			const id = ++request.current;
-			setLoading(true);
-			setError(undefined);
-			setFile(undefined);
-			resetDraft();
-			setAuthorizationPrompt(false);
-			setDirty(false);
-			setSaveError(undefined);
-			setConflict(false);
-			setClosePrompt(false);
-			try {
-				const result = await (authorizedPath
-					? store.authorizeFilePreview(workspaceId, path, authorizedPath)
-					: fromMarkdown
-						? store.previewFile(workspaceId, path)
-						: store.readFile(workspaceId, path));
-				if (request.current === id) {
-					setFile(result);
-					setReads((n) => n + 1);
-					setAuthorizedPreviewPath(authorizedPath);
-				}
-			} catch (e) {
-				if (request.current === id) setError(e);
-			} finally {
-				if (request.current === id) setLoading(false);
+	const load = useCallback(async () => {
+		const id = ++request.current;
+		setLoading(true);
+		setError(undefined);
+		setFile(undefined);
+		resetDraft();
+		setDirty(false);
+		setSaveError(undefined);
+		setConflict(false);
+		try {
+			const result = await (fromMarkdown
+				? store.previewFile(workspaceId, requestedPath, attachmentPath)
+				: store.readFile(workspaceId, requestedPath));
+			if (request.current === id) {
+				setFile(result);
+				setReads((n) => n + 1);
 			}
-		},
-		[store, workspaceId, path, fromMarkdown, resetDraft],
-	);
+		} catch (e) {
+			if (request.current === id) setError(e);
+		} finally {
+			if (request.current === id) setLoading(false);
+		}
+	}, [store, workspaceId, requestedPath, attachmentPath, fromMarkdown, resetDraft]);
 
 	useEffect(() => {
 		if (confirmed) void load();
@@ -169,20 +155,16 @@ export function FileViewer({
 			? joinPath(workspacePath, path)
 			: undefined;
 	const downloadPath = workspacePath && absolutePath ? relativeWorkspacePath(workspacePath, absolutePath) : undefined;
-	const previewDownloadPath = downloadPath ?? (fromMarkdown ? path : undefined);
-	const expectedRealPath = downloadPath ? undefined : authorizedPreviewPath;
-	const previewDownload = !downloadPath && fromMarkdown;
-	const canDownload =
-		!!workspace &&
-		!!previewDownloadPath &&
-		hostTransfersFiles(previewHost) &&
-		(!previewDownload || hostSupportsPreviewDownloads(previewHost, previewNode !== LOCAL_NODE));
+	// Keep the original reference for previews, including ".." and links that resolve outside
+	// the workspace. Older Hosts can only transfer ordinary workspace-relative files.
+	const previewDownload = fromMarkdown && hostSupportsPreviewDownloads(previewHost);
+	const previewDownloadPath = previewDownload ? path : file?.resolvedPath ? undefined : downloadPath;
+	const canDownload = !!workspace && !!previewDownloadPath && hostTransfersFiles(previewHost);
 	const canReveal = previewNode === LOCAL_NODE && store.canRevealPaths && !!absolutePath;
-	const authorizationPath = fromMarkdown ? filePreviewAuthorizationPath(error) : undefined;
-	const canAuthorize = !!authorizationPath && hostAuthorizesFilePreviews(previewHost, previewNode !== LOCAL_NODE);
 
 	const name = path.split(/[\\/]/).pop() || path;
 	const media = file ? previewMediaType(path, file.kind) : undefined;
+	const showDownloadLabel = fromMarkdown && file?.kind === "binary" && !media;
 	const mediaVerb = media && isDocument(media) ? "打开" : "播放";
 	// A PDF may decode as text, but shows as a document, not in the editor.
 	const isText = file?.kind === "text" && !media;
@@ -212,8 +194,8 @@ export function FileViewer({
 			setFile({ ...file, text, size: result.size, modifiedAt: result.modifiedAt });
 			handle.markSaved(version);
 			setConflict(false);
-			setClosePrompt(false);
-			return true;
+			// Edits made while a remote save was in flight still need confirmation.
+			return handle.version() === version && editor.current === handle;
 		} catch (e) {
 			if (isConflict(e)) setConflict(true);
 			else setSaveError(saveErrorText(e));
@@ -227,6 +209,13 @@ export function FileViewer({
 	saveHandler.current = save;
 	const onEditorSave = useCallback(() => void saveHandler.current(), []);
 
+	// The user can cancel the prompt or switch tabs while the write is pending.
+	const currentPrompt = useRef(closePrompt);
+	currentPrompt.current = closePrompt;
+	const saveAndClose = async (force = false) => {
+		if (await save(force)) currentPrompt.current?.confirm();
+	};
+
 	/** Drop unsaved edits (undoably, as VS Code's "Revert File"). */
 	const revert = () => {
 		editor.current?.revert(file?.text ?? "");
@@ -235,30 +224,15 @@ export function FileViewer({
 		setConflict(false);
 	};
 
-	const requestClose = () => {
-		if (dirty) setClosePrompt(true);
-		else onClose();
-	};
-
 	useEffect(() => {
 		onDirtyChange?.(dirty);
 	}, [dirty, onDirtyChange]);
-
-	// Close requests from the tab strip (changes after mount); the latest handler sees the latest edits.
-	const closeHandler = useRef(requestClose);
-	closeHandler.current = requestClose;
-	const handledCloseRequest = useRef(closeRequest);
-	useEffect(() => {
-		if (closeRequest === handledCloseRequest.current) return;
-		handledCloseRequest.current = closeRequest;
-		closeHandler.current();
-	}, [closeRequest]);
 
 	const download = async () => {
 		if (!workspace || !previewDownloadPath || downloading) return;
 		setDownloading(true);
 		try {
-			await downloadFile(store, workspace, previewDownloadPath, expectedRealPath, previewDownload);
+			await downloadFile(store, workspace, previewDownloadPath, file?.resolvedPath, previewDownload);
 		} finally {
 			setDownloading(false);
 		}
@@ -278,27 +252,6 @@ export function FileViewer({
 				</button>
 			</div>
 		);
-	} else if (authorizationPrompt && canAuthorize && authorizationPath) {
-		body = (
-			<div className="file-viewer-notice warning file-viewer-authorization">
-				<IconShieldAlert size={22} />
-				<div>
-					<strong>授权读取工作区外的文件？</strong>
-					<p>将读取并显示「{store.nodeName(previewNode)}」上的以下文件：</p>
-					<p className="file-viewer-authorization-path">{authorizationPath}</p>
-					<p>仅授权这次只读预览。刷新或重新打开文件时需要再次确认。</p>
-					{isSensitiveFile(authorizationPath) ? <p>该文件可能包含私钥或凭据，请确认后再显示。</p> : null}
-					<div className="file-viewer-confirm-actions">
-						<button type="button" className="subtle" onClick={() => setAuthorizationPrompt(false)}>
-							取消
-						</button>
-						<button type="button" className="primary" onClick={() => void load(authorizationPath)}>
-							仅授权这次预览
-						</button>
-					</div>
-				</div>
-			</div>
-		);
 	} else if (error !== undefined) {
 		body = (
 			<div className="file-viewer-notice error">
@@ -306,20 +259,9 @@ export function FileViewer({
 				<div>
 					<strong>无法打开文件</strong>
 					<p>{fromMarkdown ? filePreviewError(error, previewHost?.platform) : errorText(error)}</p>
-					{authorizationPath && !canAuthorize ? (
-						<p>
-							{previewNode === LOCAL_NODE
-								? "请更新 Pier 后授权预览，或将文件放到当前工作区。"
-								: "请更新文件所在电脑的 Pier 以支持远程授权，或将文件放到当前工作区。"}
-						</p>
-					) : null}
 				</div>
-				<button
-					type="button"
-					className={canAuthorize ? "primary" : "subtle"}
-					onClick={() => (canAuthorize ? setAuthorizationPrompt(true) : void load())}
-				>
-					{canAuthorize ? "授权并打开" : "重试"}
+				<button type="button" className="subtle" onClick={() => void load()}>
+					重试
 				</button>
 			</div>
 		);
@@ -345,11 +287,11 @@ export function FileViewer({
 				type={media}
 				reader={
 					canDownload && workspace && previewDownloadPath
-						? () => fileBytesReader(store, workspace, previewDownloadPath, expectedRealPath, previewDownload)
+						? () => fileBytesReader(store, workspace, previewDownloadPath, file?.resolvedPath, previewDownload)
 						: undefined
 				}
 				unavailable={
-					previewDownload
+					fromMarkdown
 						? `当前 Pier 版本不支持${mediaVerb}预览文件，请先更新`
 						: !previewDownloadPath
 							? `只能${mediaVerb}工作区内的文件，请将文件放入当前工作区`
@@ -367,21 +309,16 @@ export function FileViewer({
 	} else {
 		body = (
 			<>
-				{closePrompt ? (
+				{closePrompt && dirty ? (
 					<div className="file-viewer-banner row">
 						<span>有尚未保存的修改，要保存吗？</span>
-						<button type="button" className="ghost small" onClick={() => setClosePrompt(false)}>
+						<button type="button" className="ghost small" onClick={closePrompt.cancel}>
 							继续编辑
 						</button>
-						<button type="button" className="ghost small error-text" onClick={onClose}>
+						<button type="button" className="ghost small error-text" disabled={saving} onClick={closePrompt.confirm}>
 							不保存
 						</button>
-						<button
-							type="button"
-							className="primary small"
-							disabled={saving}
-							onClick={() => void save().then((ok) => ok && onClose())}
-						>
+						<button type="button" className="primary small" disabled={saving} onClick={() => void saveAndClose()}>
 							保存并关闭
 						</button>
 					</div>
@@ -392,8 +329,13 @@ export function FileViewer({
 						<button type="button" className="ghost small" onClick={() => void load()}>
 							放弃修改并重新读取
 						</button>
-						<button type="button" className="primary small" disabled={saving} onClick={() => void save(true)}>
-							仍然覆盖
+						<button
+							type="button"
+							className="primary small"
+							disabled={saving}
+							onClick={() => void (closePrompt ? saveAndClose(true) : save(true))}
+						>
+							{closePrompt ? "覆盖并关闭" : "仍然覆盖"}
 						</button>
 					</div>
 				) : null}
@@ -447,11 +389,11 @@ export function FileViewer({
 					{file ? (
 						<button
 							type="button"
-							className="ghost icon"
+							className={showDownloadLabel ? "primary small" : "ghost icon"}
 							title={
 								canDownload
 									? "下载到本机"
-									: previewDownload
+									: fromMarkdown
 										? "当前 Pier 版本不支持下载预览文件，请先更新"
 										: "只能下载工作区内的文件，请将文件放入当前工作区"
 							}
@@ -459,18 +401,11 @@ export function FileViewer({
 							onClick={() => void download()}
 						>
 							{downloading ? <IconLoader size={14} className="spin" /> : <IconDownload size={14} />}
+							{showDownloadLabel ? (downloading ? "下载中…" : "下载到本机") : null}
 						</button>
 					) : null}
 					{onInsert ? (
-						<button
-							type="button"
-							className="ghost icon"
-							title="插入路径到输入框"
-							onClick={() => {
-								onInsert();
-								if (closeOnInsert) requestClose();
-							}}
-						>
+						<button type="button" className="ghost icon" title="插入路径到输入框" onClick={onInsert}>
 							<IconMessagePlus size={14} />
 						</button>
 					) : null}

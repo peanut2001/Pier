@@ -1,10 +1,20 @@
 import { agentRuntimeLabel, type ChatState, hasConversation } from "@pier/chat-state";
 import type { AgentRuntimeId, AgentRuntimeInfo } from "@pier/protocol";
 import { type ReactNode, useEffect, useState } from "react";
+import { accountPause, useRoutingVersion } from "../lib/account-availability.ts";
+import {
+	byPriority,
+	isAccountRuntime,
+	policyKey,
+	readPolicy,
+	switchReady,
+	targetName,
+} from "../lib/account-routing.ts";
+import { hostSpeaksMinor, nativeAccountSection } from "../lib/settings-target.ts";
 import { type Draft, LOCAL_NODE, useAppState, useStore } from "../lib/store.tsx";
 import { AgentIcon } from "./AgentIcons.tsx";
 import { IconCheck, IconChevronUp, IconLoader } from "./Icons.tsx";
-import { useAgentRuntimes } from "./NewChatSlashMenu.ts";
+import { Select } from "./Select.tsx";
 import { useOutsideClick } from "./SessionControls.tsx";
 
 /** Agents Pier can install from the settings page (OpenCode since Host 1.65; older Hosts explain how). */
@@ -39,6 +49,7 @@ function settingsPage(id: string) {
  */
 export function AgentDropdown({
 	runtime,
+	accountName,
 	runtimes,
 	node,
 	heading,
@@ -51,6 +62,7 @@ export function AgentDropdown({
 	onPick,
 }: {
 	runtime: AgentRuntimeId;
+	accountName?: string;
 	runtimes: AgentRuntimeInfo[];
 	/** The computer the agents run on, for their settings page. */
 	node: string;
@@ -76,7 +88,10 @@ export function AgentDropdown({
 				title={title}
 			>
 				{busy ? <IconLoader size={14} className="spin" /> : <AgentIcon runtime={runtime} size={14} />}
-				<span>{agentRuntimeLabel(runtime)}</span>
+				<span>
+					{agentRuntimeLabel(runtime)}
+					{accountName ? ` · ${accountName}` : ""}
+				</span>
 				<IconChevronUp size={13} className="chip-caret" />
 			</button>
 			{open ? (
@@ -135,23 +150,28 @@ export function offersAgents(runtimes: readonly AgentRuntimeInfo[]): boolean {
 export function SessionAgentPicker({
 	chat,
 	workspaceId,
+	runtimes,
 	draft,
+	accountDisabled,
 	onSwitched,
 }: {
 	chat: ChatState;
 	workspaceId: string;
+	runtimes: AgentRuntimeInfo[];
 	draft: Draft;
+	accountDisabled?: boolean;
 	/** The switch happened (the draft went to the other session). */
 	onSwitched: () => void;
 }) {
 	const store = useStore();
 	const node = useAppState((s) => s.workspaceNodes[workspaceId] ?? LOCAL_NODE);
-	const runtimes = useAgentRuntimes(workspaceId);
+	const host = useAppState((s) => s.nodes[node]?.hostInfo);
 	const [open, setOpen] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const sessionId = chat.sessionId;
 	// The session menu, the error banner and `/handoff` open this menu.
 	const requested = useAppState((s) => s.agentMenu === sessionId);
+	useRoutingVersion();
 	useEffect(() => {
 		if (requested && store.takeAgentMenu(sessionId)) setOpen(true);
 	}, [requested, store, sessionId]);
@@ -177,27 +197,88 @@ export function SessionAgentPicker({
 			: native
 				? "所选的 Agent 在新会话中接着做：Pier 把这个会话的对话（回复、工具调用和输出）转换成它自己的会话格式，转换不了时改用交接记录；原会话保持不变"
 				: "所选的 Agent 在新会话中接着做，第一条消息会带上这个会话的对话、改动过的文件和工作区状态；原会话保持不变";
+	const current = runtimes.find((r) => r.id === runtime);
+	const id = session.accountId ?? "host";
+	const accounts = current?.accounts;
+	const nativeRuntime = isAccountRuntime(runtime) ? runtime : undefined;
+	const picker = nativeRuntime && host && hostSpeaksMinor(host, 97) && current && accounts && accounts.length > 1;
+	const key = nativeRuntime && host && policyKey(host.hostId, nativeRuntime);
+	const policy = key ? readPolicy(key) : undefined;
 	return (
-		<AgentDropdown
-			runtime={runtime}
-			runtimes={runtimes}
-			node={node}
-			heading={empty && !pending ? "由哪个 Agent 来做？" : "交给哪个 Agent 继续？"}
-			note={note}
-			title={title}
-			disabled={!supported || !idle || !chat.loaded || !!chat.closed}
-			busy={busy}
-			open={open}
-			setOpen={setOpen}
-			onPick={(id) => {
-				setBusy(true);
-				void store
-					.switchAgent(store.findSession(sessionId) ?? session, id, draft)
-					.then((switched) => {
-						if (switched) onSwitched();
-					})
-					.finally(() => setBusy(false));
-			}}
-		/>
+		<>
+			<AgentDropdown
+				runtime={runtime}
+				runtimes={runtimes}
+				node={node}
+				accountName={
+					picker ? undefined : (accounts?.find((a) => a.id === session.accountId)?.name ?? session.accountName)
+				}
+				heading={empty && !pending ? "由哪个 Agent 来做？" : "交给哪个 Agent 继续？"}
+				note={note}
+				title={title}
+				disabled={!supported || !idle || !chat.loaded || !!chat.closed}
+				busy={busy}
+				open={open}
+				setOpen={setOpen}
+				onPick={(id) => {
+					setBusy(true);
+					void store
+						.switchAgent(store.findSession(sessionId) ?? session, id, draft)
+						.then((switched) => {
+							if (switched) onSwitched();
+						})
+						.finally(() => setBusy(false));
+				}}
+			/>
+			{picker && nativeRuntime && current && accounts ? (
+				<Select<string>
+					className="chip native-account-picker"
+					value={id}
+					title={switchReady(chat) ? "切换账号并接续对话，原会话会保留" : "本轮结束或停止后可切换账号"}
+					ariaLabel="切换当前对话账号"
+					disabled={busy || accountDisabled || !supported || !switchReady(chat)}
+					options={[
+						{
+							label: "订阅账号",
+							options: byPriority(accounts, policy)
+								.filter((a) => a.id !== "host")
+								.map((a) => {
+									const paused = !!(
+										key &&
+										policy?.autoRecover &&
+										hostSpeaksMinor(host, 102) &&
+										accountPause(key, a.id)
+									);
+									return {
+										value: a.id,
+										disabled: paused,
+										label: a.name + (paused ? " · 已禁用" : a.id === id && policy?.order.includes(id) ? " · 自动" : ""),
+									};
+								}),
+						},
+						{
+							label: current.accountApi ? "API · 按量计费" : "终端与 API",
+							options: [{ value: "host", label: targetName(current, "host") }],
+						},
+						{ value: "settings", label: "账号管理与切换策略" },
+					]}
+					onChange={(next) => {
+						if (next === "settings") {
+							store.openSettings(nativeAccountSection(nativeRuntime), node);
+							return;
+						}
+						const controller = store.liveChat(sessionId);
+						if (!controller || id === next) return;
+						setBusy(true);
+						void store.accountTransfers
+							.manual(controller, current, next, draft)
+							.then((changed) => {
+								if (changed) onSwitched();
+							})
+							.finally(() => setBusy(false));
+					}}
+				/>
+			) : null}
+		</>
 	);
 }

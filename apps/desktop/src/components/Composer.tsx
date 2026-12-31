@@ -6,7 +6,7 @@ import {
 	runBuiltin,
 	type SlashActions,
 } from "@pier/chat-state";
-import type { WorkspaceInfo } from "@pier/protocol";
+import type { AgentRuntimeInfo, WorkspaceInfo } from "@pier/protocol";
 import {
 	type CSSProperties,
 	type Dispatch,
@@ -277,10 +277,12 @@ export function Composer({
 	chat,
 	controller,
 	workspace,
+	runtimes,
 }: {
 	chat: ChatState;
 	controller: ChatController;
 	workspace?: WorkspaceInfo;
+	runtimes: AgentRuntimeInfo[];
 }) {
 	const store = useStore();
 	const sessionId = chat.sessionId;
@@ -402,10 +404,12 @@ export function Composer({
 		const result =
 			resolution.kind === "host"
 				? await controller.sendCommand(text, images, mode)
-				: await controller.send(
+				: await store.accountTransfers.send(
+						controller,
 						promptWithContexts(draftToMessage(override ?? draft.text).trim(), contexts),
 						images,
 						mode,
+						previous,
 					);
 		setSending(false);
 		if (result === undefined) setDraft(previous);
@@ -516,7 +520,9 @@ export function Composer({
 					<SessionAgentPicker
 						chat={chat}
 						workspaceId={controller.workspaceId}
+						runtimes={runtimes}
 						draft={draft}
+						accountDisabled={sending || files.uploading || voice.busy}
 						onSwitched={() => setDraft({ text: "", images: [] })}
 					/>
 					<SessionModelPicker chat={chat} controller={controller} />

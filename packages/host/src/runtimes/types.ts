@@ -3,6 +3,7 @@ import type {
 	AgentRuntimeId,
 	AgentRuntimeInfo,
 	ModelInfo,
+	NativeQuotaWindow,
 	ThinkingLevel,
 	WorkspaceInfo,
 } from "@pier/protocol";
@@ -12,6 +13,8 @@ import type { ImportConversation } from "../native-handoff/conversation.ts";
 /** A session a runtime stored for a workspace, as shown in `session.list`. */
 export interface StoredSession {
 	id: string;
+	/** Native archive state, including false. Undefined uses Pier's local marker. */
+	archived?: boolean;
 	/** Provider pinned in the stored thread, when the runtime requires it on resume. */
 	modelProvider?: string;
 	/** Session file, when the runtime stores sessions in files. */
@@ -66,11 +69,14 @@ export type SessionPreview = (messages: unknown[]) => void;
  * {@link ManagedSession} subclass translates the runtime's events into Pier's wire events.
  */
 export interface AgentRuntime {
+	readonly accountId?: string;
 	readonly id: AgentRuntimeId;
 	readonly name: string;
 	readonly capabilities: AgentRuntimeCapabilities;
 	/** Availability, version and capabilities. May probe the CLI (cached). */
 	info(refresh?: boolean): Promise<AgentRuntimeInfo>;
+	/** Read subscription windows without starting a conversation or submitting a prompt. */
+	accountQuota?(): Promise<NativeQuotaWindow[]>;
 	/** Sessions stored for the workspace. Unavailable runtimes return none. */
 	listSessions(workspace: WorkspaceInfo): Promise<StoredSession[]>;
 	create(options: ManagedSessionOptions): Promise<ManagedSession>;
@@ -94,6 +100,8 @@ export interface AgentRuntime {
 	 * the pool moves the session file to Pier's trash.
 	 */
 	deleteStored?(workspace: WorkspaceInfo, stored: StoredSession): Promise<boolean>;
+	/** Change the native archive state and return the new file path, if known. */
+	setArchived?(workspace: WorkspaceInfo, sessionId: string, archived: boolean): Promise<string | undefined>;
 	/**
 	 * Every model request of a stored session (1.68), including its subagents' where the runtime
 	 * stores them. Runtimes that cannot read usage leave it out.

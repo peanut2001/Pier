@@ -13,6 +13,14 @@ import { applyServiceUpdate } from "./update-worker.ts";
 export async function runStandalone(version: string, desktop?: DesktopImage): Promise<void> {
 	const args = process.argv.slice(2);
 	const command = args[0];
+	if (process.env.PIER_CLAUDE_BROWSER_DIR && process.argv[2]?.startsWith("https://")) {
+		const { writeClaudeLoginLink } = await import("../native-login.ts");
+		return writeClaudeLoginLink(process.env.PIER_CLAUDE_BROWSER_DIR, process.argv[2]);
+	}
+	if (command === "--claude-account-files") {
+		const { runProfileFileOperation } = await import("../claude/profile-files.ts");
+		return runProfileFileOperation();
+	}
 	if (command === "--apply-service-update") {
 		if (args.length !== 2 || !args[1]) throw new Error("Invalid internal update job");
 		await applyServiceUpdate(args[1]);

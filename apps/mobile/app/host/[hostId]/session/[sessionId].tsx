@@ -55,6 +55,7 @@ import {
 	StatusDot,
 } from "../../../../src/components/ui.tsx";
 import {
+	deleteSessionMessage,
 	formatCost,
 	formatPercent,
 	formatTokens,
@@ -734,16 +735,15 @@ function ActionsSheet({
 	const caps = state.capabilities;
 	const workspace = useMobileState((s) => s.host.workspaces?.find((w) => w.id === chat.workspaceId));
 	const archived = useMobileState((s) =>
-		session
-			? (s.host.sessions[session.workspaceId]?.find((x) => x.id === session.id)?.archived ?? session.archived)
-			: false,
+		session ? (s.host.sessions[session.workspaceId]?.find((x) => x.id === session.id) ?? session).archived : false,
 	);
+	const archivedCodex = session?.runtime === "codex" && archived;
 	const running = isBusy(state.runState);
 	const items: ActionItem[] = [];
-	if (caps?.rename !== false) {
+	if (caps?.rename !== false && !archivedCodex) {
 		items.push({ key: "rename", label: "重命名", icon: "pencil-outline", onPress: () => onOpen("rename") });
 	}
-	if (caps?.compact !== false) {
+	if (caps?.compact !== false && !archivedCodex) {
 		items.push({
 			key: "compact",
 			label: "压缩上下文",
@@ -792,10 +792,11 @@ function ActionsSheet({
 			},
 		});
 	}
-	if (session && store.canArchive()) {
+	if (session && !session.externalWriter && store.canArchive()) {
 		items.push({
 			key: "archive",
 			label: archived ? "取消归档" : "归档会话",
+			disabled: session.runtime === "codex" && running,
 			icon: archived ? "arrow-undo-outline" : "archive-outline",
 			onPress: async () => {
 				if (!(await store.archiveSession(session, !archived))) return;
@@ -829,12 +830,13 @@ function ActionsSheet({
 		items.push({
 			key: "delete",
 			label: "删除会话",
+			disabled: archivedCodex || session.externalWriter,
 			icon: "trash-outline",
 			danger: true,
 			onPress: () =>
 				confirmDestructive(
 					`删除“${sessionTitle(session)}”？`,
-					`${running ? "Agent 正在运行，会先中止。" : ""}会话文件会移到电脑上的 Pier 回收站（~/.pier/trash/sessions）。`,
+					deleteSessionMessage(session.runtime, running),
 					"删除",
 					async () => {
 						if (!(await store.deleteSession(session, running))) return;
@@ -890,6 +892,7 @@ export default function SessionScreen() {
 	const revoked = useMobileState((s) => s.host.hostId === hostId && s.host.revoked);
 	useMobileState((s) => s.chatsVersion);
 	const [sheet, setSheet] = useState<"policy" | "model" | "actions" | SubSheet>();
+	const [retrying, setRetrying] = useState(false);
 	const scroller = useRef<ScrollView>(null);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: each session starts by following its latest message.
 	const transcriptScroll = useMemo(
@@ -924,9 +927,9 @@ export default function SessionScreen() {
 			})
 		: "会话";
 	// The list is refreshed after `session.rewind`, which may bring the record back (1.81).
-	const pendingHandoff =
-		useMobileState((s) => s.host.sessions[sessionWorkspaceId ?? ""]?.find((x) => x.id === sessionId)?.pendingHandoff) ??
-		state?.session?.pendingHandoff;
+	const listed = useMobileState((s) => s.host.sessions[sessionWorkspaceId ?? ""]?.find((x) => x.id === sessionId));
+	const pendingHandoff = listed?.pendingHandoff ?? state?.session?.pendingHandoff;
+	const session = listed ?? state?.session;
 	const running = !!state && isBusy(state.runState);
 	const statusColor = revoked ? p.danger : connection !== "open" ? p.warning : running ? p.ok : p.faint;
 	const levels = supportedThinkingLevels(state?.model);
@@ -960,7 +963,9 @@ export default function SessionScreen() {
 							? "这台设备已被电脑移除，请返回重新配对"
 							: connection === "open"
 								? state
-									? RUN_STATE_LABEL[state.runState]
+									? state.session?.externalWriter
+										? "只读"
+										: RUN_STATE_LABEL[state.runState]
 									: "加载中"
 								: "未连接，正在重连…"}
 					</Text>
@@ -1040,15 +1045,49 @@ export default function SessionScreen() {
 						</View>
 					) : null}
 					<View style={{ paddingBottom: insets.bottom }}>
-						<Composer
-							chat={chat}
-							runState={state.runState}
-							model={state.model?.name || state.model?.id}
-							thinkingLevel={thinkingLevel}
-							onModelPress={() => setSheet("model")}
-							agent={state.session?.runtime ?? "pi"}
-							{...(state.capabilities?.handoff ? { onHandoff: () => setSheet("handoff") } : {})}
-						/>
+						{state.session?.externalWriter ? (
+							<Pressable
+								accessibilityRole="button"
+								disabled={connection !== "open" || retrying}
+								onPress={async () => {
+									setRetrying(true);
+									try {
+										if ((await chat.reload()) && chat.chat.session?.externalWriter)
+											store.toast("info", "已刷新记录，其他 Codex 客户端仍在使用此会话。");
+									} finally {
+										setRetrying(false);
+									}
+								}}
+								style={[styles.queue, { backgroundColor: p.accentSoft }]}
+							>
+								<Icon name="refresh-outline" size={16} color={p.accentText} />
+								<Text style={[styles.queueText, { color: p.accentText }]}>
+									{retrying ? "正在重试…" : "只读查看中。请在其他 Codex 客户端关闭此会话后，点按重试。"}
+								</Text>
+							</Pressable>
+						) : session?.runtime === "codex" && session.archived ? (
+							<Pressable
+								accessibilityRole="button"
+								disabled={connection !== "open"}
+								onPress={() => void store.archiveSession(session, false)}
+								style={[styles.queue, { backgroundColor: p.accentSoft }]}
+							>
+								<Icon name="arrow-undo-outline" size={16} color={p.accentText} />
+								<Text style={[styles.queueText, { color: p.accentText }]}>
+									已在 Codex 中归档，点按取消归档并继续对话
+								</Text>
+							</Pressable>
+						) : (
+							<Composer
+								chat={chat}
+								runState={state.runState}
+								model={state.model?.name || state.model?.id}
+								thinkingLevel={thinkingLevel}
+								onModelPress={() => setSheet("model")}
+								agent={state.session?.runtime ?? "pi"}
+								{...(state.capabilities?.handoff ? { onHandoff: () => setSheet("handoff") } : {})}
+							/>
+						)}
 					</View>
 				</>
 			) : null}
